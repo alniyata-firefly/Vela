@@ -2,10 +2,10 @@ publicHoistPattern:
   - '@primeuix/*'
 
 packages:
-  - 'easytier-web/config-generator'
-  - 'easytier-web/frontend'
-  - 'easytier-web/frontend-lib'
-  - 'easytier-gui'
+  - 'vela-web/config-generator'
+  - 'vela-web/frontend'
+  - 'vela-web/frontend-lib'
+  - 'vela-gui'
   - 'tauri-plugin-vpnservice'
 
 overrides:

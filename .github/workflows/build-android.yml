@@ -84,7 +84,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: python3 ci/android/build.py --source . --output "$RUNNER_TEMP/easytier-android-build" --jobs 2
+        run: python3 ci/android/build.py --source . --output "$RUNNER_TEMP/vela-android-build" --jobs 2
 
       - name: Upload verified APK and manifest
         id: upload
@@ -92,7 +92,7 @@ jobs:
         with:
           overwrite: true
           name: android-arm64
-          path: ${{ runner.temp }}/easytier-android-build/artifacts/
+          path: ${{ runner.temp }}/vela-android-build/artifacts/
           if-no-files-found: error
           retention-days: 14
 

@@ -14,20 +14,20 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
 PLAN = (
-    ("easytier-proto", ("--lib",), ("api::tests::",)),
-    ("easytier-core", ("--lib",), (
+    ("vela-proto", ("--lib",), ("api::tests::",)),
+    ("vela-core", ("--lib",), (
         "instance::config::tests::",
         "management::full::process_rpc::tests::",
         "management::full::remote_client::tests::",
         "instance::tests::portable_runtime::cancelled_delete_finishes_stop_and_keeps_wait_blocked",
     )),
-    ("easytier", ("--lib",), (
+    ("vela", ("--lib",), (
         "common::log::tests::",
         "core::shutdown::tests::",
         "instance::config::tests::",
         "instance::config_storage::tests::",
     )),
-    ("easytier-web", ("--bin", "easytier-web"), (
+    ("vela-web", ("--bin", "vela-web"), (
         "server_logs",
         "restful::server_resources::tests::",
         "db::management_connection_events::tests::",
@@ -43,8 +43,8 @@ PLAN = (
 )
 
 SERVER_LOGS_PLAN = (
-    ("easytier", ("--lib",), ("common::log::tests::",)),
-    ("easytier-web", ("--bin", "easytier-web"), (
+    ("vela", ("--lib",), ("common::log::tests::",)),
+    ("vela-web", ("--bin", "vela-web"), (
         "server_logs",
         "restful::server_resources::tests::",
     )),

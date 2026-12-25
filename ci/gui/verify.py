@@ -30,7 +30,7 @@ def one(paths, label):
 
 
 def native_assets(release, binary, source, manifest):
-    return verify_native_assets(release, binary, source / 'easytier-gui/dist', manifest)
+    return verify_native_assets(release, binary, source / 'vela-gui/dist', manifest)
 
 
 def windows(release, binary_path, source, work, frozen):
@@ -40,7 +40,7 @@ def windows(release, binary_path, source, work, frozen):
         raise RuntimeError('The Windows application is not an x86_64 PE')
     nsis = one((release / 'bundle/nsis').glob('*-setup.exe'), 'NSIS installer')
     msi = one((release / 'bundle/msi').glob('*.msi'), 'MSI installer')
-    expected_icons = ico_images((source / 'easytier-gui/src-tauri/icons/icon.ico').read_bytes())
+    expected_icons = ico_images((source / 'vela-gui/src-tauri/icons/icon.ico').read_bytes())
     app_icons, setup_icons = verify_icons(binary, expected_icons), verify_icons(nsis.read_bytes(), expected_icons)
     script = release / 'nsis/x64/installer.nsi'
     text = script.read_text(encoding='utf-8-sig')
@@ -50,7 +50,7 @@ def windows(release, binary_path, source, work, frozen):
     if any(constants.get(key) != value for key, value in identity.items()) or constants.get('VERSION') != frozen['version']:
         raise RuntimeError('NSIS application identity differs from the existing installation')
     hook = work / 'brand-hooks.nsh'
-    if str(hook) not in text or hook.read_text().strip() != '!define MUI_UNICON "' + str(source / 'easytier-gui/src-tauri/icons/icon.ico') + '"':
+    if str(hook) not in text or hook.read_text().strip() != '!define MUI_UNICON "' + str(source / 'vela-gui/src-tauri/icons/icon.ico') + '"':
         raise RuntimeError('NSIS installer/uninstaller do not share the canonical icon policy')
     extract = work / 'nsis-extracted'
     if extract.exists():
@@ -134,7 +134,7 @@ def main():
     if git(source, 'diff', '--name-only', 'HEAD'):
         raise RuntimeError('Tracked source changed during the build')
     for name, expected in frozen['brand_files'].items():
-        if sha(source / 'easytier-gui/src-tauri/icons' / name) != expected:
+        if sha(source / 'vela-gui/src-tauri/icons' / name) != expected:
             raise RuntimeError('Native icon changed after the input freeze')
     if args.target.endswith('windows-msvc'):
         binary = release / (PRODUCT + '.exe')
@@ -146,7 +146,7 @@ def main():
     native = binary.read_bytes()
     if frozen['expected_core_version'].encode() not in native:
         raise RuntimeError('The native application does not contain the expected embedded Core version')
-    if (source / 'easytier-gui/src-tauri/icons/icon.png').read_bytes() not in native:
+    if (source / 'vela-gui/src-tauri/icons/icon.png').read_bytes() not in native:
         raise RuntimeError('The canonical tray image is absent from the native executable')
     assets = native_assets(release, native, source, frozen)
     output = args.output.resolve()

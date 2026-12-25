@@ -65,7 +65,7 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --locked --release --target "$TARGET" -p easytier -p easytier-web --features easytier-web/embed --bin easytier-core --bin easytier-cli --bin easytier-web
+        run: cargo build --locked --release --target "$TARGET" -p vela -p vela-web --features vela-web/embed --bin vela-core --bin vela-cli --bin vela-web
       - name: Verify and package native executables
         env:
           TARGET: ${{ matrix.target }}
@@ -79,16 +79,16 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          sudo env EASYTIER_WEB_BIN="$PWD/target/$TARGET/release/easytier-web" \
-            EASYTIER_CORE_BIN="$PWD/target/$TARGET/release/easytier-core" \
-            ET_EXPECTED_FRONTEND_DIST="$PWD/easytier-web/frontend/dist" \
+          sudo env VELA_WEB_BIN="$PWD/target/$TARGET/release/vela-web" \
+            VELA_CORE_BIN="$PWD/target/$TARGET/release/vela-core" \
+            ET_EXPECTED_FRONTEND_DIST="$PWD/vela-web/frontend/dist" \
             ET_EXPECTED_SOURCE_COMMIT="$GITHUB_SHA" \
             ET_TEST_NETWORK_ISOLATED=1 ET_NATIVE_E2E_OUTPUT="$RUNNER_TEMP/native-e2e" \
             unshare --net sh -c 'ip link set lo up; exec "$@"' sh \
             "$(command -v node)" --test --test-concurrency=1 \
-            easytier-web/frontend/tests/native-web-assets-e2e.test.mjs \
-            easytier-web/frontend/tests/member-offline-native-e2e.test.mjs \
-            easytier-web/frontend/tests/network-transport-native-e2e.test.mjs
+            vela-web/frontend/tests/native-web-assets-e2e.test.mjs \
+            vela-web/frontend/tests/member-offline-native-e2e.test.mjs \
+            vela-web/frontend/tests/network-transport-native-e2e.test.mjs
       - name: Make only structured test results readable by the artifact uploader
         if: always()
         run: |

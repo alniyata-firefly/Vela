@@ -21,8 +21,8 @@ jobs:
           repo-token: ${{ github.token }}
       - name: Build the React console
         run: |
-          pnpm --dir easytier-web/frontend-lib codegen:proto
-          pnpm --dir easytier-web/frontend build
+          pnpm --dir vela-web/frontend-lib codegen:proto
+          pnpm --dir vela-web/frontend build
           python3 ci/artifacts.py web
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:

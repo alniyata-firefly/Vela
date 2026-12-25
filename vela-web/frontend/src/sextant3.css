@@ -1,0 +1,1077 @@
+/* ============================================================================
+   Vela Console — Sextant 3.0 Unified Design System
+   Light + Dark frosted-glass floating architecture, pill non-filled buttons,
+   tactile recessed inputs, sky-blue / periwinkle accent, zero emojis.
+   ============================================================================ */
+
+:root {
+  color-scheme: light;
+  --page: #f6f8fb;
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-card: rgba(255, 255, 255, 0.96);
+  --surface-subtle: #f8fafc;
+  --surface-raised: rgba(255, 255, 255, 0.98);
+  --solid: #ffffff;
+  --ink: #0f172a;
+  --muted: #475569;
+  --faint: #64748b;
+  --line: rgba(15, 23, 42, 0.07);
+  --border: rgba(148, 163, 184, 0.24);
+  --card-border: rgba(148, 163, 184, 0.22);
+  --control-border: rgba(148, 163, 184, 0.42);
+
+  /* Sextant 3.0 sky-blue accent & periwinkle non-filled button accent */
+  --accent: #3f78d0;
+  --accent-border: rgba(63, 120, 208, 0.34);
+  --accent-soft: rgba(63, 120, 208, 0.085);
+  --accent-ring: rgba(63, 120, 208, 0.17);
+
+  --btn-accent: #5e71d2;
+  --btn-border: rgba(94, 113, 210, 0.40);
+  --btn-hover-bg: rgba(94, 113, 210, 0.095);
+  --btn-primary-bg: rgba(94, 113, 210, 0.055);
+
+  --success: #2d9370;
+  --success-border: rgba(45, 147, 112, 0.30);
+  --success-soft: rgba(45, 147, 112, 0.09);
+  --warning: #dc9221;
+  --warning-border: rgba(220, 146, 33, 0.34);
+  --warning-soft: rgba(220, 146, 33, 0.11);
+  --danger: #dc4e58;
+  --danger-border: rgba(220, 78, 88, 0.38);
+  --danger-soft: rgba(220, 78, 88, 0.10);
+
+  --ctrl-h: 36px;
+  --ctrl-h-sm: 32px;
+  --radius-card: 18px;
+  --radius-subcard: 12px;
+  --radius-field: 10px;
+  --radius-pill: 999px;
+
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.045), 0 12px 30px -12px rgba(30, 41, 59, 0.10);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 20px -10px rgba(30, 41, 59, 0.08);
+  --shadow-ctrl: 0 1px 2px rgba(15, 23, 42, 0.055), 0 2px 5px -2px rgba(15, 23, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-ctrl-primary: 0 2px 7px -2px rgba(94, 113, 210, 0.23), 0 1px 2px rgba(94, 113, 210, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.90);
+  --shadow-inset: inset 0 1px 2px rgba(15, 23, 42, 0.065), 0 1px 0 rgba(255, 255, 255, 0.85);
+  --shadow-thumb: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 1px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --groove-bg: rgba(15, 23, 42, 0.05);
+  --ctrl-surface: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(248, 250, 252, 0.92) 100%);
+  --ctrl-primary-surface: linear-gradient(180deg, rgba(94, 113, 210, 0.13) 0%, rgba(94, 113, 210, 0.05) 100%);
+  --ctrl-primary-hover: linear-gradient(180deg, rgba(94, 113, 210, 0.19) 0%, rgba(94, 113, 210, 0.09) 100%);
+  --icon-tile-bg: linear-gradient(180deg, #ffffff 0%, #f3f5f8 100%);
+  --icon-tile-shadow: 0 2px 5px -1px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --kpi-icon-bg: linear-gradient(180deg, rgba(63, 120, 208, 0.15) 0%, rgba(94, 113, 210, 0.065) 100%);
+  --kpi-icon-shadow: 0 3px 10px -4px rgba(63, 120, 208, 0.27), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --kpi-icon-success-bg: linear-gradient(180deg, rgba(45, 147, 112, 0.13) 0%, rgba(45, 147, 112, 0.05) 100%);
+  --kpi-icon-success-shadow: 0 3px 10px -4px rgba(45, 147, 112, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --glass-blur: blur(22px) saturate(145%);
+  --row-hover: rgba(63, 120, 208, 0.036);
+  --page-wash:
+    radial-gradient(ellipse 68% 48% at 86% -6%, rgba(204, 221, 246, 0.38), transparent 62%),
+    radial-gradient(ellipse 52% 45% at 8% 104%, rgba(222, 228, 248, 0.30), transparent 58%),
+    linear-gradient(180deg, #fafbfd 0%, #f4f6f9 100%);
+
+  /* Map legacy tokens seamlessly onto Sextant 3.0 palette */
+  --canvas: var(--page);
+  --raised: var(--surface-subtle);
+  --chrome: var(--surface);
+  --card: var(--surface-card);
+  --popover: var(--surface-raised);
+  --input-bg: var(--surface-subtle);
+  --input-focus-bg: var(--solid);
+  --header: var(--surface);
+  --header-text: var(--ink);
+  --header-muted: var(--faint);
+  --glass-border: var(--card-border);
+  --text: var(--ink);
+  --placeholder: var(--faint);
+  --accent-text: var(--btn-accent);
+  --focus-ring: var(--accent-ring);
+  --muted-soft: var(--groove-bg);
+  --inset-bg: var(--surface-subtle);
+  --control-radius: 10px;
+  --panel-radius: 18px;
+  --menu-radius: 14px;
+  --menu-item-radius: 9px;
+  --card-shadow: var(--shadow-card), var(--glass-highlight);
+  --menu-shadow: var(--shadow), var(--glass-highlight);
+  --dialog-shadow: 0 22px 60px -24px rgba(15, 23, 42, 0.32);
+  --backdrop: rgba(15, 23, 42, 0.18);
+  --shell-bg: var(--page-wash);
+  --login-bg: var(--page-wash);
+  --chart-1: #3f78d0;
+  --chart-2: #2d9370;
+  --chart-3: #dc9221;
+  --chart-4: #64748b;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #151922;
+  --surface: rgba(28, 33, 44, 0.88);
+  --surface-card: rgba(34, 40, 53, 0.92);
+  --surface-subtle: #1c212c;
+  --surface-raised: rgba(42, 49, 64, 0.96);
+  --solid: #222836;
+  --ink: #f1f5f9;
+  --muted: #c2ccd9;
+  --faint: #8e9bac;
+  --line: rgba(226, 232, 240, 0.085);
+  --border: rgba(226, 232, 240, 0.11);
+  --card-border: rgba(226, 232, 240, 0.115);
+  --control-border: rgba(203, 213, 225, 0.22);
+
+  --accent: #6ca2eb;
+  --accent-border: rgba(108, 162, 235, 0.42);
+  --accent-soft: rgba(108, 162, 235, 0.125);
+  --accent-ring: rgba(108, 162, 235, 0.24);
+
+  --btn-accent: #879ff0;
+  --btn-border: rgba(135, 159, 240, 0.42);
+  --btn-hover-bg: rgba(135, 159, 240, 0.135);
+  --btn-primary-bg: rgba(135, 159, 240, 0.085);
+
+  --success: #5cb896;
+  --success-border: rgba(92, 184, 150, 0.36);
+  --success-soft: rgba(92, 184, 150, 0.13);
+  --warning: #eab53d;
+  --warning-border: rgba(234, 181, 61, 0.38);
+  --warning-soft: rgba(234, 181, 61, 0.145);
+  --danger: #eb6f7d;
+  --danger-border: rgba(235, 111, 125, 0.42);
+  --danger-soft: rgba(235, 111, 125, 0.145);
+
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.26), 0 18px 40px -14px rgba(0, 0, 0, 0.48);
+  --shadow-card: 0 1px 4px rgba(0, 0, 0, 0.22), 0 10px 26px -12px rgba(0, 0, 0, 0.40);
+  --shadow-ctrl: 0 1px 3px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-ctrl-primary: 0 3px 11px -3px rgba(108, 162, 235, 0.28), 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --shadow-inset: inset 0 1px 3px rgba(0, 0, 0, 0.34), 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-thumb: 0 2px 6px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+  --groove-bg: rgba(9, 12, 18, 0.44);
+  --ctrl-surface: linear-gradient(180deg, rgba(46, 54, 70, 0.72) 0%, rgba(35, 42, 55, 0.72) 100%);
+  --ctrl-primary-surface: linear-gradient(180deg, rgba(135, 159, 240, 0.18) 0%, rgba(108, 162, 235, 0.08) 100%);
+  --ctrl-primary-hover: linear-gradient(180deg, rgba(135, 159, 240, 0.25) 0%, rgba(108, 162, 235, 0.125) 100%);
+  --icon-tile-bg: linear-gradient(180deg, rgba(49, 57, 74, 0.92) 0%, rgba(36, 43, 56, 0.92) 100%);
+  --icon-tile-shadow: 0 3px 8px -2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+  --kpi-icon-bg: linear-gradient(180deg, rgba(108, 162, 235, 0.22) 0%, rgba(135, 159, 240, 0.10) 100%);
+  --kpi-icon-shadow: 0 3px 13px -4px rgba(108, 162, 235, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  --kpi-icon-success-bg: linear-gradient(180deg, rgba(92, 184, 150, 0.18) 0%, rgba(92, 184, 150, 0.07) 100%);
+  --kpi-icon-success-shadow: 0 3px 12px -4px rgba(92, 184, 150, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --row-hover: rgba(108, 162, 235, 0.06);
+  --page-wash:
+    radial-gradient(ellipse 68% 48% at 82% -8%, rgba(108, 162, 235, 0.115), transparent 62%),
+    radial-gradient(ellipse 52% 44% at 10% 105%, rgba(135, 159, 240, 0.08), transparent 58%);
+
+  --backdrop: rgba(0, 0, 0, 0.45);
+  --dialog-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.65);
+  --chart-1: #6ca2eb;
+  --chart-2: #5cb896;
+  --chart-3: #eab53d;
+  --chart-4: #8e9bac;
+}
+
+body {
+  background: var(--page);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+.vela-logo-mark {
+  flex-shrink: 0;
+  display: block;
+  filter: drop-shadow(0 3px 9px rgba(69, 116, 212, 0.28));
+}
+
+/* ============================================================================
+   Sextant 3.0 Floating App Shell (220px sticky sidebar + sticky topbar + canvas)
+   ============================================================================ */
+
+.shell {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-rows: auto;
+  gap: 16px;
+  max-width: 1840px;
+  margin: 0 auto;
+  padding: 16px;
+  min-height: 100dvh;
+}
+
+.shell::before {
+  background: var(--page-wash);
+}
+
+.shell .primary-navigation {
+  grid-column: 1;
+  grid-row: 1;
+  position: sticky;
+  top: 16px;
+  z-index: 20;
+  width: auto;
+  height: calc(100dvh - 32px);
+  min-height: 540px;
+  margin: 0;
+  padding: 20px 12px 16px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow), var(--glass-highlight);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 8px;
+  padding: 0;
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  text-decoration: none;
+}
+
+.sidebar-brand:hover {
+  text-decoration: none;
+  color: var(--ink);
+}
+
+.primary-navigation .navigation-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 22px;
+}
+
+.primary-navigation .navigation-link,
+.mobile-navigation .navigation-link {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 11px;
+  height: 40px;
+  min-height: 40px;
+  width: 100%;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 450;
+  white-space: nowrap;
+  transition: border-color 150ms, color 150ms, background 150ms, box-shadow 150ms;
+}
+
+.primary-navigation .navigation-link::before,
+.mobile-navigation .navigation-link::before {
+  display: none;
+}
+
+.primary-navigation .navigation-link svg,
+.mobile-navigation .navigation-link svg {
+  opacity: 0.82;
+  transition: opacity 150ms, filter 150ms;
+}
+
+.primary-navigation .navigation-link:hover,
+.mobile-navigation .navigation-link:hover {
+  color: var(--ink);
+  background: var(--row-hover);
+  border-color: transparent;
+  text-decoration: none;
+}
+
+.primary-navigation .navigation-link:hover svg,
+.mobile-navigation .navigation-link:hover svg {
+  opacity: 1;
+}
+
+.primary-navigation .navigation-link.selected,
+.mobile-navigation .navigation-link.selected {
+  color: var(--btn-accent);
+  border-color: var(--btn-border);
+  background: var(--ctrl-primary-surface);
+  box-shadow: var(--shadow-ctrl-primary);
+  font-weight: 550;
+}
+
+.primary-navigation .navigation-link.selected svg,
+.mobile-navigation .navigation-link.selected svg {
+  opacity: 1;
+  filter: drop-shadow(0 1px 3px rgba(91, 115, 232, 0.28));
+}
+
+.primary-navigation .navigation-footer {
+  margin-top: auto;
+  padding: 14px 8px 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.primary-navigation .account-trigger.button {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+}
+
+.primary-navigation .account-popover {
+  left: 0;
+  bottom: calc(100% + 10px);
+}
+
+/* Right Column: Sticky Floating Topbar + Frameless Workspace */
+.shell-main {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.shell .global-topbar {
+  grid-column: auto;
+  grid-row: auto;
+  position: sticky;
+  top: 16px;
+  z-index: 18;
+  margin: 0;
+  min-height: 60px;
+  height: auto;
+  padding: 10px 18px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow), var(--glass-highlight);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+}
+
+.button.mobile-nav-toggle {
+  display: none;
+}
+
+.topbar-location {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.topbar-brand {
+  display: none;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.4px;
+  text-decoration: none;
+}
+
+.topbar-brand:hover {
+  text-decoration: none;
+}
+
+.topbar-breadcrumb {
+  min-width: 0;
+}
+
+.topbar-breadcrumb ol {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+
+.topbar-breadcrumb .breadcrumb-sep {
+  color: var(--breadcrumb-sep);
+  font-weight: 400;
+  font-size: 13px;
+  margin: 0 2px;
+  user-select: none;
+}
+
+.topbar-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.toolbar-divider {
+  height: 18px;
+  width: 1px;
+  background: var(--line);
+  margin: 0 2px;
+}
+
+/* Sextant 3.0 Segmented 3-way Theme Control */
+.theme-controls {
+  display: inline-flex;
+  align-items: center;
+  height: var(--ctrl-h);
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background: var(--groove-bg);
+  box-shadow: var(--shadow-inset);
+}
+
+.theme-control-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  transition: color 140ms, border-color 140ms, background-color 140ms, box-shadow 140ms;
+}
+
+.theme-control-btn:hover {
+  color: var(--ink);
+}
+
+.theme-control-btn.theme-selected {
+  color: var(--btn-accent);
+  border-color: var(--btn-border);
+  background: var(--solid);
+  box-shadow: var(--shadow-thumb);
+}
+
+/* Pill Global Search matching Sextant 3.0 */
+.global-topbar .global-search {
+  width: clamp(200px, 21vw, 300px);
+  max-width: 100%;
+  min-width: 0;
+  flex: none;
+  margin-left: 0;
+}
+
+.global-topbar .global-search input {
+  height: var(--ctrl-h);
+  min-height: var(--ctrl-h);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--control-border);
+  background: var(--surface-subtle);
+  box-shadow: var(--shadow-inset);
+  color: var(--ink);
+  font-size: 13px;
+  padding-left: 36px;
+}
+
+.global-topbar .global-search input:hover {
+  border-color: var(--btn-border);
+  background: var(--surface-card);
+}
+
+.global-topbar .global-search input:focus {
+  border-color: var(--accent);
+  background: var(--solid);
+  box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-inset);
+}
+
+.shell .workspace {
+  grid-column: auto;
+  grid-row: auto;
+  min-width: 0;
+  flex: 1;
+  padding: 0 0 24px;
+}
+
+.page {
+  max-width: none;
+  margin: 0;
+}
+
+/* ============================================================================
+   Sextant 3.0 Global Pill Non-Filled Buttons & Recessed Form Controls
+   ============================================================================ */
+
+.button,
+a.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: var(--ctrl-h);
+  padding: 0 15px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--btn-border);
+  background: var(--ctrl-primary-surface);
+  box-shadow: var(--shadow-ctrl-primary);
+  color: var(--btn-accent);
+  font-size: 13px;
+  font-weight: 500;
+  transition: border-color 150ms, color 150ms, background 150ms, box-shadow 150ms, transform 120ms;
+}
+
+.button:hover:not(:disabled),
+a.button:hover:not(:disabled) {
+  border-color: var(--btn-accent);
+  background: var(--ctrl-primary-hover);
+  color: var(--btn-accent);
+  box-shadow: var(--shadow-ctrl-primary);
+  transform: translateY(-0.5px);
+  text-decoration: none;
+}
+
+.button:active:not(:disabled),
+a.button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.button.ghost,
+a.button.ghost {
+  border-color: var(--control-border);
+  background: var(--ctrl-surface);
+  box-shadow: var(--shadow-ctrl);
+  color: var(--muted);
+}
+
+.button.ghost:hover:not(:disabled),
+a.button.ghost:hover:not(:disabled) {
+  color: var(--btn-accent);
+  border-color: var(--btn-border);
+  background: var(--ctrl-primary-surface);
+  box-shadow: var(--shadow-ctrl-primary);
+}
+
+.button.danger,
+a.button.danger {
+  color: var(--danger);
+  border-color: rgba(220, 78, 88, 0.44);
+  background: linear-gradient(180deg, rgba(220, 78, 88, 0.08) 0%, rgba(220, 78, 88, 0.02) 100%);
+  box-shadow: var(--shadow-ctrl);
+}
+
+.button.danger:hover:not(:disabled),
+a.button.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+  box-shadow: 0 2px 8px -2px rgba(220, 78, 88, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+.button.icon-only {
+  width: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+}
+
+.data-table .button {
+  min-height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.data-table .button.icon-only {
+  width: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.data-table .button.icon-only:hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--ctrl-surface);
+  box-shadow: var(--shadow-ctrl);
+}
+
+/* Recessed Tactile Inputs & Selects */
+input:not([type=checkbox]):not([type=radio]),
+select,
+textarea {
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-field);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  box-shadow: var(--shadow-inset);
+  min-height: var(--ctrl-h);
+  padding: 6px 12px;
+  font-size: 13px;
+  transition: border-color 150ms, box-shadow 150ms, background-color 150ms;
+}
+
+input:not([type=checkbox]):not([type=radio]):hover,
+select:hover,
+textarea:hover {
+  border-color: var(--btn-border);
+  background: var(--surface-card);
+}
+
+input:not([type=checkbox]):not([type=radio]):focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  background: var(--solid);
+  box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-inset);
+  outline: none;
+}
+
+.global-topbar .global-search input:not([type=checkbox]):not([type=radio]) {
+  border-radius: var(--radius-pill) !important;
+  padding-left: 36px;
+}
+
+/* ============================================================================
+   Sextant 3.0 Floating Glass Cards, KPI Tiles, Pill Tabs & Tables
+   ============================================================================ */
+
+.shell .panel {
+  background: var(--surface-card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-card);
+  padding: 20px 22px;
+  box-shadow: var(--shadow-card), var(--glass-highlight);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.panel-heading h2 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.2px;
+}
+
+/* KPI Summary Cards */
+.summary-strip {
+  gap: 14px;
+}
+
+.shell .summary-item,
+.summary-item:first-child {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: var(--radius-card);
+  background: var(--surface-card);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--shadow-card), var(--glass-highlight);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  transition: border-color 150ms;
+}
+
+.shell .summary-item:hover {
+  border-color: var(--accent-border);
+}
+
+.summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.summary-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: var(--kpi-icon-bg);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--kpi-icon-shadow);
+}
+
+.summary-item-online .summary-icon {
+  color: var(--success);
+  background: var(--kpi-icon-success-bg);
+  border-color: var(--success-border);
+  box-shadow: var(--kpi-icon-success-shadow);
+}
+
+.summary-item strong {
+  margin-top: 0;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.9px;
+  color: var(--ink);
+}
+
+/* Device Icon Tiles */
+.device-name .avatar,
+.preview-row .avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  color: var(--accent);
+  background: var(--icon-tile-bg);
+  border: 1px solid var(--border);
+  box-shadow: var(--icon-tile-shadow);
+}
+
+/* Sextant 3.0 Clean Tables */
+.data-table thead {
+  background: transparent;
+}
+
+.data-table th {
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--faint);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0 !important;
+}
+
+.data-table td {
+  padding: 13px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.data-table tbody tr {
+  transition: background-color 120ms;
+}
+
+.data-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
+.preview-row {
+  padding: 12px 10px;
+  margin: 0 -10px;
+  border-radius: 12px;
+  border-bottom: 1px solid var(--line);
+  transition: background-color 120ms;
+}
+
+.preview-row:hover {
+  background: var(--row-hover);
+}
+
+/* Sextant 3.0 Pill Tabs */
+.tabs {
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.tabs button {
+  min-height: var(--ctrl-h-sm);
+  padding: 0 14px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-pill);
+  background: var(--ctrl-surface);
+  box-shadow: var(--shadow-ctrl);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: border-color 140ms, color 140ms, background 140ms, box-shadow 140ms;
+}
+
+.tabs button::after {
+  display: none;
+}
+
+.tabs button:hover {
+  border-color: var(--btn-border);
+  color: var(--btn-accent);
+  background: var(--ctrl-primary-surface);
+}
+
+.tabs button.selected {
+  border: 1px solid var(--btn-border);
+  color: var(--btn-accent);
+  background: var(--ctrl-primary-surface);
+  box-shadow: var(--shadow-ctrl-primary);
+}
+
+/* Resource Meters matching Sextant 3.0 groove track */
+.host-resources progress {
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 0;
+  background: var(--groove-bg);
+  box-shadow: var(--shadow-inset);
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.host-resources progress::-webkit-progress-bar {
+  background: var(--groove-bg);
+  border-radius: 999px;
+}
+
+.host-resources progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.host-resources progress[data-tone="warning"]::-webkit-progress-value {
+  background: var(--warning);
+}
+
+.host-resources progress[data-tone="danger"]::-webkit-progress-value {
+  background: var(--danger);
+}
+
+/* Status Pills */
+.status {
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Floating Glass Dialogs & Popovers */
+.dialog {
+  background: var(--surface-raised);
+  border: 1px solid var(--card-border);
+  border-radius: 20px;
+  box-shadow: var(--dialog-shadow), var(--glass-highlight);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+}
+
+.account-popover,
+.global-search-popover,
+.language-options,
+.uplink-picker-popover {
+  background: var(--surface-raised);
+  border: 1px solid var(--card-border);
+  border-radius: 14px;
+  box-shadow: var(--shadow), var(--glass-highlight);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+}
+
+/* ============================================================================
+   Sextant 3.0 AuthGate Login Page
+   ============================================================================ */
+
+.login-layout.login-page {
+  display: grid;
+  place-items: center;
+  max-width: none;
+  min-height: 100dvh;
+  padding: 24px;
+}
+
+.login-page::before {
+  background: var(--page-wash);
+}
+
+.login-page .login-content {
+  width: min(100%, 420px);
+}
+
+.login-page .login-panel {
+  width: 100%;
+  border-radius: 22px;
+  padding: 36px 34px 30px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow), var(--glass-highlight);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.login-page .login-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+  color: var(--ink);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.6px;
+}
+
+.login-page .login-brand strong {
+  font-weight: 600;
+}
+
+.login-page .login-panel h1 {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.3px;
+  color: var(--ink);
+}
+
+.login-page .login-panel form {
+  margin-top: 24px;
+  gap: 18px;
+}
+
+.login-page .login-panel input:not([type=checkbox]) {
+  min-height: 38px;
+  border-radius: var(--radius-field);
+}
+
+.login-page .login-panel .button {
+  min-height: 40px;
+  border-radius: var(--radius-pill);
+}
+
+.login-page .login-footer {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+/* ============================================================================
+   Responsive Breakpoints (Sextant 3.0 Desktop / Compact / Tablet / Mobile)
+   ============================================================================ */
+
+@media (min-width: 1600px) {
+  .shell {
+    padding: 20px;
+    gap: 20px;
+    grid-template-columns: 232px minmax(0, 1fr);
+  }
+  .shell .primary-navigation {
+    top: 20px;
+    height: calc(100dvh - 40px);
+  }
+  .shell .global-topbar {
+    top: 20px;
+  }
+}
+
+@media (max-width: 1200px) {
+  .shell {
+    grid-template-columns: 196px minmax(0, 1fr);
+    gap: 14px;
+    padding: 14px;
+  }
+  .shell .primary-navigation {
+    top: 14px;
+    height: calc(100dvh - 28px);
+  }
+  .shell .global-topbar {
+    top: 14px;
+  }
+}
+
+@media (max-width: 1000px) and (min-width: 761px) {
+  .shell {
+    grid-template-columns: 74px minmax(0, 1fr);
+  }
+  .shell .primary-navigation {
+    align-items: center;
+    padding: 18px 10px 14px;
+  }
+  .sidebar-brand {
+    margin: 0;
+  }
+  .sidebar-brand > span,
+  .primary-navigation .navigation-link > span:last-child {
+    display: none;
+  }
+  .primary-navigation .navigation-link {
+    justify-content: center;
+    padding: 0;
+  }
+  .primary-navigation .navigation-footer {
+    justify-content: center;
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .shell {
+    display: block;
+    padding: 10px;
+  }
+  .shell .primary-navigation {
+    display: none;
+  }
+  .button.mobile-nav-toggle {
+    display: inline-flex;
+  }
+  .topbar-location {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 10px;
+  }
+  .topbar-brand {
+    display: inline-flex;
+    flex-shrink: 0;
+    min-width: 0;
+    padding-right: 10px;
+    border-right: 1px solid var(--line);
+  }
+  .topbar-breadcrumb {
+    order: 0;
+    flex: 1 1 auto;
+    flex-basis: auto;
+    padding: 0;
+    min-width: 0;
+  }
+  .shell .global-topbar {
+    position: static;
+    border-radius: 16px;
+    padding: 10px 14px;
+    margin: 0 0 12px;
+  }
+  .topbar-tools {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .global-topbar .global-search {
+    flex: 1 1 auto;
+    width: auto;
+  }
+  .toolbar-divider {
+    display: none;
+  }
+  .summary-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .shell .panel {
+    padding: 16px;
+  }
+  .login-page .login-panel {
+    padding: 28px 22px;
+  }
+}
+
+@media (max-width: 480px) {
+  .summary-strip {
+    grid-template-columns: 1fr;
+  }
+}

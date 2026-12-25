@@ -15,7 +15,7 @@ from html.parser import HTMLParser
 from public_assets import validate_frontend_tree
 
 ROOT = Path(__file__).resolve().parents[1]
-DIST = ROOT / "easytier-web/frontend/dist"
+DIST = ROOT / "vela-web/frontend/dist"
 
 
 def sha256(path: Path) -> str:
@@ -39,7 +39,7 @@ def source() -> tuple[str, str]:
     expected = os.environ.get("GITHUB_SHA", commit)
     if commit != expected:
         raise ValueError("checked-out source differs from the workflow commit")
-    version = tomllib.loads((ROOT / "easytier/Cargo.toml").read_text())["package"]["version"]
+    version = tomllib.loads((ROOT / "vela/Cargo.toml").read_text())["package"]["version"]
     return commit, version
 
 
@@ -154,7 +154,7 @@ def package_web() -> None:
     verify_web()
     output = ROOT / "artifacts/web"
     fresh_directory(output)
-    package = output / f"easytier-web-static-{version}-{commit[:8]}.tar.gz"
+    package = output / f"vela-web-static-{version}-{commit[:8]}.tar.gz"
     archive_tree(DIST, package)
     finish_artifact(output, "web-static", [package])
     print(f"Packaged {len(paths)} frontend assets from {commit}")
@@ -197,7 +197,7 @@ def package_linux(target: str, arch: str) -> None:
     expected_version = f"{version}-{describe}-{commit_date}" if commit_date else f"{version}-{describe}"
     stage = ROOT / "artifacts/stage" / f"linux-{arch}"
     fresh_directory(stage)
-    for name in ("easytier-core", "easytier-cli", "easytier-web"):
+    for name in ("vela-core", "vela-cli", "vela-web"):
         binary = ROOT / "target" / target / "release" / name
         shown = subprocess.check_output([str(binary), "--version"], text=True).strip()
         if shown != f"{name} {expected_version}":
@@ -216,7 +216,7 @@ def package_linux(target: str, arch: str) -> None:
     write_json(stage / "source.json", {"source_commit": commit, "version": version, "target": target})
     output = ROOT / "artifacts" / f"linux-{arch}"
     fresh_directory(output)
-    package = output / f"easytier-linux-{arch}-{version}-{commit[:8]}.tar.gz"
+    package = output / f"vela-linux-{arch}-{version}-{commit[:8]}.tar.gz"
     archive_tree(stage, package)
     finish_artifact(output, f"linux-{arch}", [package])
     print(f"Verified static Core, CLI and embedded Web for {arch}")

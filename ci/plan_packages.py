@@ -39,7 +39,7 @@ def plan(env, version):
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    version = tomllib.loads((root / "easytier/Cargo.toml").read_text())["package"]["version"]
+    version = tomllib.loads((root / "vela/Cargo.toml").read_text())["package"]["version"]
     outputs, warning = plan(os.environ, version)
     if warning:
         print("::warning::" + warning)
@@ -47,7 +47,7 @@ def main():
         for name, value in outputs.items():
             stream.write(f"{name}={value}\n")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
-        stream.write(f"Building EasyTier {version} from `{os.environ['GITHUB_SHA']}`.\n\n")
+        stream.write(f"Building Vela {version} from `{os.environ['GITHUB_SHA']}`.\n\n")
         stream.write("Platforms: " + ", ".join(json.loads(outputs["platforms"])) + ".\n")
         if warning:
             stream.write("\n" + warning + "\n")

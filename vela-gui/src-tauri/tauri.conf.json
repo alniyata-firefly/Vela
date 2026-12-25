@@ -1,0 +1,54 @@
+{
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420"
+  },
+  "bundle": {
+    "active": true,
+    "android": {
+      "versionCode": 3000000
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.rgba",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "createUpdaterArtifacts": false,
+    "linux": {
+      "deb": {
+        "depends": [
+          "pkexec | policykit-1"
+        ]
+      }
+    }
+  },
+  "productName": "vela-gui",
+  "version": "3.0.0",
+  "identifier": "com.kkrainbow.easytier",
+  "plugins": {
+    "shell": {
+      "open": "^.+"
+    }
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Vela",
+        "width": 800,
+        "height": 600
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

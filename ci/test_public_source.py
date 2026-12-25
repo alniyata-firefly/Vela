@@ -32,7 +32,7 @@ class PublicSourceTests(unittest.TestCase):
         return {item["rule"] for item in public_source.scan(self.root)["findings"]}
 
     def test_clean_source_and_environment_templates_are_allowed(self):
-        for relative in ("src/runtime/engine.rs", "proto/build/main.rs", "easytier-js/runtime/src/index.ts",
+        for relative in ("src/runtime/engine.rs", "proto/build/main.rs", "vela-js/runtime/src/index.ts",
                          ".env.example", "nested/.env.production.template", "deploy/web.env.example", "tools/env.sh", "example/env.d.ts"):
             self.tracked(relative, b"TOKEN=${TOKEN_FROM_ENV}\n")
         self.assertEqual(public_source.scan(self.root)["status"], "PASS")
@@ -119,10 +119,10 @@ class PublicSourceTests(unittest.TestCase):
         self.assertTrue(all(len(value) == 64 for value in public_source.UPSTREAM_FIXTURES.values()))
 
     def test_vendored_binary_exception_does_not_allow_new_build_outputs_or_private_content(self):
-        self.tracked("easytier/third_party/arm64/wintun.dll")
+        self.tracked("vela/third_party/arm64/wintun.dll")
         self.tracked("local/wintun.dll")
         self.assertEqual(public_source.scan(self.root)["findings"], [{"path": "local/wintun.dll", "rule": "compiled-or-archive-output"}])
-        self.tracked("easytier/third_party/arm64/wintun.dll", b"PrivateKey = " + b"A" * 43 + b"=\n")
+        self.tracked("vela/third_party/arm64/wintun.dll", b"PrivateKey = " + b"A" * 43 + b"=\n")
         self.assertIn("wireguard-private-key", self.rules())
 
     def test_current_unstaged_content_is_scanned_instead_of_only_index_blobs(self):

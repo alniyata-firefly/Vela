@@ -22,21 +22,21 @@ import subprocess
 # with this baseline. A path alone is never a waiver for replacement credentials.
 UPSTREAM_BASELINE = "8b7f1f0196edb5b580829ed5f135050fb5853478"
 UPSTREAM_FIXTURES = {
-    "easytier-gui/src-tauri/gen/android/app/upload-keystore.jks":
+    "vela-gui/src-tauri/gen/android/app/upload-keystore.jks":
         "8b7bcc904fb23813b7ea16fbdd4ebecadce925060dd17401b94203e2deeb6aad",
-    "easytier-gui/src-tauri/gen/android/keystore.properties":
+    "vela-gui/src-tauri/gen/android/keystore.properties":
         "a993435e3e5037b0a4d7449c565ba95fd8569a6fa0821f2a2f077ec57e4255b0",
-    "easytier-contrib/easytier-uptime/.env":
+    "vela-contrib/vela-uptime/.env":
         "f0db29b0a8aebfe74c5b6b8238fe8caf46757ceeb5e9822c0ba4755408db8b5a",
-    "easytier-contrib/easytier-uptime/.env.development":
+    "vela-contrib/vela-uptime/.env.development":
         "f0db29b0a8aebfe74c5b6b8238fe8caf46757ceeb5e9822c0ba4755408db8b5a",
-    "easytier-contrib/easytier-uptime/.env.production":
+    "vela-contrib/vela-uptime/.env.production":
         "06630d1282687b06abed8aee460ca555cc872ba8a915c008c440b0590a3a08fa",
 }
 # Synthetic test-only fixtures containing offline-signed test tokens, pinned by
 # exact SHA-256 so any replacement or secret insertion still fails the gate.
 SYNTHETIC_TEST_FIXTURES = {
-    "easytier-web/tests/fixtures/rsa-id-tokens.json":
+    "vela-web/tests/fixtures/rsa-id-tokens.json":
         "20640cad2ea1f01fd9f5627e7accfb8e16d9023269caeb5c88ec3cf62a24f5a6",
 }
 
@@ -56,11 +56,13 @@ BUILD_SUFFIXES = {".apk", ".aab", ".exe", ".msi", ".dmg", ".deb", ".rpm", ".so",
 # Upstream build inputs are dependencies, rather than our release outputs. This
 # exemption affects the binary/output suffix rule only; content rules still run.
 VENDORED_INPUTS = {
-    "easytier-contrib/easytier-ohrs/ohpm_crypto.zip",
-    "easytier-go/internal/artifact/easytier_core.wasm",
-    "easytier-go/testdata/wasi_socket_guest.wasm",
-    "easytier-gui/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.jar",
-    *{f"easytier/third_party/{arch}/{name}.dll" for arch in ("arm64", "i686", "x86_64")
+    "vela-contrib/vela-ohrs/ohpm_crypto.zip",
+    "vela-go/internal/artifact/easytier_core.wasm",
+    "vela-go/testdata/wasi_socket_guest.wasm",
+    "vela-gui/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.jar",
+    "vela/bpf/vela_xdp_relay.bpfel.o",
+    "vela/bpf/vela_tc_relay.bpfel.o",
+    *{f"vela/third_party/{arch}/{name}.dll" for arch in ("arm64", "i686", "x86_64")
       for name in ("Packet", "wintun")},
 }
 SIGNING_PROPERTIES = {"keystore.properties", "signing.properties", "release.properties",

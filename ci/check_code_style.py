@@ -12,20 +12,20 @@ import subprocess
 
 # UI 与前端代码目录（严禁出现 Emoji，严禁单行压缩堆积）
 UI_SOURCE_PREFIXES = (
-    "easytier-web/frontend/src/",
-    "easytier-gui/src/",
-    "easytier-web/frontend-lib/src/",
+    "vela-web/frontend/src/",
+    "vela-gui/src/",
+    "vela-web/frontend-lib/src/",
 )
 UI_EXTENSIONS = {".ts", ".tsx", ".css", ".vue"}
 
 # 需要强制 UTF-8 + LF 行尾的核心源码目录
 LF_SOURCE_PREFIXES = (
-    "easytier/src/",
-    "easytier-core/src/",
-    "easytier-web/src/",
-    "easytier-web/frontend/src/",
-    "easytier-gui/src/",
-    "easytier-gui/src-tauri/src/",
+    "vela/src/",
+    "vela-core/src/",
+    "vela-web/src/",
+    "vela-web/frontend/src/",
+    "vela-gui/src/",
+    "vela-gui/src-tauri/src/",
     "ci/",
 )
 LF_EXTENSIONS = {".rs", ".ts", ".tsx", ".css", ".vue", ".py", ".kt"}

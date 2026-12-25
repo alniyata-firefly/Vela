@@ -34,15 +34,15 @@ easytier-panic.log
 
 # web
 node_modules
-easytier-web/frontend-lib/src/generated/
-easytier-web/config-generator/dist/
-easytier-web/config-generator/src/generated/
+vela-web/frontend-lib/src/generated/
+vela-web/config-generator/dist/
+vela-web/config-generator/src/generated/
 
 .vite
 
-easytier-gui/src-tauri/*.dll
-easytier-gui/src-tauri/*.sys
-/easytier-contrib/easytier-ohrs/dist/
+vela-gui/src-tauri/*.dll
+vela-gui/src-tauri/*.sys
+/vela-contrib/vela-ohrs/dist/
 
 .direnv
 .flake-profile

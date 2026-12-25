@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Reusable Dual-Stack (IPv4 + IPv6) Integration & Regression Test Suite
-for EasyTier Built-in Linux BPF Relay Fast-Path (L1 XDP_DRV -> L2 TC-BPF -> L4 Userspace).
+for Vela Built-in Linux BPF Relay Fast-Path (L1 XDP_DRV -> L2 TC-BPF -> L4 Userspace).
 
 Runs 100% isolated inside temporary Linux network namespaces (`et_bpf_qa_*`)
 with NO external bpffs mount, NO external xdp_relay_ctl, and NO host network pollution.
@@ -20,8 +20,8 @@ import tempfile
 import threading
 import time
 
-DEFAULT_CORE = "/root/easytier-validation-20261215/lzo-source/target/debug/easytier-core"
-DEFAULT_CLI = "/root/easytier-validation-20261215/lzo-source/target/debug/easytier-cli"
+DEFAULT_CORE = "/root/easytier-validation-20261215/lzo-source/target/debug/vela-core"
+DEFAULT_CLI = "/root/easytier-validation-20261215/lzo-source/target/debug/vela-cli"
 POC_CTL = "/data/easytier/xdp-relay-poc-20261225/xdp_relay_ctl"
 POC_XDP_OBJ = "/data/easytier/xdp-relay-poc-20261225/easytier_xdp_relay.bpf.o"
 
@@ -345,12 +345,12 @@ def test_builtin_auto_and_off(et_core, et_cli, family, results):
                 assert 'accel_tier="tc_bpf"' in txt or "accel_tier=tc_bpf" in txt, f"Expected tc_bpf attach log:\n{txt}"
                 tc0 = ns_sh(NS_R, "tc filter show dev eth0 ingress", capture=True)
                 tc1 = ns_sh(NS_R, "tc filter show dev eth1 ingress", capture=True)
-                assert "easytier_tc_relay" in tc0 and "easytier_tc_relay" in tc1, f"Missing TC filter:\n{tc0}\n{tc1}"
+                assert "vela_tc_relay" in tc0 and "vela_tc_relay" in tc1, f"Missing TC filter:\n{tc0}\n{tc1}"
                 # Trigger 1 ping so BPF auto-learns both peers before measurement
                 ns_sh(NS_A, f"ping -c 3 -i 0.05 {ov_b} >/dev/null")
             else:
                 tc0 = ns_sh(NS_R, "tc filter show dev eth0 ingress 2>/dev/null || true", capture=True)
-                assert "easytier_tc_relay" not in tc0, f"Unexpected TC filter when mode=off: {tc0}"
+                assert "vela_tc_relay" not in tc0, f"Unexpected TC filter when mode=off: {tc0}"
 
             cs_a0 = get_udp_csum_errors(NS_A, family)
             cs_b0 = get_udp_csum_errors(NS_B, family)
@@ -361,7 +361,7 @@ def test_builtin_auto_and_off(et_core, et_cli, family, results):
             cs_a1 = get_udp_csum_errors(NS_A, family)
             cs_b1 = get_udp_csum_errors(NS_B, family)
 
-            # Wait 2.3s for stats sync tick to flush BPF counters into easytier-core stats_manager
+            # Wait 2.3s for stats sync tick to flush BPF counters into vela-core stats_manager
             time.sleep(2.3)
             fwd_pkts, fwd_bytes = read_relay_fwd_stats(et_cli)
 
@@ -370,7 +370,7 @@ def test_builtin_auto_and_off(et_core, et_cli, family, results):
             assert rx_bytes > 5_000_000, f"Too few TCP bytes transferred: {rx_bytes}"
             if mode == "auto":
                 assert cpu_pct < 10.0, f"Expected near-zero Relay CPU under built-in TC-BPF, got {cpu_pct:.1f}%"
-                assert fwd_bytes > 5_000_000, f"BPF offloaded stats did not sync into easytier-core stats_manager (got {fwd_bytes} B)"
+                assert fwd_bytes > 5_000_000, f"BPF offloaded stats did not sync into vela-core stats_manager (got {fwd_bytes} B)"
 
             # Verify clean filter removal on graceful SIGTERM shutdown
             p_r.send_signal(signal.SIGTERM)
@@ -378,7 +378,7 @@ def test_builtin_auto_and_off(et_core, et_cli, family, results):
             if mode == "auto":
                 tc_after0 = ns_sh(NS_R, "tc filter show dev eth0 ingress 2>/dev/null || true", capture=True)
                 tc_after1 = ns_sh(NS_R, "tc filter show dev eth1 ingress 2>/dev/null || true", capture=True)
-                assert "easytier_tc_relay" not in tc_after0 and "easytier_tc_relay" not in tc_after1, \
+                assert "vela_tc_relay" not in tc_after0 and "vela_tc_relay" not in tc_after1, \
                     f"TC filter leaked after SIGTERM:\n{tc_after0}\n{tc_after1}"
                 print(f"[PASS] v{family} Graceful SIGTERM automatically detached TC-BPF filters cleanly")
 
@@ -544,7 +544,7 @@ def test_builtin_watchdog_blackhole(et_core, results):
         assert recovered, "Built-in watchdog did not auto-demote XDP blackhole to L2 TC-BPF!"
         el = round(time.monotonic() - t0, 2)
         tc0 = ns_sh(NS_R, "tc filter show dev eth0 ingress", capture=True)
-        assert "easytier_tc_relay" in tc0
+        assert "vela_tc_relay" in tc0
         print(f"[PASS] Built-in Watchdog auto-detected XDP blackhole & recovered on L2 TC-BPF in {el}s")
         results["builtin_watchdog_recovery"] = {"recovered": True, "elapsed_sec": el}
     finally:

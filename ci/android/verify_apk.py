@@ -53,7 +53,7 @@ def main():
     check(bool(re.fullmatch("[0-9a-f]{40}", args.commit)), "full source commit required")
     check(run(["git", "-C", args.source, "rev-parse", "HEAD"]).strip() == args.commit,
           "verification source differs from the requested commit")
-    config = json.loads((args.source / "easytier-gui/src-tauri/tauri.conf.json").read_text())
+    config = json.loads((args.source / "vela-gui/src-tauri/tauri.conf.json").read_text())
     version = config["version"]
     aapt = args.sdk / "build-tools/35.0.0/aapt"
     apksigner = args.sdk / "build-tools/35.0.0/apksigner"
@@ -110,11 +110,11 @@ def main():
         frozen = json.loads(args.frontend_manifest.read_text())
         check(frozen["source_commit"] == args.commit and frozen["version"] == version,
               "frontend input freeze differs from the requested release")
-        frontend_proof = verify_native_assets(args.native.parent, library, args.source / "easytier-gui/dist", frozen)
+        frontend_proof = verify_native_assets(args.native.parent, library, args.source / "vela-gui/dist", frozen)
         for entry in archive.namelist():
             check(not entry.lower().endswith((".jks", ".keystore", ".p12", "keystore.properties", "release.properties")),
                   "private signing files were packaged")
-    mapping = args.source / "easytier-gui/src-tauri/gen/android/app/build/outputs/mapping/arm64Release/mapping.txt"
+    mapping = args.source / "vela-gui/src-tauri/gen/android/app/build/outputs/mapping/arm64Release/mapping.txt"
     check(mapping.is_file(), "R8 mapping required to verify the reflected JNI bridge")
     bridge = verify_apk_bridge(args.apk, mapping)
     proof = {

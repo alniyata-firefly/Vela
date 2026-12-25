@@ -16,7 +16,7 @@ import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CANONICAL = ROOT / "assets/brand/easytier.svg"
+CANONICAL = ROOT / "assets/brand/vela.svg"
 ICONS = ROOT / "easytier-gui/src-tauri/icons"
 ANDROID_RES = ROOT / "easytier-gui/src-tauri/gen/android/app/src/main/res"
 PLUGIN_DRAWABLE = ROOT / "tauri-plugin-vpnservice/android/src/main/res/drawable"
@@ -169,7 +169,7 @@ def generate(command, evidence):
             directory / "favicon.svg": CANONICAL,
             directory / "favicon.ico": ICONS / "icon.ico",
             directory / "apple-touch-icon.png": ICONS / "ios/AppIcon-60x60@3x.png",
-            directory / "easytier.png": ICONS / "icon.png",
+            directory / "vela.png": ICONS / "icon.png",
         })
     for destination, source in web_copies.items():
         destination.parent.mkdir(parents=True, exist_ok=True)

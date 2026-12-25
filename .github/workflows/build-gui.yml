@@ -122,8 +122,8 @@ jobs:
           set -euo pipefail
           test "$(protoc --version | tr -d '\r')" = 'libprotoc 35.1'
           python ci/gui/test_helpers.py
-          pnpm --dir easytier-gui build
-          work="$RUNNER_TEMP/easytier-gui-$GUI_TARGET"
+          pnpm --dir vela-gui build
+          work="$RUNNER_TEMP/vela-gui-$GUI_TARGET"
           prepare_args=(--target "$GUI_TARGET" --work "$work")
           if [[ "$RUNNER_OS" == macOS && "$MACOS_SIGN" == true ]]; then
             prepare_args+=(--macos-sign)
@@ -136,7 +136,7 @@ jobs:
 
       - name: Build Windows or unsigned macOS packages
         if: runner.os == 'Windows' || !inputs.macos-sign
-        working-directory: easytier-gui
+        working-directory: vela-gui
         run: |
           set -euo pipefail
           pnpm exec tauri build --ci --target "$GUI_TARGET" --bundles '${{ matrix.bundles }}' \
@@ -171,7 +171,7 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          projectPath: easytier-gui
+          projectPath: vela-gui
           args: --ci --target ${{ matrix.target }} --bundles app,dmg --features custom-protocol --config "${{ env.GUI_WORK }}/tauri-ci.json" -- --locked
 
       - name: Notarize and staple signed DMG

@@ -17,9 +17,9 @@ class PayloadGateTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.source = Path(cls.temp.name) / 'source'
         cls.release = Path(cls.temp.name) / 'release'
-        cls.dist = cls.source / 'easytier-gui/dist'
+        cls.dist = cls.source / 'vela-gui/dist'
         cls.dist.mkdir(parents=True)
-        cls.assets = cls.release / 'build/easytier-gui-test/out/tauri-codegen-assets'
+        cls.assets = cls.release / 'build/vela-gui-test/out/tauri-codegen-assets'
         cls.assets.mkdir(parents=True)
         content = {'index.html': b'<html><script type="module" src="/assets/current.js"></script><link rel="stylesheet" href="/assets/current.css"></html>',
                    'assets/current.js': b'console.log("current React revision")',

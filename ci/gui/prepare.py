@@ -14,7 +14,7 @@ from frontend_assets import Head, freeze_frontend
 
 TARGETS = {'x86_64-pc-windows-msvc', 'x86_64-apple-darwin', 'aarch64-apple-darwin'}
 IDENTIFIER = 'com.kkrainbow.easytier'
-PRODUCT = 'easytier-gui'
+PRODUCT = 'vela-gui'
 
 
 def sha(path):
@@ -34,25 +34,25 @@ def main():
     args = parser.parse_args()
     source, work = args.source.resolve(), args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    config = json.loads((source / 'easytier-gui/src-tauri/tauri.conf.json').read_text())
-    windows = json.loads((source / 'easytier-gui/src-tauri/tauri.windows.conf.json').read_text())
-    cargo = tomllib.loads((source / 'easytier-gui/src-tauri/Cargo.toml').read_text())
-    expected_version = tomllib.loads((source / 'easytier/Cargo.toml').read_text())['package']['version']
+    config = json.loads((source / 'vela-gui/src-tauri/tauri.conf.json').read_text())
+    windows = json.loads((source / 'vela-gui/src-tauri/tauri.windows.conf.json').read_text())
+    cargo = tomllib.loads((source / 'vela-gui/src-tauri/Cargo.toml').read_text())
+    expected_version = tomllib.loads((source / 'vela/Cargo.toml').read_text())['package']['version']
     if config['version'] != expected_version or config['identifier'] != IDENTIFIER or config['productName'] != PRODUCT:
         raise RuntimeError('GUI version or existing application identity changed')
-    if windows['bundle']['externalBin'] != [] or 'easytier-core' not in cargo['dependencies']:
+    if windows['bundle']['externalBin'] != [] or 'vela-core' not in cargo['dependencies']:
         raise RuntimeError('The GUI must contain Core as a Rust dependency, without external Core executables')
-    dist = source / 'easytier-gui/dist'
+    dist = source / 'vela-gui/dist'
     frontend = freeze_frontend(dist)
     overlay = {'build': {'beforeBuildCommand': None}, 'bundle': {'externalBin': []}}
     vendor = []
     if args.target.endswith('windows-msvc'):
         for name in ['Packet.dll', 'wintun.dll', 'WinDivert64.sys']:
-            original = source / 'easytier/third_party/x86_64' / name
-            destination = source / 'easytier-gui/src-tauri' / name
+            original = source / 'vela/third_party/x86_64' / name
+            destination = source / 'vela-gui/src-tauri' / name
             shutil.copyfile(original, destination)
             vendor.append({'name': name, 'sha256': sha(original)})
-        icon = source / 'easytier-gui/src-tauri/icons/icon.ico'
+        icon = source / 'vela-gui/src-tauri/icons/icon.ico'
         if '"' in str(icon) or '$' in str(icon):
             raise RuntimeError('Unsafe NSIS icon path')
         # The locked Tauri CLI 2.7.1 supports installerHooks, but not the newer
@@ -73,7 +73,7 @@ def main():
                 'expected_core_version': config['version'] + '-' + describe,
                 'target': args.target, 'identifier': IDENTIFIER, 'product_name': PRODUCT,
                 'core_embedded': True, 'external_bin': [], **frontend, 'vendor_files': vendor,
-                'brand_files': {name: sha(source / 'easytier-gui/src-tauri/icons' / name)
+                'brand_files': {name: sha(source / 'vela-gui/src-tauri/icons' / name)
                                 for name in ['icon.ico', 'icon.icns', 'icon.png']},
                 'macos_developer_id_requested': args.macos_sign}
     (work / 'source-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

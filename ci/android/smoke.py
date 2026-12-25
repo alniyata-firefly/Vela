@@ -487,7 +487,7 @@ def environment(source, output):
         "CARGO_TARGET_DIR": str(output / "cargo-target"), "GRADLE_USER_HOME": str(output / "gradle-home"),
         "ANDROID_USER_HOME": str(output / "android-home"), "ANDROID_AVD_HOME": str(output / "avd"),
         "GRADLE_OPTS": "-Dorg.gradle.jvmargs=-Xmx2048m -Dorg.gradle.workers.max=2 -Dorg.gradle.daemon=false -Dorg.gradle.parallel=false",
-        "ET_ANDROID_OVERLAY_ROOT": str(source / "easytier-gui/src-tauri/gen/android"),
+        "ET_ANDROID_OVERLAY_ROOT": str(source / "vela-gui/src-tauri/gen/android"),
     })
     env["PATH"] = os.pathsep.join([str(sdk / "platform-tools"), str(sdk / "emulator"),
                                    str(sdk / "cmdline-tools/latest/bin"),
@@ -496,7 +496,7 @@ def environment(source, output):
 
 
 def build(source, output, env):
-    gui = source / "easytier-gui"
+    gui = source / "vela-gui"
     android = gui / "src-tauri/gen/android"
     pnpm = shutil.which("pnpm", path=env["PATH"])
     if not pnpm:

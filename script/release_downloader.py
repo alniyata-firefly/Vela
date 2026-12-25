@@ -19,10 +19,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
-REPOSITORY = "alniyata-firefly/easytier"
+REPOSITORY = "alniyata-firefly/Vela"
 API = "https://api.github.com/repos/" + REPOSITORY
 RELEASES = "https://github.com/" + REPOSITORY + "/releases"
-FILES = {"easytier-core", "easytier-cli", "easytier-web", "LICENSE", "source.json"}
+FILES = {"vela-core", "vela-cli", "vela-web", "LICENSE", "source.json"}
 TARGETS = {"x86_64": "x86_64-unknown-linux-musl", "aarch64": "aarch64-unknown-linux-musl"}
 MAX_DOWNLOAD = 2 * 1024 ** 3
 
@@ -69,7 +69,7 @@ def select_assets(release, arch):
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
         raise ValueError("Release tag must be a version such as v2.7.2")
     version = tag[1:]
-    pattern = re.compile(r"easytier-linux-" + re.escape(arch) + "-" + re.escape(version) + r"-([0-9a-f]{8})\.tar\.gz")
+    pattern = re.compile(r"vela-linux-" + re.escape(arch) + "-" + re.escape(version) + r"-([0-9a-f]{8})\.tar\.gz")
     assets = release.get("assets", [])
     packages = [item for item in assets if pattern.fullmatch(item.get("name", ""))]
     checksums = [item for item in assets if item.get("name") == "SHA256SUMS"]
@@ -125,7 +125,7 @@ def unpack(package, directory, version, commit, arch):
             if item.name not in FILES or item.name in names:
                 raise ValueError("Archive contains duplicate, missing or unexpected paths")
             names.add(item.name)
-            limit = 512 * 1024 ** 2 if item.name.startswith("easytier-") else 1024 ** 2
+            limit = 512 * 1024 ** 2 if item.name.startswith("vela-") else 1024 ** 2
             if item.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or item.sparse is not None or not 0 <= item.size <= limit:
                 raise ValueError("Archive must contain only the expected ordinary files")
             total += item.size
@@ -139,7 +139,7 @@ def unpack(package, directory, version, commit, arch):
             target = directory / item.name
             with archive.extractfile(item) as source, target.open("xb") as output:
                 shutil.copyfileobj(source, output)
-            target.chmod(0o755 if item.name.startswith("easytier-") else 0o644)
+            target.chmod(0o755 if item.name.startswith("vela-") else 0o644)
     source = json.loads((directory / "source.json").read_text(encoding="utf-8"))
     if not isinstance(source, dict):
         raise ValueError("Archive source identity is invalid")
@@ -156,7 +156,7 @@ def install_release(release, arch, directory, downloader=download):
     directory = Path(os.path.abspath(os.path.expanduser(str(directory))))
     require_empty(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".easytier-download-", dir=directory.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".vela-download-", dir=directory.parent) as temporary:
         temporary = Path(temporary)
         sums_path = temporary / "SHA256SUMS"
         downloader(asset_url(checksums, release["tag_name"]), sums_path, 5 * 1024 ** 2)
@@ -177,7 +177,7 @@ def install_release(release, arch, directory, downloader=download):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="latest", help="latest or a release tag such as v2.7.2")
-    parser.add_argument("--directory", type=Path, default=Path.cwd() / "easytier", help="new or empty destination directory")
+    parser.add_argument("--directory", type=Path, default=Path.cwd() / "vela", help="new or empty destination directory")
     args = parser.parse_args(argv)
     if platform.system() != "Linux":
         parser.error("This entry is for Linux; use install.ps1 for Windows GUI downloads")
@@ -188,9 +188,9 @@ def main(argv=None):
     require_empty(Path(os.path.abspath(os.path.expanduser(str(args.directory)))))
     directory = install_release(get_release(args.version), arch, args.directory)
     print("Verified release installed in " + str(directory))
-    print("Core: " + str(directory / "easytier-core"))
-    print("CLI:  " + str(directory / "easytier-cli"))
-    print("Web:  " + str(directory / "easytier-web"))
+    print("Core: " + str(directory / "vela-core"))
+    print("CLI:  " + str(directory / "vela-cli"))
+    print("Web:  " + str(directory / "vela-web"))
     print("Services and configuration are managed separately. For upgrades, switch to this directory manually.")
 
 

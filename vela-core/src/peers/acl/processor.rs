@@ -1,0 +1,1712 @@
+use std::{
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    net::{IpAddr, SocketAddr},
+    str::FromStr as _,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use quanta::Instant;
+
+use crate::foundation::token_bucket::TokenBucket;
+use dashmap::DashMap;
+use tokio::task::JoinSet;
+use vela_proto::acl::*;
+
+/// 限速器查找键，使用规则指纹避免热路径字符串分配。
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct RateLimitKey {
+    pub chain_type: ChainType,
+    pub rule_priority: u32,
+    pub rule_fingerprint: u64,
+}
+
+impl RateLimitKey {
+    pub fn new(chain_type: ChainType, rule_priority: u32, rule_fingerprint: u64) -> Self {
+        Self {
+            chain_type,
+            rule_priority,
+            rule_fingerprint,
+        }
+    }
+}
+
+/// 限速器条目，记录令牌桶、速率配置与最近访问时间。
+pub struct RateLimitValue {
+    pub token_bucket: Arc<TokenBucket>,
+    pub rate: u32,
+    pub burst: u32,
+    pub last_update: Instant,
+}
+
+#[derive(Debug)]
+pub struct AtomicRuleStats {
+    rule: Option<Rule>,
+    packet_count: AtomicU64,
+    byte_count: AtomicU64,
+}
+
+impl AtomicRuleStats {
+    fn new(rule: Option<Rule>) -> Self {
+        Self {
+            rule,
+            packet_count: AtomicU64::new(0),
+            byte_count: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, packet_size: usize) {
+        self.packet_count.fetch_add(1, Ordering::Relaxed);
+        self.byte_count
+            .fetch_add(packet_size as u64, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> RuleStats {
+        RuleStats {
+            rule: self.rule.clone(),
+            stat: Some(StatItem {
+                packet_count: self.packet_count.load(Ordering::Relaxed),
+                byte_count: self.byte_count.load(Ordering::Relaxed),
+            }),
+        }
+    }
+}
+
+/// 规则标识枚举，延迟格式化以避免热路径字符串分配。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleId {
+    Priority(u32),
+    Stateful(u32),
+    Default,
+}
+
+impl RuleId {
+    pub fn to_string_cached(&self) -> String {
+        match self {
+            RuleId::Priority(priority) => priority.to_string(),
+            RuleId::Stateful(priority) => format!("stateful-{}", priority),
+            RuleId::Default => "default".to_string(),
+        }
+    }
+
+    pub fn as_str(&self) -> String {
+        self.to_string_cached()
+    }
+}
+
+/// 预编译后的 ACL 规则结构，用于热路径快速匹配。
+#[derive(Debug, Clone)]
+pub struct FastLookupRule {
+    pub priority: u32,
+    pub protocol: Protocol,
+    pub src_ip_ranges: Vec<cidr::IpCidr>,
+    pub dst_ip_ranges: Vec<cidr::IpCidr>,
+    pub src_port_ranges: Vec<(u16, u16)>,
+    pub dst_port_ranges: Vec<(u16, u16)>,
+    pub source_groups: HashSet<String>,
+    pub destination_groups: HashSet<String>,
+    pub action: Action,
+    pub enabled: bool,
+    pub stateful: bool,
+    pub rate_limit: u32,
+    pub burst_limit: u32,
+    pub rule_fingerprint: u64,
+    pub invalid_matcher: bool,
+    pub rule_stats: Arc<AtomicRuleStats>,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct AclCacheKey {
+    pub chain_type: ChainType,
+    pub protocol: Protocol,
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub src_groups: Arc<Vec<String>>,
+    pub dst_groups: Arc<Vec<String>>,
+}
+
+impl AclCacheKey {
+    pub fn from_packet_info(packet_info: &PacketInfo, chain_type: ChainType) -> Self {
+        Self {
+            chain_type,
+            protocol: packet_info.protocol,
+            src_ip: packet_info.src_ip,
+            dst_ip: packet_info.dst_ip,
+            src_port: packet_info.src_port.unwrap_or(0),
+            dst_port: packet_info.dst_port.unwrap_or(0),
+            src_groups: packet_info.src_groups.clone(),
+            dst_groups: packet_info.dst_groups.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AclCacheEntry {
+    pub matched_rule: RuleId,
+    pub last_access: Instant,
+    pub conn_track_key: Option<String>,
+    pub rate_limit_keys: Vec<(RateLimitKey, u32, u32)>,
+    pub acl_result: Option<AclResult>,
+    pub rule_stats_vec: Vec<Arc<AtomicRuleStats>>,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct PacketInfo {
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub protocol: Protocol,
+    pub packet_size: usize,
+    pub src_groups: Arc<Vec<String>>,
+    pub dst_groups: Arc<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AclResult {
+    pub action: Action,
+    pub matched_rule: Option<RuleId>,
+    pub should_log: bool,
+    pub log_context: Option<AclLogContext>,
+}
+
+impl AclResult {
+    pub fn matched_rule_str(&self) -> Option<String> {
+        self.matched_rule.as_ref().map(|rule| rule.as_str())
+    }
+}
+
+/// 延迟构造 ACL 日志消息所需的上下文。
+#[derive(Debug, Clone)]
+pub enum AclLogContext {
+    StatefulMatch {
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+    },
+    RuleMatch {
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        action: Action,
+    },
+    DefaultDrop,
+    DefaultAllow,
+    UnsupportedChainType,
+    RateLimitDrop,
+}
+
+impl AclLogContext {
+    pub fn to_message(&self) -> String {
+        match self {
+            AclLogContext::StatefulMatch { src_ip, dst_ip } => {
+                format!("Stateful match: {} -> {}", src_ip, dst_ip)
+            }
+            AclLogContext::RuleMatch {
+                src_ip,
+                dst_ip,
+                action,
+            } => {
+                format!("Rule match: {} -> {} action: {:?}", src_ip, dst_ip, action)
+            }
+            AclLogContext::DefaultDrop => "No matching rule, default drop".to_string(),
+            AclLogContext::DefaultAllow => "No matching rule, default allow".to_string(),
+            AclLogContext::UnsupportedChainType => "Unsupported chain type".to_string(),
+            AclLogContext::RateLimitDrop => "Rate limit drop".to_string(),
+        }
+    }
+}
+
+pub type SharedState = (
+    Arc<DashMap<String, ConnTrackEntry>>,
+    Arc<DashMap<RateLimitKey, RateLimitValue>>,
+    Arc<DashMap<AclStatKey, u64>>,
+);
+
+/// 无内部写锁的 ACL 规则处理器；规则列表构造后不可变。
+pub struct AclProcessor {
+    inbound_rules: Vec<FastLookupRule>,
+    outbound_rules: Vec<FastLookupRule>,
+    forward_rules: Vec<FastLookupRule>,
+
+    default_inbound_action: Action,
+    default_outbound_action: Action,
+    default_forward_action: Action,
+
+    default_rule_stats: Arc<AtomicRuleStats>,
+
+    // 连接跟踪表，热更新时可在新旧处理器间共享。
+    conn_track: Arc<DashMap<String, ConnTrackEntry>>,
+    rate_limiters: Arc<DashMap<RateLimitKey, RateLimitValue>>,
+
+    rule_cache: Arc<DashMap<AclCacheKey, AclCacheEntry>>,
+    cache_max_size: usize,
+    cache_cleanup_interval: Duration,
+
+    stats: Arc<DashMap<AclStatKey, u64>>,
+
+    tasks: JoinSet<()>,
+}
+
+impl AclProcessor {
+    /// 根据 ACL 配置构造预编译的不可变规则处理器。
+    pub fn new(acl_config: Acl) -> Self {
+        Self::new_with_shared_state(acl_config, None, None, None)
+    }
+
+    /// 构造新处理器并复用已有连接跟踪、限速与统计状态，供规则热更新使用。
+    pub fn new_with_shared_state(
+        acl_config: Acl,
+        conn_track: Option<Arc<DashMap<String, ConnTrackEntry>>>,
+        rate_limiters: Option<Arc<DashMap<RateLimitKey, RateLimitValue>>>,
+        stats: Option<Arc<DashMap<AclStatKey, u64>>>,
+    ) -> Self {
+        let (inbound_rules, outbound_rules, forward_rules) = Self::build_rules(&acl_config);
+        let (default_inbound_action, default_outbound_action, default_forward_action) =
+            Self::build_default_actions(&acl_config);
+        let tasks = JoinSet::new();
+
+        let mut processor = Self {
+            inbound_rules,
+            outbound_rules,
+            forward_rules,
+
+            default_inbound_action,
+            default_outbound_action,
+            default_forward_action,
+
+            default_rule_stats: Arc::new(AtomicRuleStats::new(None)),
+            conn_track: conn_track.unwrap_or_else(|| Arc::new(DashMap::new())),
+            rate_limiters: rate_limiters.unwrap_or_else(|| Arc::new(DashMap::new())),
+            // 每次重建处理器均使用空缓存，避免旧规则命中残留。
+            rule_cache: Arc::new(DashMap::new()),
+            cache_max_size: 1024,
+            cache_cleanup_interval: Duration::from_secs(20),
+            stats: stats.unwrap_or_else(|| Arc::new(DashMap::new())),
+            tasks,
+        };
+
+        processor.start_cache_cleanup_task();
+        processor
+    }
+
+    fn build_default_actions(acl_config: &Acl) -> (Action, Action, Action) {
+        let default_inbound_action = acl_config
+            .acl_v1
+            .as_ref()
+            .and_then(|v1| {
+                v1.chains
+                    .iter()
+                    .find(|c| c.enabled && c.chain_type == ChainType::Inbound as i32)
+            })
+            .map(|c| c.default_action())
+            .unwrap_or(Action::Allow);
+
+        let default_outbound_action = acl_config
+            .acl_v1
+            .as_ref()
+            .and_then(|v1| {
+                v1.chains
+                    .iter()
+                    .find(|c| c.enabled && c.chain_type == ChainType::Outbound as i32)
+            })
+            .map(|c| c.default_action())
+            .unwrap_or(Action::Allow);
+
+        let default_forward_action = acl_config
+            .acl_v1
+            .as_ref()
+            .and_then(|v1| {
+                v1.chains
+                    .iter()
+                    .find(|c| c.enabled && c.chain_type == ChainType::Forward as i32)
+            })
+            .map(|c| c.default_action())
+            .unwrap_or(Action::Allow);
+
+        (
+            default_inbound_action,
+            default_outbound_action,
+            default_forward_action,
+        )
+    }
+
+    fn build_rules(
+        acl_config: &Acl,
+    ) -> (
+        Vec<FastLookupRule>,
+        Vec<FastLookupRule>,
+        Vec<FastLookupRule>,
+    ) {
+        let mut inbound_rules = Vec::new();
+        let mut outbound_rules = Vec::new();
+        let mut forward_rules = Vec::new();
+
+        if let Some(ref acl_v1) = acl_config.acl_v1 {
+            for chain in &acl_v1.chains {
+                if !chain.enabled {
+                    continue;
+                }
+
+                let rules = chain
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.enabled)
+                    .map(Self::convert_to_fast_lookup_rule)
+                    .collect::<Vec<_>>();
+
+                match chain.chain_type() {
+                    ChainType::Inbound => inbound_rules.extend(rules),
+                    ChainType::Outbound => outbound_rules.extend(rules),
+                    ChainType::Forward => forward_rules.extend(rules),
+                    _ => {}
+                }
+            }
+        }
+
+        // 同类型所有启用链合并后按优先级降序排列。
+        inbound_rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+        outbound_rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+        forward_rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+
+        tracing::info!(
+            "ACL rules built: {} inbound, {} outbound, {} forward",
+            inbound_rules.len(),
+            outbound_rules.len(),
+            forward_rules.len(),
+        );
+
+        (inbound_rules, outbound_rules, forward_rules)
+    }
+
+    fn start_cache_cleanup_task(&mut self) {
+        let rate_limiters = self.rate_limiters.clone();
+        let rule_cache = self.rule_cache.clone();
+        let cache_max_size = self.cache_max_size;
+        let cleanup_interval = self.cache_cleanup_interval;
+
+        self.tasks.spawn(async move {
+            let mut interval = crate::foundation::time::interval(cleanup_interval);
+            loop {
+                interval.tick().await;
+                Self::cleanup_cache(&rule_cache, cache_max_size);
+                rule_cache.shrink_to_fit();
+
+                rate_limiters.retain(|_, value| value.last_update.elapsed() < cleanup_interval);
+                rate_limiters.shrink_to_fit();
+            }
+        });
+
+        let conn_track = self.conn_track.clone();
+        self.tasks.spawn(async move {
+            let mut interval = crate::foundation::time::interval(cleanup_interval);
+            loop {
+                interval.tick().await;
+                Self::cleanup_expired_connections(conn_track.clone(), 60);
+                conn_track.shrink_to_fit();
+            }
+        });
+    }
+
+    fn cleanup_cache(cache: &DashMap<AclCacheKey, AclCacheEntry>, max_size: usize) {
+        // 先移除超过 15 秒未命中的缓存条目。
+        let expired_timepoint = Instant::now()
+            .checked_sub(Duration::from_secs(15))
+            .unwrap_or(Instant::now());
+        cache.retain(|_, entry| entry.last_access > expired_timepoint);
+
+        let current_size = cache.len();
+        if current_size <= max_size {
+            return;
+        }
+
+        // 超出上限时按最近访问时间淘汰最旧条目，并额外预留 20% 空间。
+        let mut entries: Vec<(AclCacheKey, Instant)> = cache
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().last_access))
+            .collect();
+
+        entries.sort_by_key(|(_, last_access)| *last_access);
+
+        let to_remove = current_size - max_size + (max_size / 5);
+        for (key, _) in entries.into_iter().take(to_remove) {
+            cache.remove(&key);
+        }
+
+        tracing::debug!(
+            "Cache cleanup completed: removed {} entries, current size: {}",
+            to_remove,
+            cache.len()
+        );
+    }
+
+    pub(crate) fn process_packet_with_cache_entry(
+        &self,
+        packet_info: &PacketInfo,
+        cache_entry: &AclCacheEntry,
+    ) -> AclResult {
+        for (rate_limit_key, rate, burst) in cache_entry.rate_limit_keys.iter() {
+            if !self.check_rate_limit(rate_limit_key, *rate, *burst, true) {
+                return AclResult {
+                    action: Action::Drop,
+                    matched_rule: Some(cache_entry.matched_rule.clone()),
+                    should_log: false,
+                    log_context: Some(AclLogContext::RateLimitDrop),
+                };
+            }
+        }
+
+        if let Some(conn_track_key) = cache_entry.conn_track_key.as_ref() {
+            self.check_connection_state(conn_track_key, packet_info);
+        }
+
+        self.inc_cache_entry_stats(cache_entry, packet_info);
+
+        cache_entry.acl_result.clone().unwrap()
+    }
+
+    fn inc_cache_entry_stats(&self, cache_entry: &AclCacheEntry, packet_info: &PacketInfo) {
+        for rule_stats in cache_entry.rule_stats_vec.iter() {
+            rule_stats.record(packet_info.packet_size);
+        }
+    }
+
+    pub fn default_action(&self, chain_type: ChainType) -> Action {
+        match chain_type {
+            ChainType::Inbound => self.default_inbound_action,
+            ChainType::Outbound => self.default_outbound_action,
+            ChainType::Forward => self.default_forward_action,
+            _ => Action::Drop,
+        }
+    }
+
+    pub fn get_rules_stats(&self) -> Vec<RuleStats> {
+        let mut stats: Vec<RuleStats> = Vec::new();
+        for rule in self.inbound_rules.iter() {
+            stats.push(rule.rule_stats.snapshot());
+        }
+        for rule in self.outbound_rules.iter() {
+            stats.push(rule.rule_stats.snapshot());
+        }
+        for rule in self.forward_rules.iter() {
+            stats.push(rule.rule_stats.snapshot());
+        }
+        stats
+    }
+
+    pub fn process_packet(&self, packet_info: &PacketInfo, chain_type: ChainType) -> AclResult {
+        let cache_key = AclCacheKey::from_packet_info(packet_info, chain_type);
+
+        if let Some(mut cached) = self.rule_cache.get_mut(&cache_key) {
+            cached.last_access = Instant::now();
+
+            self.increment_stat(AclStatKey::CacheHits);
+            return self.process_packet_with_cache_entry(packet_info, &cached);
+        }
+
+        let rules = match chain_type {
+            ChainType::Inbound => &self.inbound_rules,
+            ChainType::Outbound => &self.outbound_rules,
+            ChainType::Forward => &self.forward_rules,
+            _ => {
+                return AclResult {
+                    action: Action::Drop,
+                    matched_rule: Some(RuleId::Default),
+                    should_log: false,
+                    log_context: Some(AclLogContext::UnsupportedChainType),
+                };
+            }
+        };
+
+        let mut cache_entry = AclCacheEntry {
+            matched_rule: RuleId::Default,
+            last_access: Instant::now(),
+            conn_track_key: None,
+            rate_limit_keys: vec![],
+            acl_result: None,
+            rule_stats_vec: vec![],
+        };
+
+        for rule in rules.iter() {
+            if !rule.enabled || !self.rule_matches(rule, packet_info) {
+                continue;
+            }
+
+            if rule.rate_limit > 0 {
+                let rule_key = RateLimitKey::new(chain_type, rule.priority, rule.rule_fingerprint);
+                cache_entry.rate_limit_keys.push((
+                    rule_key.clone(),
+                    rule.rate_limit,
+                    rule.burst_limit,
+                ));
+                if !self.check_rate_limit(&rule_key, rule.rate_limit, rule.burst_limit, true) {
+                    // 触发限速提前返回前计入一次规则命中统计。
+                    rule.rule_stats.record(packet_info.packet_size);
+                    return AclResult {
+                        action: Action::Drop,
+                        matched_rule: Some(RuleId::Priority(rule.priority)),
+                        should_log: false,
+                        log_context: Some(AclLogContext::RateLimitDrop),
+                    };
+                }
+            }
+
+            if rule.stateful && rule.action == Action::Allow {
+                let conn_track_key = self.conn_track_key(packet_info);
+                self.check_connection_state(&conn_track_key, packet_info);
+                if !cache_entry
+                    .rule_stats_vec
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &rule.rule_stats))
+                {
+                    cache_entry.rule_stats_vec.push(rule.rule_stats.clone());
+                }
+                cache_entry.matched_rule = RuleId::Stateful(rule.priority);
+                cache_entry.conn_track_key = Some(conn_track_key);
+                cache_entry.acl_result = Some(AclResult {
+                    action: Action::Allow,
+                    matched_rule: Some(RuleId::Stateful(rule.priority)),
+                    should_log: false,
+                    log_context: Some(AclLogContext::StatefulMatch {
+                        src_ip: packet_info.src_ip,
+                        dst_ip: packet_info.dst_ip,
+                    }),
+                });
+            } else {
+                if !cache_entry
+                    .rule_stats_vec
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &rule.rule_stats))
+                {
+                    cache_entry.rule_stats_vec.push(rule.rule_stats.clone());
+                }
+                cache_entry.matched_rule = RuleId::Priority(rule.priority);
+                cache_entry.acl_result = Some(AclResult {
+                    action: rule.action,
+                    matched_rule: Some(RuleId::Priority(rule.priority)),
+                    should_log: false,
+                    log_context: Some(AclLogContext::RuleMatch {
+                        src_ip: packet_info.src_ip,
+                        dst_ip: packet_info.dst_ip,
+                        action: rule.action,
+                    }),
+                });
+            }
+
+            self.increment_stat(AclStatKey::RuleMatches);
+            self.inc_cache_entry_stats(&cache_entry, packet_info);
+            self.cache_result(&cache_key, cache_entry.clone());
+            return cache_entry.acl_result.clone().unwrap();
+        }
+
+        let default_action = match chain_type {
+            ChainType::Inbound => self.default_inbound_action,
+            ChainType::Outbound => self.default_outbound_action,
+            ChainType::Forward => self.default_forward_action,
+            _ => Action::Allow,
+        };
+
+        if default_action == Action::Drop {
+            self.increment_stat(AclStatKey::DefaultDrops);
+        } else {
+            self.increment_stat(AclStatKey::DefaultAllows);
+        }
+
+        let log_context = if default_action == Action::Drop {
+            AclLogContext::DefaultDrop
+        } else {
+            AclLogContext::DefaultAllow
+        };
+
+        cache_entry
+            .rule_stats_vec
+            .push(self.default_rule_stats.clone());
+        cache_entry.matched_rule = RuleId::Default;
+        cache_entry.acl_result = Some(AclResult {
+            action: default_action,
+            matched_rule: Some(RuleId::Default),
+            should_log: false,
+            log_context: Some(log_context),
+        });
+
+        self.inc_cache_entry_stats(&cache_entry, packet_info);
+        self.cache_result(&cache_key, cache_entry.clone());
+        cache_entry.acl_result.clone().unwrap()
+    }
+
+    pub fn get_shared_state(&self) -> SharedState {
+        (
+            self.conn_track.clone(),
+            self.rate_limiters.clone(),
+            self.stats.clone(),
+        )
+    }
+
+    fn cache_result(&self, cache_key: &AclCacheKey, cache_entry: AclCacheEntry) {
+        self.rule_cache.insert(cache_key.clone(), cache_entry);
+
+        if self.rule_cache.len() > self.cache_max_size * 2 {
+            let cache = self.rule_cache.clone();
+            let max_size = self.cache_max_size;
+            Self::cleanup_cache(&cache, max_size);
+        }
+    }
+
+    fn rule_matches(&self, rule: &FastLookupRule, packet_info: &PacketInfo) -> bool {
+        if rule.invalid_matcher {
+            return false;
+        }
+        if rule.protocol != Protocol::Any && rule.protocol as i32 != packet_info.protocol as i32 {
+            return false;
+        }
+
+        if !rule.src_ip_ranges.is_empty() {
+            let matches = rule
+                .src_ip_ranges
+                .iter()
+                .any(|cidr| match (cidr, packet_info.src_ip) {
+                    (cidr::IpCidr::V4(v4_cidr), IpAddr::V4(v4_addr)) => v4_cidr.contains(&v4_addr),
+                    (cidr::IpCidr::V6(v6_cidr), IpAddr::V6(v6_addr)) => v6_cidr.contains(&v6_addr),
+                    _ => false,
+                });
+            if !matches {
+                return false;
+            }
+        }
+
+        if !rule.dst_ip_ranges.is_empty() {
+            let matches = rule
+                .dst_ip_ranges
+                .iter()
+                .any(|cidr| match (cidr, packet_info.dst_ip) {
+                    (cidr::IpCidr::V4(v4_cidr), IpAddr::V4(v4_addr)) => v4_cidr.contains(&v4_addr),
+                    (cidr::IpCidr::V6(v6_cidr), IpAddr::V6(v6_addr)) => v6_cidr.contains(&v6_addr),
+                    _ => false,
+                });
+            if !matches {
+                return false;
+            }
+        }
+
+        if !rule.src_port_ranges.is_empty() {
+            let Some(src_port) = packet_info.src_port else {
+                return false;
+            };
+            let matches = rule
+                .src_port_ranges
+                .iter()
+                .any(|(start, end)| src_port >= *start && src_port <= *end);
+            if !matches {
+                return false;
+            }
+        }
+
+        if !rule.dst_port_ranges.is_empty() {
+            let Some(dst_port) = packet_info.dst_port else {
+                return false;
+            };
+            let matches = rule
+                .dst_port_ranges
+                .iter()
+                .any(|(start, end)| dst_port >= *start && dst_port <= *end);
+            if !matches {
+                return false;
+            }
+        }
+
+        if !rule.source_groups.is_empty() {
+            let matches = packet_info
+                .src_groups
+                .iter()
+                .any(|group| rule.source_groups.contains(group));
+            if !matches {
+                return false;
+            }
+        }
+
+        if !rule.destination_groups.is_empty() {
+            let matches = packet_info
+                .dst_groups
+                .iter()
+                .any(|group| rule.destination_groups.contains(group));
+            if !matches {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn conn_track_key(&self, packet_info: &PacketInfo) -> String {
+        format!(
+            "{:?}:{}:{}->{}:{}",
+            packet_info.protocol,
+            packet_info.src_ip,
+            packet_info.src_port.unwrap_or(0),
+            packet_info.dst_ip,
+            packet_info.dst_port.unwrap_or(0)
+        )
+    }
+
+    fn check_connection_state(&self, conn_track_key: &str, packet_info: &PacketInfo) {
+        self.conn_track
+            .entry(conn_track_key.to_string())
+            .and_modify(|entry| {
+                entry.last_seen = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                entry.packet_count += 1;
+                entry.byte_count += packet_info.packet_size as u64;
+                entry.state = ConnState::Established as i32;
+            })
+            .or_insert_with(|| ConnTrackEntry {
+                src_addr: Some(
+                    SocketAddr::new(packet_info.src_ip, packet_info.src_port.unwrap_or(0)).into(),
+                ),
+                dst_addr: Some(
+                    SocketAddr::new(packet_info.dst_ip, packet_info.dst_port.unwrap_or(0)).into(),
+                ),
+                protocol: packet_info.protocol as i32,
+                state: ConnState::New as i32,
+                created_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                last_seen: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                packet_count: 1,
+                byte_count: packet_info.packet_size as u64,
+            });
+    }
+
+    fn check_rate_limit(
+        &self,
+        rule_key: &RateLimitKey,
+        rate: u32,
+        burst: u32,
+        allow_create: bool,
+    ) -> bool {
+        if rate == 0 {
+            return true;
+        }
+
+        let mut rate_limiter = self
+            .rate_limiters
+            .entry(rule_key.clone())
+            .or_insert_with(|| {
+                if !allow_create {
+                    panic!("Rate limit bucket not found");
+                }
+                RateLimitValue {
+                    token_bucket: TokenBucket::new(burst as u64, rate as u64),
+                    rate,
+                    burst,
+                    last_update: Instant::now(),
+                }
+            });
+
+        if rate_limiter.rate != rate || rate_limiter.burst != burst {
+            rate_limiter.token_bucket = TokenBucket::new(burst as u64, rate as u64);
+            rate_limiter.rate = rate;
+            rate_limiter.burst = burst;
+        }
+
+        rate_limiter.last_update = Instant::now();
+        rate_limiter.token_bucket.try_consume(1)
+    }
+
+    fn rule_fingerprint(rule: &Rule) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        rule.name.hash(&mut hasher);
+        rule.priority.hash(&mut hasher);
+        rule.protocol.hash(&mut hasher);
+        rule.action.hash(&mut hasher);
+        rule.stateful.hash(&mut hasher);
+        rule.source_ips.hash(&mut hasher);
+        rule.destination_ips.hash(&mut hasher);
+        rule.source_ports.hash(&mut hasher);
+        rule.ports.hash(&mut hasher);
+        rule.source_groups.hash(&mut hasher);
+        rule.destination_groups.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn convert_to_fast_lookup_rule(rule: &Rule) -> FastLookupRule {
+        let mut invalid_matcher = false;
+        let mut src_ip_ranges = Vec::with_capacity(rule.source_ips.len());
+        for raw in &rule.source_ips {
+            if let Some(cidr) = Self::convert_ip_inet_to_cidr(raw.as_str()) {
+                src_ip_ranges.push(cidr);
+            } else {
+                tracing::warn!(rule = %rule.name, value = %raw, "invalid ACL source_ips CIDR; disabling rule match");
+                invalid_matcher = true;
+            }
+        }
+
+        let mut dst_ip_ranges = Vec::with_capacity(rule.destination_ips.len());
+        for raw in &rule.destination_ips {
+            if let Some(cidr) = Self::convert_ip_inet_to_cidr(raw.as_str()) {
+                dst_ip_ranges.push(cidr);
+            } else {
+                tracing::warn!(rule = %rule.name, value = %raw, "invalid ACL destination_ips CIDR; disabling rule match");
+                invalid_matcher = true;
+            }
+        }
+
+        let mut src_port_ranges = Vec::with_capacity(rule.source_ports.len());
+        for raw in &rule.source_ports {
+            if let Some(range) = parse_port_range(raw) {
+                src_port_ranges.push(range);
+            } else {
+                tracing::warn!(rule = %rule.name, value = %raw, "invalid ACL source_ports entry; disabling rule match");
+                invalid_matcher = true;
+            }
+        }
+
+        let mut dst_port_ranges = Vec::with_capacity(rule.ports.len());
+        for raw in &rule.ports {
+            if let Some(range) = parse_port_range(raw) {
+                dst_port_ranges.push(range);
+            } else {
+                tracing::warn!(rule = %rule.name, value = %raw, "invalid ACL ports entry; disabling rule match");
+                invalid_matcher = true;
+            }
+        }
+
+        let rule_fingerprint = Self::rule_fingerprint(rule);
+
+        FastLookupRule {
+            priority: rule.priority,
+            protocol: rule.protocol(),
+            src_ip_ranges,
+            dst_ip_ranges,
+            src_port_ranges,
+            dst_port_ranges,
+            source_groups: rule.source_groups.iter().cloned().collect(),
+            destination_groups: rule.destination_groups.iter().cloned().collect(),
+            action: rule.action(),
+            enabled: rule.enabled,
+            stateful: rule.stateful,
+            rate_limit: rule.rate_limit,
+            burst_limit: rule.burst_limit,
+            rule_fingerprint,
+            invalid_matcher,
+            rule_stats: Arc::new(AtomicRuleStats::new(Some(rule.clone()))),
+        }
+    }
+
+    fn convert_ip_inet_to_cidr(input: &str) -> Option<cidr::IpCidr> {
+        cidr::IpCidr::from_str(input).ok()
+    }
+
+    pub fn increment_stat(&self, key: AclStatKey) {
+        self.stats
+            .entry(key)
+            .and_modify(|counter| *counter += 1)
+            .or_insert(1);
+    }
+
+    pub fn get_stats(&self) -> HashMap<String, u64> {
+        let mut stats = self
+            .stats
+            .iter()
+            .map(|entry| (entry.key().as_str(), *entry.value()))
+            .collect::<HashMap<_, _>>();
+
+        stats.insert(AclStatKey::CacheSize.as_str(), self.rule_cache.len() as u64);
+        stats.insert(
+            AclStatKey::CacheMaxSize.as_str(),
+            self.cache_max_size as u64,
+        );
+
+        stats
+    }
+
+    pub fn cleanup_expired_connections(
+        conn_track: Arc<DashMap<String, ConnTrackEntry>>,
+        timeout_secs: u64,
+    ) {
+        let current_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let keys_to_remove: Vec<String> = conn_track
+            .iter()
+            .filter_map(|entry| {
+                if current_time.saturating_sub(entry.last_seen) > timeout_secs {
+                    Some(entry.key().clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for key in keys_to_remove {
+            conn_track.remove(&key);
+        }
+    }
+}
+
+fn parse_port_range(raw: &str) -> Option<(u16, u16)> {
+    if let Some((start, end)) = raw.split_once('-') {
+        let start = start.trim().parse().ok()?;
+        let end = end.trim().parse().ok()?;
+        Some((start, end))
+    } else {
+        let port = raw.trim().parse().ok()?;
+        Some((port, port))
+    }
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub enum AclStatKey {
+    CacheHits,
+    CacheSize,
+    CacheMaxSize,
+    RuleMatches,
+    DefaultAllows,
+    DefaultDrops,
+
+    PacketsTotal,
+    PacketsAllowed,
+    PacketsDropped,
+    PacketsNoop,
+
+    InboundPacketsTotal,
+    InboundPacketsAllowed,
+    InboundPacketsDropped,
+    InboundPacketsNoop,
+
+    OutboundPacketsTotal,
+    OutboundPacketsAllowed,
+    OutboundPacketsDropped,
+    OutboundPacketsNoop,
+
+    ForwardPacketsTotal,
+    ForwardPacketsAllowed,
+    ForwardPacketsDropped,
+    ForwardPacketsNoop,
+
+    UnknownPacketsTotal,
+    UnknownPacketsAllowed,
+    UnknownPacketsDropped,
+    UnknownPacketsNoop,
+}
+
+impl AclStatKey {
+    pub fn as_str(&self) -> String {
+        format!("{:?}", self)
+    }
+
+    pub fn from_chain_and_action(chain_type: ChainType, stat_type: AclStatType) -> Self {
+        match (chain_type, stat_type) {
+            (ChainType::Inbound, AclStatType::Total) => AclStatKey::InboundPacketsTotal,
+            (ChainType::Inbound, AclStatType::Allowed) => AclStatKey::InboundPacketsAllowed,
+            (ChainType::Inbound, AclStatType::Dropped) => AclStatKey::InboundPacketsDropped,
+            (ChainType::Inbound, AclStatType::Noop) => AclStatKey::InboundPacketsNoop,
+
+            (ChainType::Outbound, AclStatType::Total) => AclStatKey::OutboundPacketsTotal,
+            (ChainType::Outbound, AclStatType::Allowed) => AclStatKey::OutboundPacketsAllowed,
+            (ChainType::Outbound, AclStatType::Dropped) => AclStatKey::OutboundPacketsDropped,
+            (ChainType::Outbound, AclStatType::Noop) => AclStatKey::OutboundPacketsNoop,
+
+            (ChainType::Forward, AclStatType::Total) => AclStatKey::ForwardPacketsTotal,
+            (ChainType::Forward, AclStatType::Allowed) => AclStatKey::ForwardPacketsAllowed,
+            (ChainType::Forward, AclStatType::Dropped) => AclStatKey::ForwardPacketsDropped,
+            (ChainType::Forward, AclStatType::Noop) => AclStatKey::ForwardPacketsNoop,
+
+            (_, AclStatType::Total) => AclStatKey::UnknownPacketsTotal,
+            (_, AclStatType::Allowed) => AclStatKey::UnknownPacketsAllowed,
+            (_, AclStatType::Dropped) => AclStatKey::UnknownPacketsDropped,
+            (_, AclStatType::Noop) => AclStatKey::UnknownPacketsNoop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AclStatType {
+    Total,
+    Allowed,
+    Dropped,
+    Noop,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::{Hash, Hasher};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    impl AclProcessor {
+        fn get_cache_hit_rate(&self) -> f64 {
+            let cache_hits = self
+                .stats
+                .get(&AclStatKey::CacheHits)
+                .map(|v| *v.value())
+                .unwrap_or(0);
+            let total_requests = cache_hits
+                + self
+                    .stats
+                    .get(&AclStatKey::RuleMatches)
+                    .map(|v| *v.value())
+                    .unwrap_or(0);
+
+            if total_requests == 0 {
+                0.0
+            } else {
+                cache_hits as f64 / total_requests as f64
+            }
+        }
+    }
+
+    #[test]
+    fn test_default_actions_skip_disabled_chains() {
+        let chains = [
+            (ChainType::Inbound, false, Action::Drop),
+            (ChainType::Outbound, false, Action::Allow),
+            (ChainType::Outbound, true, Action::Drop),
+            (ChainType::Forward, false, Action::Drop),
+            (ChainType::Forward, true, Action::Allow),
+            (ChainType::Forward, true, Action::Drop),
+        ]
+        .into_iter()
+        .map(|(chain_type, enabled, default_action)| Chain {
+            chain_type: chain_type as i32,
+            enabled,
+            default_action: default_action as i32,
+            ..Default::default()
+        })
+        .collect();
+        let acl_config = Acl {
+            acl_v1: Some(AclV1 {
+                chains,
+                ..Default::default()
+            }),
+        };
+
+        assert_eq!(
+            AclProcessor::build_default_actions(&acl_config),
+            (Action::Allow, Action::Drop, Action::Allow),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_group_based_acl_rules() {
+        let mut acl_config = Acl::default();
+        let mut acl_v1 = AclV1::default();
+        let mut chain = Chain {
+            name: "group_test_chain".to_string(),
+            chain_type: ChainType::Inbound as i32,
+            enabled: true,
+            default_action: Action::Drop as i32,
+            ..Default::default()
+        };
+
+        // Rules
+        chain.rules.push(Rule {
+            name: "allow_admins_to_db".to_string(),
+            priority: 100,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            source_groups: vec!["admin".to_string()],
+            destination_groups: vec!["db-server".to_string()],
+            ..Default::default()
+        });
+        chain.rules.push(Rule {
+            name: "allow_devs_from_anywhere".to_string(),
+            priority: 90,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            source_groups: vec!["dev".to_string()],
+            ..Default::default()
+        });
+        chain.rules.push(Rule {
+            name: "deny_guests_to_db".to_string(),
+            priority: 80,
+            enabled: true,
+            action: Action::Drop as i32,
+            protocol: Protocol::Any as i32,
+            source_groups: vec!["guest".to_string()],
+            destination_groups: vec!["db-server".to_string()],
+            ..Default::default()
+        });
+        chain.rules.push(Rule {
+            name: "allow_specific_ip".to_string(),
+            priority: 70,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            source_ips: vec!["1.2.3.4/32".to_string()],
+            ..Default::default()
+        });
+
+        acl_v1.chains.push(chain);
+        acl_config.acl_v1 = Some(acl_v1);
+
+        let processor = AclProcessor::new(acl_config);
+
+        // Case 3.1: Source group match (devs from anywhere)
+        let mut packet_info = create_test_packet_info();
+        packet_info.src_groups = Arc::new(vec!["dev".to_string()]);
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result.action, Action::Allow);
+        assert_eq!(result.matched_rule, Some(RuleId::Priority(90)));
+
+        // Case 3.2: Source group no match
+        packet_info.src_groups = Arc::new(vec!["guest".to_string()]);
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result.action, Action::Drop); // Default drop
+        assert_eq!(result.matched_rule, Some(RuleId::Default));
+
+        // Case 3.3: Destination group match (deny guests to db)
+        packet_info.src_groups = Arc::new(vec!["guest".to_string()]);
+        packet_info.dst_groups = Arc::new(vec!["db-server".to_string()]);
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result.action, Action::Drop);
+        assert_eq!(result.matched_rule, Some(RuleId::Priority(80)));
+
+        // Case 3.4: Source and Destination groups match
+        packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
+        packet_info.dst_groups = Arc::new(vec!["db-server".to_string()]);
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result.action, Action::Allow);
+        assert_eq!(result.matched_rule, Some(RuleId::Priority(100)));
+
+        // Case 3.5: Partial match (admin to web-server)
+        packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
+        packet_info.dst_groups = Arc::new(vec!["web-server".to_string()]);
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result.action, Action::Drop); // Default drop
+        assert_eq!(result.matched_rule, Some(RuleId::Default));
+
+        // Case 3.6: Rule with no group definition
+        packet_info.src_ip = "1.2.3.4".parse().unwrap();
+        packet_info.src_groups = Arc::new(vec!["admin".to_string()]);
+        packet_info.dst_groups = Arc::new(vec![]);
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result.action, Action::Allow);
+        assert_eq!(result.matched_rule, Some(RuleId::Priority(70)));
+    }
+
+    #[tokio::test]
+    async fn test_forward_acl_source_ip_whitelist() {
+        let mut acl_config = Acl::default();
+        let mut acl_v1 = AclV1::default();
+        let mut chain = Chain {
+            name: "subnet_proxy_protect".to_string(),
+            chain_type: ChainType::Forward as i32,
+            enabled: true,
+            default_action: Action::Drop as i32,
+            ..Default::default()
+        };
+
+        chain.rules.push(Rule {
+            name: "allow_my_devices".to_string(),
+            priority: 1000,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            source_ips: vec!["10.172.192.2/32".to_string()],
+            ..Default::default()
+        });
+        acl_v1.chains.push(chain);
+        acl_config.acl_v1 = Some(acl_v1);
+
+        let processor = AclProcessor::new(acl_config);
+        let mut packet_info = create_test_packet_info();
+        packet_info.dst_ip = "192.168.1.10".parse().unwrap();
+
+        packet_info.src_ip = "10.172.192.2".parse().unwrap();
+        let result = processor.process_packet(&packet_info, ChainType::Forward);
+        assert_eq!(result.action, Action::Allow);
+        assert_eq!(result.matched_rule, Some(RuleId::Priority(1000)));
+
+        packet_info.src_ip = "10.172.192.3".parse().unwrap();
+        let result = processor.process_packet(&packet_info, ChainType::Forward);
+        assert_eq!(result.action, Action::Drop);
+        assert_eq!(result.matched_rule, Some(RuleId::Default));
+    }
+
+    #[tokio::test]
+    async fn address_and_port_restrictions_cover_both_families_and_chains() {
+        for chain_type in [ChainType::Inbound, ChainType::Forward] {
+            let rule = Rule {
+                name: "client-address-port".into(),
+                enabled: true,
+                priority: 100,
+                protocol: Protocol::Tcp as i32,
+                action: Action::Drop as i32,
+                destination_ips: vec!["10.90.0.0/24".into(), "fd00:90::/64".into()],
+                ports: vec!["443".into(), "8000-8010".into()],
+                source_groups: vec!["restricted-client".into()],
+                ..Default::default()
+            };
+            let config = Acl {
+                acl_v1: Some(AclV1 {
+                    chains: vec![Chain {
+                        enabled: true,
+                        chain_type: chain_type as i32,
+                        default_action: Action::Allow as i32,
+                        rules: vec![rule],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            };
+            let processor = AclProcessor::new(config);
+            for (address, port, protocol, action) in [
+                ("10.90.0.8", 443, Protocol::Tcp, Action::Drop),
+                ("10.90.0.8", 8005, Protocol::Tcp, Action::Drop),
+                ("10.90.0.8", 8011, Protocol::Tcp, Action::Allow),
+                ("10.91.0.8", 443, Protocol::Tcp, Action::Allow),
+                ("10.90.0.8", 443, Protocol::Udp, Action::Allow),
+                ("fd00:90::8", 443, Protocol::Tcp, Action::Drop),
+                ("fd00:91::8", 443, Protocol::Tcp, Action::Allow),
+            ] {
+                let mut packet = create_test_packet_info();
+                packet.dst_ip = address.parse().unwrap();
+                packet.dst_port = Some(port);
+                packet.protocol = protocol;
+                packet.src_groups = Arc::new(vec!["restricted-client".into()]);
+                assert_eq!(processor.process_packet(&packet, chain_type).action, action);
+                packet.src_groups = Arc::new(vec!["other-client".into()]);
+                assert_eq!(
+                    processor.process_packet(&packet, chain_type).action,
+                    Action::Allow
+                );
+            }
+        }
+    }
+
+    fn create_test_acl_config() -> Acl {
+        let mut acl_config = Acl::default();
+
+        let mut acl_v1 = AclV1::default();
+
+        // Create inbound chain
+        let mut chain = Chain {
+            name: "test_inbound".to_string(),
+            chain_type: ChainType::Inbound as i32,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Allow all rule
+        let rule = Rule {
+            name: "allow_all".to_string(),
+            priority: 100,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            ..Default::default()
+        };
+
+        chain.rules.push(rule);
+        acl_v1.chains.push(chain);
+        acl_config.acl_v1 = Some(acl_v1);
+
+        acl_config
+    }
+
+    fn create_test_packet_info() -> PacketInfo {
+        PacketInfo {
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: Some(12345),
+            dst_port: Some(80),
+            protocol: Protocol::Tcp,
+            packet_size: 1024,
+            src_groups: Arc::new(vec![]),
+            dst_groups: Arc::new(vec![]),
+        }
+    }
+
+    #[test]
+    fn test_acl_cache_key_creation() {
+        let packet_info = create_test_packet_info();
+        let cache_key = AclCacheKey::from_packet_info(&packet_info, ChainType::Inbound);
+
+        assert_eq!(cache_key.chain_type, ChainType::Inbound);
+        assert_eq!(cache_key.protocol, Protocol::Tcp);
+        assert_eq!(
+            cache_key.src_ip,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100))
+        );
+        assert_eq!(cache_key.dst_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(cache_key.src_port, 12345);
+        assert_eq!(cache_key.dst_port, 80);
+    }
+
+    #[test]
+    fn test_acl_cache_key_equality() {
+        let packet_info1 = create_test_packet_info();
+        let packet_info2 = create_test_packet_info();
+
+        let key1 = AclCacheKey::from_packet_info(&packet_info1, ChainType::Inbound);
+        let key2 = AclCacheKey::from_packet_info(&packet_info2, ChainType::Inbound);
+
+        assert_eq!(key1, key2);
+
+        // Test hash consistency
+        use std::collections::hash_map::DefaultHasher;
+        let mut hasher1 = DefaultHasher::new();
+        let mut hasher2 = DefaultHasher::new();
+        key1.hash(&mut hasher1);
+        key2.hash(&mut hasher2);
+        assert_eq!(hasher1.finish(), hasher2.finish());
+    }
+
+    #[tokio::test]
+    async fn test_acl_processor_basic_functionality() {
+        let acl_config = create_test_acl_config();
+        let processor = AclProcessor::new(acl_config);
+        let packet_info = create_test_packet_info();
+
+        let result = processor.process_packet(&packet_info, ChainType::Inbound);
+
+        assert_eq!(result.action, Action::Allow);
+        assert!(result.matched_rule.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_acl_cache_hit() {
+        let acl_config = create_test_acl_config();
+        let processor = AclProcessor::new(acl_config);
+        let packet_info = create_test_packet_info();
+
+        // First request - should be a cache miss
+        let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
+
+        // Second request - should be a cache hit
+        let result2 = processor.process_packet(&packet_info, ChainType::Inbound);
+
+        assert_eq!(result1.action, result2.action);
+        assert_eq!(result1.matched_rule, result2.matched_rule);
+
+        // Check cache statistics
+        let stats = processor.get_stats();
+        assert_eq!(stats.get(&AclStatKey::CacheHits.as_str()).unwrap_or(&0), &1);
+        assert!(processor.get_cache_hit_rate() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_lock_free_hot_reload_demo() {
+        println!("\n=== ACL 优化演示：无锁热加载 ===");
+
+        // 创建初始配置
+        let initial_config = create_test_acl_config();
+        let processor = AclProcessor::new(initial_config);
+        let packet_info = create_test_packet_info();
+
+        // 处理一些数据包
+        println!("1. 处理初始数据包...");
+        let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result1.action, Action::Allow);
+        println!("   ✓ 数据包被允许通过");
+
+        // 获取共享状态
+        let (conn_track, rate_limiters, stats) = processor.get_shared_state();
+        println!("2. 保存连接跟踪和统计状态...");
+        println!("   ✓ 连接数: {}", conn_track.len());
+        println!("   ✓ 限流器数量: {}", rate_limiters.len());
+        println!("   ✓ 统计计数器数量: {}", stats.len());
+
+        // 创建新配置（模拟热加载）
+        let mut new_config = create_test_acl_config();
+        if let Some(ref mut acl_v1) = new_config.acl_v1 {
+            let drop_rule = Rule {
+                name: "drop_all".to_string(),
+                priority: 200,
+                enabled: true,
+                action: Action::Drop as i32,
+                protocol: Protocol::Any as i32,
+                ..Default::default()
+            };
+            acl_v1.chains[0].rules.push(drop_rule);
+        }
+
+        // 创建新的处理器实例（热加载）
+        println!("3. 执行热加载（创建新的处理器实例）...");
+        let new_processor = AclProcessor::new_with_shared_state(
+            new_config,
+            Some(conn_track.clone()),
+            Some(rate_limiters.clone()),
+            Some(stats.clone()),
+        );
+
+        // 验证新处理器的行为
+        let result2 = new_processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result2.action, Action::Drop); // 新规则应该拒绝
+        println!("   ✓ 新规则生效：数据包被拒绝");
+
+        // 验证状态被保留
+        let (new_conn_track, new_rate_limiters, new_stats) = new_processor.get_shared_state();
+        assert!(Arc::ptr_eq(&conn_track, &new_conn_track));
+        assert!(Arc::ptr_eq(&rate_limiters, &new_rate_limiters));
+        assert!(Arc::ptr_eq(&stats, &new_stats));
+        println!("   ✓ 连接状态和统计信息被完整保留");
+
+        println!("\n=== 性能优化效果 ===");
+        println!("✓ 无锁访问：处理器内部不再有任何锁");
+        println!("✓ 零拷贝：规则访问直接引用，无需克隆Arc");
+        println!("✓ 热加载：创建新实例替换，保留所有状态");
+        println!("✓ 内存效率：消除了多层Arc包装的开销");
+    }
+
+    #[tokio::test]
+    async fn test_performance_and_security_balance() {
+        // Create ACL config with different rule types
+        let mut acl_config = Acl::default();
+
+        let mut acl_v1 = AclV1::default();
+        let mut chain = Chain {
+            name: "performance_test".to_string(),
+            chain_type: ChainType::Inbound as i32,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. High-priority simple rule for UDP (can be cached efficiently)
+        let simple_rule = Rule {
+            name: "simple_udp".to_string(),
+            priority: 300,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Udp as i32,
+            ..Default::default()
+        };
+        // No stateful or rate limit - can benefit from full cache optimization
+        chain.rules.push(simple_rule);
+
+        // 2. Medium-priority stateful + rate-limited rule for TCP (security critical)
+        let security_rule = Rule {
+            name: "security_tcp".to_string(),
+            priority: 200,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Tcp as i32,
+            stateful: true,
+            rate_limit: 100,
+            burst_limit: 200,
+            ..Default::default()
+        };
+        chain.rules.push(security_rule);
+
+        // 3. Low-priority default allow rule for Any
+        let default_rule = Rule {
+            name: "default_allow".to_string(),
+            priority: 100,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            ..Default::default()
+        };
+        chain.rules.push(default_rule);
+
+        acl_v1.chains.push(chain);
+        acl_config.acl_v1 = Some(acl_v1);
+
+        let processor = AclProcessor::new(acl_config);
+
+        // Test simple UDP packet (should hit high-priority simple rule and be cached)
+        let udp_packet = PacketInfo {
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: Some(12345),
+            dst_port: Some(53),      // DNS
+            protocol: Protocol::Udp, // UDP
+            packet_size: 512,
+            src_groups: Arc::new(vec![]),
+            dst_groups: Arc::new(vec![]),
+        };
+
+        // Test TCP packet (should hit stateful+rate-limited rule)
+        let tcp_packet = PacketInfo {
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            src_port: Some(12345),
+            dst_port: Some(80),      // HTTP
+            protocol: Protocol::Tcp, // TCP
+            packet_size: 1024,
+            src_groups: Arc::new(vec![]),
+            dst_groups: Arc::new(vec![]),
+        };
+
+        // Process UDP packets multiple times
+        println!("\n=== Performance Test Results ===");
+        for i in 1..=5 {
+            let result = processor.process_packet(&udp_packet, ChainType::Inbound);
+            assert_eq!(result.action, Action::Allow);
+            // UDP packets should match the highest priority rule that applies
+            // Since all rules allow "Any" protocol, UDP will match the highest priority one
+            println!(
+                "UDP packet {}: Allowed by rule (priority {:?})",
+                i, result.matched_rule
+            );
+        }
+
+        // Process TCP packets multiple times (stateful + rate limited)
+        for i in 1..=3 {
+            let result = processor.process_packet(&tcp_packet, ChainType::Inbound);
+            println!(
+                "TCP packet {}: {:?} by rule (priority {:?})",
+                i, result.action, result.matched_rule
+            );
+        }
+
+        let stats = processor.get_stats();
+        println!("\nStatistics:");
+        println!(
+            "  Cache hits: {}",
+            stats.get(&AclStatKey::CacheHits.as_str()).unwrap_or(&0)
+        );
+        println!(
+            "  Rule matches: {}",
+            stats.get(&AclStatKey::RuleMatches.as_str()).unwrap_or(&0)
+        );
+        println!(
+            "  Cache hit rate: {:.1}%",
+            processor.get_cache_hit_rate() * 100.0
+        );
+
+        println!("\n✓ Stateful + rate-limited rules: Always processed for security");
+        println!("✓ Simple rules: Cached for performance");
+        println!(
+            "✓ Cache hit rate: {:.1}%",
+            processor.get_cache_hit_rate() * 100.0
+        );
+    }
+
+    #[test]
+    fn test_rate_limit_drop_log_context() {
+        // Test that RateLimitDrop log context is properly created
+        let context = AclLogContext::RateLimitDrop;
+        let message = context.to_message();
+        assert_eq!(message, "Rate limit drop");
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_drop_behavior() {
+        let mut acl_config = create_test_acl_config();
+
+        // Create a very restrictive rate-limited rule
+        if let Some(ref mut acl_v1) = acl_config.acl_v1 {
+            let rule = Rule {
+                name: "strict_rate_limit".to_string(),
+                priority: 200,
+                enabled: true,
+                action: Action::Allow as i32,
+                protocol: Protocol::Any as i32,
+                rate_limit: 1,  // Allow only 1 packet per second
+                burst_limit: 1, // Burst of 1 packet
+                ..Default::default()
+            };
+            acl_v1.chains[0].rules.push(rule);
+        }
+
+        let processor = AclProcessor::new(acl_config);
+        let packet_info = create_test_packet_info();
+
+        // First request should be allowed
+        let result1 = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result1.action, Action::Allow);
+        assert_eq!(result1.matched_rule, Some(RuleId::Priority(200)));
+
+        // Second request should be rate limited and dropped immediately
+        let result2 = processor.process_packet(&packet_info, ChainType::Inbound);
+        assert_eq!(result2.action, Action::Drop);
+        assert_eq!(result2.matched_rule, Some(RuleId::Priority(200)));
+        assert!(!result2.should_log);
+
+        // Verify the specific log context
+        assert!(matches!(
+            result2.log_context,
+            Some(AclLogContext::RateLimitDrop)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_hot_reload_updates_bucket_and_stats_once() {
+        let mut acl_config = create_test_acl_config();
+        let make_rule = |rate_limit: u32, burst_limit: u32| Rule {
+            name: "rl-rule".to_string(),
+            priority: 200,
+            enabled: true,
+            action: Action::Allow as i32,
+            protocol: Protocol::Any as i32,
+            rate_limit,
+            burst_limit,
+            ..Default::default()
+        };
+        acl_config.acl_v1.as_mut().unwrap().chains[0]
+            .rules
+            .push(make_rule(1, 1));
+
+        let processor = AclProcessor::new(acl_config.clone());
+        let packet_info = create_test_packet_info();
+
+        assert_eq!(
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Allow
+        );
+        assert_eq!(
+            processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Drop
+        );
+
+        // Rule stats must exist only once per rule and match exact hit count (not duplicated).
+        let rule_stats = processor.get_rules_stats();
+        let rl_entries: Vec<_> = rule_stats
+            .iter()
+            .filter(|item| item.rule.as_ref().is_some_and(|r| r.name == "rl-rule"))
+            .collect();
+        assert_eq!(rl_entries.len(), 1);
+        assert_eq!(rl_entries[0].stat.as_ref().unwrap().packet_count, 1);
+
+        // Hot-reload with higher burst_limit and an unrelated earlier rule inserted.
+        let mut reloaded = create_test_acl_config();
+        let rules = &mut reloaded.acl_v1.as_mut().unwrap().chains[0].rules;
+        rules.push(Rule {
+            name: "unrelated-udp-9999".to_string(),
+            priority: 300,
+            enabled: true,
+            action: Action::Drop as i32,
+            protocol: Protocol::Udp as i32,
+            ports: vec!["9999".into()],
+            ..Default::default()
+        });
+        rules.push(make_rule(100, 3));
+        let (ct, rl, st) = processor.get_shared_state();
+        let reloaded_processor =
+            AclProcessor::new_with_shared_state(reloaded, Some(ct), Some(rl), Some(st));
+
+        for _ in 0..3 {
+            assert_eq!(
+                reloaded_processor
+                    .process_packet(&packet_info, ChainType::Inbound)
+                    .action,
+                Action::Allow,
+                "reloaded burst_limit=3 must rebuild token bucket immediately"
+            );
+        }
+        assert_eq!(
+            reloaded_processor
+                .process_packet(&packet_info, ChainType::Inbound)
+                .action,
+            Action::Drop
+        );
+    }
+}

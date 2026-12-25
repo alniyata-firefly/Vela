@@ -21,24 +21,24 @@ from verify_apk import check_package_identity
 class AndroidCiTests(unittest.TestCase):
     def test_apk_identity_accepts_the_exact_adapted_release(self):
         check_package_identity(
-            "package: name='com.kkrainbow.easytier.adapted' versionCode='2007005' versionName='2.7.4' platformBuildVersionCode='36'\n",
-            "2.7.4",
+            "package: name='com.kkrainbow.easytier.adapted' versionCode='3000000' versionName='3.0.0' platformBuildVersionCode='36'\n",
+            "3.0.0",
         )
 
     def test_apk_identity_rejects_each_changed_field_and_reports_observed_values(self):
-        expected = ("com.kkrainbow.easytier.adapted", "2007005", "2.7.4")
-        for index, replacement in enumerate(["com.kkrainbow.easytier", "2007003", "2.7.2"]):
+        expected = ("com.kkrainbow.easytier.adapted", "3000000", "3.0.0")
+        for index, replacement in enumerate(["com.kkrainbow.easytier", "2007005", "2.7.4"]):
             observed = list(expected)
             observed[index] = replacement
             badging = "package: name='%s' versionCode='%s' versionName='%s'\n" % tuple(observed)
             with self.subTest(field=index), self.assertRaises(RuntimeError) as failure:
-                check_package_identity(badging, "2.7.4")
+                check_package_identity(badging, "3.0.0")
             diagnostic = json.loads(str(failure.exception).split(": ", 1)[1])
             self.assertEqual(diagnostic, {"expected": list(expected), "observed": observed})
 
     def test_apk_identity_rejects_missing_package_metadata_explicitly(self):
         with self.assertRaises(RuntimeError) as failure:
-            check_package_identity("sdkVersion:'24'\n", "2.7.4")
+            check_package_identity("sdkVersion:'24'\n", "3.0.0")
         diagnostic = json.loads(str(failure.exception).split(": ", 1)[1])
         self.assertIsNone(diagnostic["observed"])
 
@@ -51,11 +51,11 @@ class AndroidCiTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         fetch, metadata = run.call_args_list
         self.assertEqual(fetch.args[0], ["cargo", "fetch", "--locked", "--manifest-path",
-                                        Path("/fixture/source/easytier-gui/src-tauri/Cargo.toml")])
+                                        Path("/fixture/source/vela-gui/src-tauri/Cargo.toml")])
         self.assertEqual(fetch.kwargs["env"]["CARGO_NET_OFFLINE"], "false")
         self.assertNotIn("--target", fetch.args[0])
         self.assertEqual(metadata.args[0], ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-                                           "--manifest-path", Path("/fixture/source/easytier-gui/src-tauri/Cargo.toml"),
+                                           "--manifest-path", Path("/fixture/source/vela-gui/src-tauri/Cargo.toml"),
                                            "--features", "tauri/custom-protocol"])
         self.assertEqual(metadata.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
         self.assertNotIn("--no-deps", metadata.args[0])

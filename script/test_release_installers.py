@@ -19,19 +19,19 @@ SPEC = importlib.util.spec_from_file_location("fork_release_downloader", SCRIPT 
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
 COMMIT = "12345678" + "a" * 32
-NAME = "easytier-linux-x86_64-2.7.2-12345678.tar.gz"
+NAME = "vela-linux-x86_64-3.0.0-12345678.tar.gz"
 
 
 def release():
     def asset(name):
-        return {"name": name, "browser_download_url": "https://github.com/alniyata-firefly/easytier/releases/download/v2.7.2/" + name}
-    return {"draft": False, "prerelease": False, "tag_name": "v2.7.2", "assets": [asset(NAME), asset("SHA256SUMS")]}
+        return {"name": name, "browser_download_url": "https://github.com/alniyata-firefly/Vela/releases/download/v3.0.0/" + name}
+    return {"draft": False, "prerelease": False, "tag_name": "v3.0.0", "assets": [asset(NAME), asset("SHA256SUMS")]}
 
 
 def archive_bytes(extra=(), replace=None):
-    contents = {name: b"fixture executable; never run" for name in installer.FILES if name.startswith("easytier-")}
+    contents = {name: b"fixture executable; never run" for name in installer.FILES if name.startswith("vela-")}
     contents["LICENSE"] = b"fixture license"
-    contents["source.json"] = json.dumps({"source_commit": COMMIT, "version": "2.7.2",
+    contents["source.json"] = json.dumps({"source_commit": COMMIT, "version": "3.0.0",
                                         "target": "x86_64-unknown-linux-musl"}).encode()
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w:gz") as archive:
@@ -70,8 +70,8 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.assertEqual({path.name for path in destination.iterdir()}, installer.FILES)
         self.assertEqual(len(observed), 2)
         for path in destination.iterdir():
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755 if path.name.startswith("easytier-") else 0o644)
-        self.assertFalse(list(self.root.glob(".easytier-download-*")))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755 if path.name.startswith("vela-") else 0o644)
+        self.assertFalse(list(self.root.glob(".vela-download-*")))
 
     def test_existing_empty_directory_is_supported(self):
         destination = self.root / "empty"
@@ -99,7 +99,7 @@ class ReleaseInstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA256 verification failed"):
             self.install(archive_bytes(), checksum="0" * 64)
         self.assertFalse((self.root / "installed").exists())
-        self.assertFalse(list(self.root.glob(".easytier-download-*")))
+        self.assertFalse(list(self.root.glob(".vela-download-*")))
 
     def test_checksum_requires_exactly_one_matching_filename(self):
         checksum = "a" * 64
@@ -110,14 +110,14 @@ class ReleaseInstallerTests(unittest.TestCase):
 
     def test_link_members_are_rejected_even_with_expected_names(self):
         for kind in [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE, tarfile.GNUTYPE_SPARSE]:
-            info = tarfile.TarInfo("easytier-core")
-            info.type, info.linkname = kind, "easytier-cli"
+            info = tarfile.TarInfo("vela-core")
+            info.type, info.linkname = kind, "vela-cli"
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "ordinary files"):
-                self.install(archive_bytes(replace=("easytier-core", info)))
+                self.install(archive_bytes(replace=("vela-core", info)))
         self.assertFalse((self.root / "installed").exists())
 
     def test_duplicate_traversal_absolute_and_unknown_members_are_rejected(self):
-        for name in ["easytier-core", "../outside", "/tmp/outside", "sub/file", "config.toml"]:
+        for name in ["vela-core", "../outside", "/tmp/outside", "sub/file", "config.toml"]:
             extra = tarfile.TarInfo(name)
             extra.size = 1
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "duplicate, missing or unexpected"):
@@ -130,7 +130,7 @@ class ReleaseInstallerTests(unittest.TestCase):
         path = self.root / "release.tar.gz"
         path.write_bytes(payload)
         with self.assertRaisesRegex(ValueError, "source identity"):
-            installer.unpack(path, unpacked, "2.7.2", "87654321", "x86_64")
+            installer.unpack(path, unpacked, "3.0.0", "87654321", "x86_64")
 
     def test_missing_or_ambiguous_release_assets_never_fall_back_upstream(self):
         for changed in [dict(release(), assets=[]), dict(release(), prerelease=True), dict(release(), draft=True)]:
@@ -143,10 +143,10 @@ class ReleaseInstallerTests(unittest.TestCase):
 
     def test_upstream_or_external_download_url_is_rejected(self):
         item = release()["assets"][0]
-        for url in [item["browser_download_url"].replace("alniyata-firefly/easytier", "EasyTier/EasyTier"),
+        for url in [item["browser_download_url"].replace("alniyata-firefly/Vela", "EasyTier/EasyTier"),
                     item["browser_download_url"].replace("github.com", "example.test")]:
             with self.subTest(url=url), self.assertRaisesRegex(ValueError, "this fork"):
-                installer.asset_url(dict(item, browser_download_url=url), "v2.7.2")
+                installer.asset_url(dict(item, browser_download_url=url), "v3.0.0")
 
     def test_version_selection_and_missing_release_message(self):
         self.assertTrue(installer.release_url("2.7.2").endswith("/tags/v2.7.2"))

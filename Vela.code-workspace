@@ -1,0 +1,57 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"name": "core",
+			"path": "vela"
+		},
+		{
+			"name": "gui",
+			"path": "vela-gui"
+		},
+		{
+			"name": "web",
+			"path": "vela-web"
+		},
+		{
+			"name": "ffi",
+			"path": "vela-contrib/vela-ffi"
+		},
+		{
+			"name": "magisk",
+			"path": "vela-contrib/easytier-magisk"
+		},
+		{
+			"name": "openharmony",
+			"path": "vela-contrib/vela-ohrs"
+		},
+		{
+			"name": "uptime",
+			"path": "vela-contrib/vela-uptime"
+		},
+		{
+			"name": "vpnservice",
+			"path": "tauri-plugin-vpnservice"
+		},
+		{
+			"name": "rpc-build",
+			"path": "easytier-rpc-build"
+		}
+	],
+	"settings": {
+		"i18n-ally.sourceLanguage": "cn",
+		"i18n-ally.keystyle": "nested",
+		"i18n-ally.sortKeys": true,
+		// Disable the default formatter
+		"prettier.enable": false,
+		"editor.formatOnSave": true,
+		"editor.formatOnSaveMode": "modifications",
+		"editor.formatOnPaste": false,
+		"editor.formatOnType": true,
+		"[nix]": {
+			"editor.formatOnSave": false,
+		},
+	}
+}

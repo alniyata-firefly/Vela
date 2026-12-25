@@ -1,0 +1,22 @@
+[package]
+name = "vela-mini"
+description = "Minimal native Vela node with TCP/UDP tunnels, TUN and UDP hole punching."
+version = "3.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../../LICENSE"
+build = "build.rs"
+
+[dependencies]
+anyhow.workspace = true
+vela = { workspace = true, features = [
+    "aes-gcm",
+    "dhcp-ipv4",
+    "icmp-proxy",
+    "logging",
+    "proxy-cidr-monitor",
+    "smoltcp",
+    "tun",
+    "web-client",
+] }
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }

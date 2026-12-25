@@ -27,12 +27,12 @@ jobs:
           repo-token: ${{ github.token }}
       - name: Generate protocol types and check the server console
         run: |
-          pnpm --dir easytier-web/frontend-lib codegen:proto
-          pnpm --dir easytier-web/frontend typecheck
+          pnpm --dir vela-web/frontend-lib codegen:proto
+          pnpm --dir vela-web/frontend typecheck
       - name: Install Chromium for the server logs console
-        run: pnpm --dir easytier-web/frontend exec playwright install --with-deps chromium
+        run: pnpm --dir vela-web/frontend exec playwright install --with-deps chromium
       - name: Verify server logs queries and administrator browser flows
-        working-directory: easytier-web/frontend
+        working-directory: vela-web/frontend
         run: node --test --test-concurrency=1 tests/server-logs-api.test.mjs tests/server-logs-browser.test.mjs tests/resource-stream-browser.test.mjs
 
   runtime:
@@ -118,21 +118,21 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --locked --release --target "$TARGET" -p easytier-web --features embed --bin easytier-web
+        run: cargo build --locked --release --target "$TARGET" -p vela-web --features embed --bin vela-web
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
           package-manager-cache: false
       - name: Verify the actual isolated server logs API without a managed Core
         run: |
-          sudo env RUST_LOG=off EASYTIER_WEB_BIN="$PWD/target/$TARGET/release/easytier-web" \
-            ET_EXPECTED_FRONTEND_DIST="$PWD/easytier-web/frontend/dist" \
+          sudo env RUST_LOG=off VELA_WEB_BIN="$PWD/target/$TARGET/release/vela-web" \
+            ET_EXPECTED_FRONTEND_DIST="$PWD/vela-web/frontend/dist" \
             ET_EXPECTED_SOURCE_COMMIT="$GITHUB_SHA" \
             ET_TEST_NETWORK_ISOLATED=1 ET_NATIVE_E2E_OUTPUT="$RUNNER_TEMP/server-logs-native-e2e" \
             unshare --net sh -c 'ip link set lo up; exec "$@"' sh \
             "$(command -v node)" --test --test-concurrency=1 \
-            easytier-web/frontend/tests/native-web-assets-e2e.test.mjs \
-            easytier-web/frontend/tests/server-logs-native-e2e.test.mjs
+            vela-web/frontend/tests/native-web-assets-e2e.test.mjs \
+            vela-web/frontend/tests/server-logs-native-e2e.test.mjs
       - name: Package only the verified server and original console archive
         run: |
           python3 - <<'PY'
@@ -153,10 +153,10 @@ jobs:
               ['git', 'log', '-1', '--format=%cd', '--date=format-local:%Y%m%d'],
               env={**os.environ, 'TZ': 'UTC'}, text=True).strip()
           expected_version = f'{version}-{describe}-{commit_date}' if commit_date else f'{version}-{describe}'
-          binary = artifacts.ROOT / 'target' / target / 'release/easytier-web'
+          binary = artifacts.ROOT / 'target' / target / 'release/vela-web'
           shown = subprocess.check_output([str(binary), '--version'], text=True).strip()
-          if shown != f'easytier-web {expected_version}':
-              raise ValueError(f'server executable source version mismatch (got {shown!r}, expected {f"easytier-web {expected_version}"!r})')
+          if shown != f'vela-web {expected_version}':
+              raise ValueError(f'server executable source version mismatch (got {shown!r}, expected {f"vela-web {expected_version}"!r})')
           header = subprocess.check_output(['readelf', '-h', str(binary)], text=True)
           linkage = subprocess.check_output(['readelf', '-l', '-d', str(binary)], text=True)
           if 'ELF64' not in header or 'X86-64' not in header:
@@ -166,16 +166,16 @@ jobs:
 
           stage = artifacts.ROOT / 'artifacts/stage/server-logs-linux-x86_64'
           artifacts.fresh_directory(stage)
-          shutil.copy2(binary, stage / 'easytier-web')
-          (stage / 'easytier-web').chmod(0o755)
+          shutil.copy2(binary, stage / 'vela-web')
+          (stage / 'vela-web').chmod(0o755)
           shutil.copy2(artifacts.ROOT / 'LICENSE', stage / 'LICENSE')
           artifacts.write_json(stage / 'source.json', {
               'source_commit': commit, 'version': version, 'target': target,
-              'executables': ['easytier-web'],
+              'executables': ['vela-web'],
           })
           output = artifacts.ROOT / 'artifacts/server-logs-linux-x86_64'
           artifacts.fresh_directory(output)
-          package = output / f'easytier-web-linux-x86_64-{version}-{commit[:8]}.tar.gz'
+          package = output / f'vela-web-linux-x86_64-{version}-{commit[:8]}.tar.gz'
           artifacts.archive_tree(stage, package)
 
           downloaded = pathlib.Path('downloaded-web')

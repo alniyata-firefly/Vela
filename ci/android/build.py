@@ -81,7 +81,7 @@ def prepare_offline_dependencies(source, environment, output):
     all target dependencies; metadata then catches a cold-cache omission before
     entering the native build or exposing its private signing properties path.
     """
-    manifest = Path(source) / "easytier-gui/src-tauri/Cargo.toml"
+    manifest = Path(source) / "vela-gui/src-tauri/Cargo.toml"
     fetch_environment = dict(environment)
     for name in [*SECRETS, "ET_ANDROID_KEYSTORE_PROPERTIES", "CARGO_BUILD_TARGET"]:
         fetch_environment.pop(name, None)
@@ -122,9 +122,9 @@ def main():
         raise RuntimeError("a full source commit is required")
     if checked(["git", "status", "--porcelain", "--untracked-files=no"], cwd=source):
         raise RuntimeError("tracked source must be clean before release build")
-    gui = source / "easytier-gui"
+    gui = source / "vela-gui"
     config = json.loads((gui / "src-tauri/tauri.conf.json").read_text())
-    expected_version = tomllib.loads((source / "easytier/Cargo.toml").read_text())["package"]["version"]
+    expected_version = tomllib.loads((source / "vela/Cargo.toml").read_text())["package"]["version"]
     version = config["version"]
     if version != expected_version or config["bundle"]["android"]["versionCode"] != VERSION_CODE:
         raise RuntimeError(f"retain version {expected_version} and versionCode {VERSION_CODE} for this release")
@@ -203,7 +203,7 @@ def main():
                       and path.stat().st_mtime >= started - 1]
         if len(candidates) != 1:
             raise RuntimeError(f"expected one freshly built arm64 release APK, found {len(candidates)}")
-        destination = artifacts / f"easytier-gui-{version}-adapted-{commit[:8]}-arm64.apk"
+        destination = artifacts / f"vela-gui-{version}-adapted-{commit[:8]}-arm64.apk"
         shutil.copy2(candidates[0], destination)
         verify = [sys.executable, TOOLS / "verify_apk.py", "--apk", destination, "--source", source,
                   "--sdk", sdk, "--jdk", jdk, "--commit", commit,
