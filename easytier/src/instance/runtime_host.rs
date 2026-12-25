@@ -12,6 +12,7 @@ use crate::common::global_ctx::ArcGlobalCtx;
 #[cfg(feature = "tun")]
 use crate::instance::shared_virtual_nic::ArcSharedVirtualNicRegistry;
 
+mod bpf_relay;
 mod dhcp;
 mod event_journal;
 mod implementation;
@@ -32,6 +33,7 @@ mod tun_runtime;
 mod tun_runtime;
 
 use super::runtime_executor::NativeInstanceExecutor;
+use bpf_relay::BpfRelayRuntime;
 use event_journal::EventJournal;
 #[cfg(feature = "tun")]
 use magic_dns::MagicDnsRuntime;
@@ -43,6 +45,7 @@ pub(crate) struct NativeInstanceRuntimeHost {
     cancel: CancellationToken,
     event_journal: EventJournal,
     tun: NativeTunRuntime,
+    bpf_relay: BpfRelayRuntime,
     executor: Option<Arc<NativeInstanceExecutor>>,
 }
 
@@ -73,12 +76,14 @@ impl NativeInstanceRuntimeHost {
             shared_virtual_nic_registry,
         );
         let event_journal = EventJournal::new(&global_ctx);
+        let bpf_relay = BpfRelayRuntime::new(global_ctx.clone(), cancel.clone());
         Arc::new(Self {
             global_ctx,
             event_journal,
             operation: Arc::new(Mutex::new(())),
             cancel,
             tun,
+            bpf_relay,
             executor,
         })
     }
@@ -89,6 +94,7 @@ impl NativeInstanceRuntimeHost {
     ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
         self.event_journal.start(self.cancel.clone()).await;
         self.tun.prepare(packet_plane.clone()).await?;
+        self.bpf_relay.start(packet_plane.clone()).await;
         Ok(Some(
             self.tun.dhcp_host(self.operation.clone(), packet_plane),
         ))
@@ -97,6 +103,7 @@ impl NativeInstanceRuntimeHost {
     async fn shutdown_runtime(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
+        self.bpf_relay.shutdown().await;
         self.event_journal.stop().await;
         self.tun.shutdown().await;
     }

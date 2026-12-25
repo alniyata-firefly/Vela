@@ -94,6 +94,12 @@ message Flags {
   bool enable_udp_fec_kcp = 47 [(easytier.flag) = { default: "false", form: true }];
   bool enable_udp_fec_quic = 48 [(easytier.flag) = { default: "false", form: true }];
   bool enable_mss_clamp = 49 [(easytier.flag) = { default: "true", form: true }];
+
+  // Linux-only (non-mobile): kernel BPF relay fast-path mode:
+  // "auto" (default: L1 XDP_DRV on multi-queue physical NICs with watchdog
+  // fallback to L2 TC-BPF, L2 TC-BPF on VLAN/virtual/single-queue NICs,
+  // L4 userspace when unavailable), "tc", "xdp", or "off".
+  string bpf_relay_mode = 50 [(easytier.flag) = { default: "auto" }];
 }
 
 

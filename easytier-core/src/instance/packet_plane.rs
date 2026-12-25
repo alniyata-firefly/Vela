@@ -4,14 +4,13 @@ use async_trait::async_trait;
 
 use crate::{
     config::runtime::CoreRuntimeConfigStore,
+    foundation::stats::{LabelSet, LabelType, MetricName},
     gateway::magic_dns::{MagicDnsRouteSnapshot, MagicDnsRouteSource},
     gateway::proxy::cidr_monitor::{ProxyCidrDiff, collect_proxy_cidr_diff},
     host::packet::HostPacket,
     peers::peer_manager::PeerManagerCore,
 };
 
-#[cfg(feature = "proxy-packet")]
-use crate::foundation::stats::{LabelSet, LabelType, MetricName};
 #[cfg(feature = "proxy-packet")]
 use crate::gateway::magic_dns::{
     MagicDnsQueryResolver, MagicDnsResolverRegistration, MagicDnsResolverState,
@@ -77,6 +76,40 @@ impl CorePacketPlane {
 
     pub async fn public_ipv6_routes(&self) -> BTreeSet<cidr::Ipv6Inet> {
         self.peer_manager.list_public_ipv6_routes().await
+    }
+
+    pub fn my_peer_id(&self) -> crate::config::PeerId {
+        self.peer_manager.my_peer_id()
+    }
+
+    pub fn record_offloaded_forward_data(&self, packets: u64, bytes: u64) {
+        if packets == 0 && bytes == 0 {
+            return;
+        }
+        let network_name = self
+            .runtime_config
+            .snapshot()
+            .peer
+            .runtime
+            .network_identity
+            .network_name
+            .clone();
+        let labels = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
+        let stats = self.peer_manager.stats_manager();
+        if packets > 0 {
+            stats
+                .get_counter(MetricName::TrafficPacketsForwarded, labels.clone())
+                .add(packets);
+        }
+        if bytes > 0 {
+            stats
+                .get_counter(MetricName::TrafficBytesForwarded, labels)
+                .add(bytes);
+        }
+    }
+
+    pub fn direct_peer_count(&self) -> usize {
+        self.peer_manager.get_peer_map().list_peers().len()
     }
 
     pub async fn public_ipv6_addr(&self) -> Option<cidr::Ipv6Inet> {
