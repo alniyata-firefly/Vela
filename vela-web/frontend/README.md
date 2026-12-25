@@ -1,12 +1,12 @@
-# EasyTier React 管理控制台
+# Vela React 管理控制台
 
-面向 VPN 管理员的 React 19、TypeScript、Vite 前端。沿用 EasyTier Web 的会话、权限和 API，复用现有协议类型与数据格式化模块；不需要 PrimeVue 或额外图表依赖。共享协议模块位于 `frontend-lib`；仓库内的旧 Vue 配置生成器与可选贡献工具不进入当前默认发行包。
+面向自建加密组网管理员的 React 19、TypeScript、Vite 前端。沿用原控制面会话、权限与 REST/SSE API，复用 `vela-web/frontend-lib` 中的共享协议类型与配置转换模块。
 
 ## 项目来源
 
-本目录是 [EasyTier 下游适配仓库](../../README_CN.md#项目来源与下游改造)的 React Web 控制台，上游为 [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier)。现有 VPN Core、协议和管理后端继承上游；中央网络管理、令牌接入、配置确认、资源观测及本 React 界面由下游扩展。上游基线为 `8b7f1f0196edb5b580829ed5f135050fb5853478`，本仓库保留其 [LGPL-3.0 许可证](../../LICENSE)和贡献者说明。
+本目录是 [Vela 仓库](../../README.md#项目来源与许可)的 React Web 控制台（衍生自 [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier)，上游基线 `8b7f1f0196edb5b580829ed5f135050fb5853478`），保留 [LGPL-3.0 许可证](../../LICENSE)。
 
-Web、桌面与 Android 使用同一套自行绘制的[三节点 SVG 标识](../../assets/brand/easytier.svg)。布局、字体与交互约定见 [DESIGN.md](DESIGN.md)，字体沿用各自原始许可。
+Web 与客户端使用三点星帆（Vela）品牌标识（[vela.svg](../../assets/brand/vela.svg)），视觉系统对齐毛玻璃悬浮式设计规范（[DESIGN.md](DESIGN.md)），字体沿用各自原始许可。
 
 ## 构建与运行
 
@@ -14,7 +14,7 @@ Web、桌面与 Android 使用同一套自行绘制的[三节点 SVG 标识](../
 
 ```bash
 pnpm install --frozen-lockfile
-cd easytier-web/frontend
+cd vela-web/frontend
 pnpm typecheck
 pnpm test
 pnpm build
@@ -69,7 +69,7 @@ Vite 监听 `0.0.0.0:5188`，端口冲突时直接报错。开发和预览均将
 
 Inter处理英文和数字，HarmonyOS Sans SC处理中文；代码编辑器使用等宽字体。字体来自Google Fonts和Huawei官方，保留原始分片、unicode-range及许可，只预载Inter Latin；实际字体和许可见`public/fonts/font-notices.html`。没有自行修改鸿蒙字形或字体文件。
 
-使用i18next、react-i18next、i18next-http-backend，支持zh-CN/en，翻译按namespace加载。新增页面在`public/locales/{zh-CN,en}`维护相同key和插值；用户数据、UUID、TOML和协议字段不翻译。语言选择仅保存`easytier.locale`，不保存凭据；状态、通知、请求错误、ARIA和日期跟随语言。
+使用i18next、react-i18next、i18next-http-backend，支持zh-CN/en，翻译按namespace加载。新增页面在`public/locales/{zh-CN,en}`维护相同key和插值；用户数据、UUID、TOML和协议字段不翻译。语言选择优先保存于 `vela.locale`（兼容读取旧键 `easytier.locale`），主题偏好保存于 `vela.theme`（兼容旧键 `easytier.theme`），均不保存凭据；状态、通知、请求错误、ARIA 和日期跟随语言。
 
 ## 验证与预览边界
 

@@ -1,103 +1,93 @@
-# EasyTier · React Console and Clients
+# Vela · Self-Hosted Encrypted Mesh Networking & Central Control
 
-<p align="center"><img src="assets/brand/easytier.svg" width="80" height="80" alt="EasyTier three-node mark"/></p>
+<p align="center"><img src="assets/brand/vela.svg" width="80" height="80" alt="Vela three-star sail mark"/></p>
 
-An independently maintained EasyTier adaptation for self-hosted networks, with a React Web console, desktop and Android clients embedding Core, and Linux Core / CLI / Web packages.
+An independently evolved encrypted mesh networking platform (rebranded from the downstream EasyTier adaptation), providing static Linux `vela-core`, `vela-cli`, and `vela-web` (with embedded React console), plus desktop (Windows / macOS) and Android clients with embedded Core.
 
-[![Build packages](https://github.com/alniyata-firefly/easytier/actions/workflows/packages.yml/badge.svg)](https://github.com/alniyata-firefly/easytier/actions/workflows/packages.yml)
-[![Source checks](https://github.com/alniyata-firefly/easytier/actions/workflows/checks.yml/badge.svg)](https://github.com/alniyata-firefly/easytier/actions/workflows/checks.yml)
-[![LGPL-3.0](https://img.shields.io/github/license/alniyata-firefly/easytier)](LICENSE)
+[![Build packages](https://github.com/alniyata-firefly/Vela/actions/workflows/packages.yml/badge.svg)](https://github.com/alniyata-firefly/Vela/actions/workflows/packages.yml)
+[![Source checks](https://github.com/alniyata-firefly/Vela/actions/workflows/checks.yml/badge.svg)](https://github.com/alniyata-firefly/Vela/actions/workflows/checks.yml)
+[![LGPL-3.0](https://img.shields.io/github/license/alniyata-firefly/Vela)](LICENSE)
 
 [简体中文](README.md) | [English](README_EN.md)
 
-[Releases](https://github.com/alniyata-firefly/easytier/releases) · [Builds](https://github.com/alniyata-firefly/easytier/actions/workflows/packages.yml) · [Installation](docs/installation.md) · [Issues](https://github.com/alniyata-firefly/easytier/issues)
+[Releases](https://github.com/alniyata-firefly/Vela/releases) · [Builds](https://github.com/alniyata-firefly/Vela/actions/workflows/packages.yml) · [Installation](docs/installation.md) · [Issues](https://github.com/alniyata-firefly/Vela/issues)
 
-## Features in this branch
+## Key Features
 
-- **Central management:** device enrollment, management access tokens, networks and members, and node-acknowledged configuration status.
-- **React interfaces:** Web, desktop GUI and Android share configuration types and interface conventions, with Simplified Chinese / English translations, HarmonyOS Sans SC and Inter, and an independently drawn three-node mark.
-- **Self-managed networks:** local TOML configurations and CLI networking remain available without central management.
-- **Network settings:** distribute compression, KCP / QUIC, encryption, protocol preferences and DNS suffixes across managed members. Per-node settings include supported subnet, ACL, listener, mapping and SOCKS5 options.
-- **Dual-stack connectivity:** each node pair selects its own address family, preferring IPv6 while retaining available IPv4 or relay fallback.
-- **Uplink selection:** supported platforms can automatically identify uplinks or specify allowed interfaces per instance. Mobile platforms use system Wi-Fi / cellular selection.
-- **Observability:** device and server resources, peer connections, routes and live traffic. Historical data requires backend storage to be enabled.
-- **Multiple instances:** one Core process can run multiple network instances, with instance-specific status available through CLI and GUI.
+- **Built-in Linux XDP / TC-BPF UDP Relay Fast-Path:** Pure-Rust ELF64 BPF loader + `SYS_bpf` / RTNETLINK attacher (zero `libbpf` or `bpffs` dependency) supporting `auto` (L2 TC-BPF), `xdp` (L1 Native `XDP_DRV` with automatic L2 TC-BPF fallback), `tc`, and `off`, plus a runtime Watchdog that automatically recovers from silent `XDP_REDIRECT` blackholes. Gracefully falls back to L4 userspace on non-Linux or unprivileged hosts, reducing transit relay userspace CPU from saturation to near 0%.
+- **Central Management Console:** Device enrollment, management access tokens, Noise_NK controller authentication, managed networks and members, per-device ACLs, live server logs and host resource telemetry, and node-acknowledged configuration reconciliation.
+- **Frosted-Glass React Console:** Built with React 19, TypeScript, and Vite featuring floating frosted-glass surfaces, a three-way Light / System / Dark theme switch, pill non-filled buttons, Simplified Chinese / English localization, HarmonyOS Sans SC + Inter typography, and the Vela three-star sail brand mark.
+- **Dual-Stack & Adaptive Transport:** Independent IPv6 / IPv4 selection per peer pair, automatic or manual uplink interface policies, relay DPLPMTUD, dual-stack MSS clamping, adaptive UDP FEC, Zstd / LZO compression reuse, and multi-instance support.
+- **Seamless Upgrade Compatibility:** Retains local TOML/CLI networking and preserves wire-level protocol headers, Noise_NN / Noise_NK management prologues, SQLite database schema (`et.db`), and Android `applicationId` so existing nodes and mobile clients continue working without reinstallation.
 
-Applying network policy can rebuild instances and cause a brief reconnect. Online application results and offline pending states are reported separately. See [connectivity and configuration semantics](docs/central-network-connectivity.md) and [uplink selection](docs/uplink-interface-policy.md).
+See [connectivity and configuration semantics](docs/central-network-connectivity.md), [uplink selection](docs/uplink-interface-policy.md), and [installation & migration](docs/installation.md) for details.
 
 ## Screenshots
 
-These screenshots show this branch's React interfaces with anonymized example data. The desktop preview uses mocked Core data.
+Rendered from the `v3.0.0` React console using anonymized RFC 5737 example data:
 
-| Console overview | Network members |
+| Console Overview (Light) | Console Overview (Dark) |
 | --- | --- |
-| ![Console overview](docs/images/console/overview.png) | ![Network members](docs/images/console/network-members.png) |
-| Network settings | Desktop client |
-| ![Transport settings](docs/images/console/network-settings.png) | ![React desktop client](docs/images/console/desktop-client.png) |
+| ![Console Overview Light](docs/images/console/overview.png) | ![Console Overview Dark](docs/images/console/overview-dark.png) |
+| Networks | Sign-in |
+| ![Networks](docs/images/console/networks.png) | ![Sign-in](docs/images/console/login.png) |
 
 ## Packages
 
-The current source version is **2.7.2 (prerelease)**. Each build records its source commit, checksums and verification results; a source version does not mean every platform package has been published.
+Current source version: **3.0.0**. Every build ships with its source commit, `SHA256SUMS`, and `build-manifest.json`.
 
 | Platform | Packages built by this repository |
 | --- | --- |
-| Linux x86_64 / ARM64 | Static musl `easytier-core`, `easytier-cli` and `easytier-web` with embedded React assets, `.tar.gz` |
-| Windows x64 | GUI embedding Core, NSIS / MSI installers |
-| macOS Intel / Apple Silicon | GUI embedding Core, DMG / application archive |
-| Android ARM64 | Signed APK embedding Core |
-| Web | React static assets, requiring this branch's management backend |
+| Linux x86_64 / ARM64 | Static musl `vela-core`, `vela-cli`, and `vela-web` with embedded React assets (`.tar.gz`) |
+| Windows x64 | `vela-gui` embedding Core (NSIS / MSI installers) |
+| macOS Intel / Apple Silicon | `vela-gui` embedding Core (DMG / `.app.tgz`) |
+| Android ARM64 | Signed APK embedding Core (retains existing `applicationId` and signing key for in-place upgrades) |
+| Web | React static bundle for standalone hosting against `vela-web` |
 
-Use published packages from [this repository's Releases](https://github.com/alniyata-firefly/easytier/releases). Development packages are available under **Artifacts → release-packages** in successful builds; artifact downloads require a GitHub login. Check the accompanying `SHA256SUMS` and `build-manifest.json` from the same build.
+Download published releases from [Releases](https://github.com/alniyata-firefly/Vela/releases) and verify `SHA256SUMS` against `build-manifest.json`. See [docs/installation.md](docs/installation.md) for setup, BPF relay options, and rolling migration from EasyTier.
 
-This branch is not published through upstream Homebrew, Docker Hub or OpenWrt package feeds. The [installation guide](docs/installation.md) and repository installers use this branch's package layout.
+## Centrally Managed Enrollment
 
-## Centrally managed enrollment
-
-1. Deploy this branch's `easytier-web` and open your own console.
-2. Issue a device management access token.
-3. Enter your server and token in the client, or run:
+1. Deploy `vela-web` and sign in to the embedded console.
+2. Issue a **device management access token**.
+3. Configure the management server URL and token in the client, or run:
 
 ```sh
-sudo ./easytier-core --config-server 'udp://vpn.example.com:22020/YOUR_DEVICE_TOKEN'
+sudo ./vela-core --config-server 'udp://vpn.example.com:22020/YOUR_DEVICE_TOKEN'
 ```
 
-4. Check that the device is online in the console, add it to a network, and check the member's applied status.
+4. Confirm the device appears online in the console, add it to a network, and verify its applied status.
 
-`vpn.example.com` and `YOUR_DEVICE_TOKEN` are placeholders. The Web login, configuration transport and VPN data listeners are separate endpoints. An HTTPS Web reverse proxy does not automatically carry UDP configuration traffic. See [installation and enrollment](docs/installation.md) for ports and startup options.
+## Self-Managed Networking & BPF Relay
 
-## Self-managed networking
-
-Use the same network name and secret on both nodes and assign distinct virtual addresses. Replace the example secret and reachable peer address:
+Linux relay nodes enable `--bpf-relay-mode auto` by default (configurable via `--bpf-relay-mode auto|xdp|tc|off` or `ET_BPF_RELAY_MODE`):
 
 ```sh
-# Node A
-sudo ./easytier-core --network-name example-net --network-secret CHANGE_ME \
+# Node A / Relay
+sudo ./vela-core --network-name example-net --network-secret CHANGE_ME \
   --ipv4 10.144.144.1 --rpc-portal 127.0.0.1:15888 --listeners udp://0.0.0.0:11010
 
 # Node B
-sudo ./easytier-core --network-name example-net --network-secret CHANGE_ME \
+sudo ./vela-core --network-name example-net --network-secret CHANGE_ME \
   --ipv4 10.144.144.2 --rpc-portal 127.0.0.1:15888 --peers udp://node-a.example.com:11010
 ```
 
-Inspect status with `./easytier-cli peer` and `./easytier-cli route`. For multiple instances, consult `./easytier-cli --help` to select the intended instance. The GUI also supports local network creation and TOML import. Centrally supplied and locally managed configurations retain their separate ownership.
+Inspect runtime state with `./vela-cli peer`, `./vela-cli route`, and `./vela-cli stats`.
 
 ## Development
 
-Builds use Rust 1.95, Node.js 22 and pnpm 10.12.4 with locked dependencies. Current platform SDKs, signing and packaging are defined in `.github/workflows/` and `ci/`.
+Builds use Rust 1.95, Node.js 22, and pnpm 10.12.4 with locked dependencies.
 
-- [GitHub Actions and signing](docs/github-actions.md)
-- [Contributing and local checks](CONTRIBUTING.md)
-- [React Web](easytier-web/frontend/README.md) / [React GUI](easytier-gui/README.md)
-- [Core architecture](docs/core-architecture.md)
+- [Documentation Index](docs/README.md)
+- [GitHub Actions & Signing](docs/github-actions.md)
+- [Contributing](CONTRIBUTING.md)
+- [React Web](vela-web/frontend/README.md) / [React GUI](vela-gui/README.md)
+- [Core Architecture](docs/core-architecture.md)
 
-The active interfaces are `easytier-web/frontend` and `easytier-gui/src/react`; `frontend-lib` contains shared protocol types and configuration conversion. Retained upstream Vue configuration tools, contribution tools and optional Go / JS / WASI sources are outside the default React packages. Original upstream workflows are [archived](.github/upstream-workflows/README.md) and are not active workflows.
+Active interfaces live in `vela-web/frontend` and `vela-gui/src/react`, sharing protocol types via `vela-web/frontend-lib`. Linux eBPF relay sources live in `vela/bpf/` (`scripts/build-bpf.sh`). Archived upstream workflows live in [`.github/upstream-workflows`](.github/upstream-workflows/README.md).
 
-Automated checks, package inspection and browser mocks do not replace real Android / Windows / macOS VPN, background lifecycle and upgrade testing. Consult the verification record for each release.
+## Provenance & License
 
-## Project provenance and downstream changes
+Derived from **[EasyTier/EasyTier](https://github.com/EasyTier/EasyTier)** (baseline [`8b7f1f0196edb5b580829ed5f135050fb5853478`](https://github.com/EasyTier/EasyTier/commit/8b7f1f0196edb5b580829ed5f135050fb5853478), 2026-10-05, v2.7.0), preserving core wire protocols, native integrations, and contribution history under **[GNU LGPL v3](LICENSE)**.
 
-This project is based on **[EasyTier/EasyTier](https://github.com/EasyTier/EasyTier)** and preserves its VPN Core, protocols, native integration and contribution history. The recorded baseline is [`8b7f1f0196edb5b580829ed5f135050fb5853478`](https://github.com/EasyTier/EasyTier/commit/8b7f1f0196edb5b580829ed5f135050fb5853478) (2026-10-05, version 2.7.0). This branch adds central management, token enrollment, configuration acknowledgement, resource observations, dual-stack and uplink policies, and React interfaces. Downstream version numbers are maintained independently.
-
-Code remains under **[GNU LGPL v3](LICENSE)**, preserving original license, copyright and author notices. Modified source is public in this repository; packages include license and source-location notices.
-
-HarmonyOS Sans SC and Inter retain their respective [HarmonyOS font license](easytier-web/frontend/public/fonts/LICENSE-HarmonyOS-Sans.txt) and [SIL OFL 1.1](easytier-web/frontend/public/fonts/LICENSE-Inter-GoogleFonts.txt). See the [font provenance record](easytier-web/frontend/public/fonts/provenance.json).
+HarmonyOS Sans SC and Inter retain their respective [HarmonyOS font license](vela-web/frontend/public/fonts/LICENSE-HarmonyOS-Sans.txt) and [SIL OFL 1.1](vela-web/frontend/public/fonts/LICENSE-Inter-GoogleFonts.txt); see [provenance.json](vela-web/frontend/public/fonts/provenance.json).

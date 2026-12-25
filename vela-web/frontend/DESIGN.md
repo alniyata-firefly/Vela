@@ -1,10 +1,10 @@
-# EasyTier 平面管理控制台设计规范
+# Vela 管理控制台设计规范
 
-本文定义本分支 React Web、桌面和 Android 界面的布局与交互约定。构建、部署和验证状态以对应发行记录为准。
+本文定义 Vela React Web（`v3.0.0` 起采用 Sextant 3.0 同源毛玻璃悬浮式视觉体系）、桌面和 Android 界面的布局与交互约定。构建、部署和验证状态以对应发行记录为准。
 
 ## 标识与字体
 
-代码来源和许可见[仓库 README](../../README.md#项目来源与下游改造)及 [LICENSE](../../LICENSE)。统一标识使用本仓库自行绘制的[三节点 SVG](../../assets/brand/easytier.svg)，网页图标、安装包和应用图标由同一份矢量文件生成。
+代码来源和许可见[仓库 README](../../README.md#项目来源与许可)及 [LICENSE](../../LICENSE)。品牌主标使用三点星帆（Vela）矢量标识（[vela.svg](../../assets/brand/vela.svg)），网页图标与应用图标均由此衍生。
 
 HarmonyOS Sans SC 来自 Huawei 官方网页字体切片，遵循 [HarmonyOS Sans Fonts License Agreement](public/fonts/LICENSE-HarmonyOS-Sans.txt)；Inter 来自 Google Fonts，遵循 [SIL Open Font License 1.1](public/fonts/LICENSE-Inter-GoogleFonts.txt)。保留版权、[来源清单](public/fonts/provenance.json)和[许可页面](public/fonts/font-notices.html)，不修改字体文件。
 
