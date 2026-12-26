@@ -95,6 +95,7 @@
     "members": "Members",
     "observability": "Node metrics",
     "acl": "Access rules",
+    "proxy": "Proxy & routing",
     "credentials": "Join credentials",
     "settings": "Network settings"
   },
@@ -416,5 +417,74 @@
     "enable_udp_fec_kcp": "Include KCP proxy",
     "enable_udp_fec_quic": "Include QUIC proxy",
     "enable_mss_clamp": "Automatic TCP MSS clamping"
+  },
+  "roles": {
+    "label": "Node role",
+    "mesh": "Mesh node",
+    "proxy_exit": "Proxy exit",
+    "gateway": "LAN gateway",
+    "region": "Region tag",
+    "regionPlaceholder": "e.g. HK, TW, JP",
+    "publicEndpoints": "Public endpoints",
+    "publicEndpointsPlaceholder": "One IP:port or host:port per line",
+    "isolation": "One-way isolation",
+    "isolationProxyOnly": "Outbound proxy only; block reverse access to mesh (recommended)",
+    "isolationMeshAndProxy": "Allow bidirectional mesh access",
+    "advancedReality": "Advanced transport (auto-managed REALITY)",
+    "realitySni": "REALITY SNI",
+    "realityPort": "Listen port",
+    "parallelLanes": "Parallel lanes",
+    "realityPublicKey": "Managed public key",
+    "realityShortId": "Short ID",
+    "rotateKeys": "Rotate REALITY keys on save"
+  },
+  "proxy": {
+    "enableTitle": "Proxy and traffic routing",
+    "enableAction": "Enable proxy & routing",
+    "disableAction": "Disable proxy",
+    "saved": "Proxy policy saved and hot-synced.",
+    "subtabs": {
+      "groups": "Exits & groups",
+      "rules": "Routing rules",
+      "providers": "Subscriptions"
+    },
+    "mode": {
+      "label": "Routing mode",
+      "mesh_only": "Mesh only",
+      "smart_rule": "Smart rules",
+      "global_proxy": "Global proxy"
+    },
+    "probe": "Test latency",
+    "probing": "Testing…",
+    "nativeTag": "Native",
+    "externalTag": "External",
+    "active": "Active",
+    "noEndpoints": "No proxy exits or external subscription nodes yet",
+    "builtinNotice": "Mesh CIDRs, advertised subnets, and control underlays are pinned top-priority to prevent loops.",
+    "presets": "Rule-set presets",
+    "presetCnDirect": "Direct CN traffic (geosite-cn)",
+    "presetOverseas": "Overseas proxy (geosite-geolocation-!cn)",
+    "presetAdReject": "Compact ad reject (ad-reject)",
+    "customRules": "Custom rules",
+    "addRule": "Add rule",
+    "ruleValuePlaceholder": "Domain suffix or CIDR, e.g. openai.com",
+    "ruleTargetDirect": "Direct",
+    "ruleTargetReject": "Reject",
+    "advancedDns": "Advanced DNS & FakeIP",
+    "dnsHijack": "Hijack port 53 for split DNS",
+    "dnsReverse": "RealIP reverse domain mapping",
+    "dnsStoreFakeIp": "Persist FakeIP cache",
+    "sniffer": "First-packet sniffer (TLS SNI / HTTP / QUIC)",
+    "providers": {
+      "add": "Add subscription",
+      "sync": "Sync",
+      "empty": "No external subscriptions configured",
+      "name": "Name",
+      "url": "Subscription URL",
+      "excludeRegex": "Exclude regex",
+      "nodesCount": "{{count}} nodes",
+      "synced": "Subscription synced"
+    },
+    "save": "Save & hot-sync"
   }
 }

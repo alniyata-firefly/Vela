@@ -2,7 +2,12 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next';
 import { normalizeUplinkForTarget } from '../../../frontend-lib/src/modules/uplinkCapabilities';
 import { UplinkInventoryError } from '../../../frontend-lib/src/modules/uplinkInventory';
-import ApiClient, { type CentralNetworkDetail, type CentralNetworkMember } from '../lib/api';
+import ApiClient, {
+  type CentralNetworkDetail,
+  type CentralNetworkMember,
+  type MemberRole,
+  type ProxyIsolationMode,
+} from '../lib/api';
 import {
   applyNodePatch,
   NodeParameterValidationError,
@@ -43,6 +48,14 @@ export function MemberEditor({
   const [hostname, setHostname] = useState('');
   const [address, setAddress] = useState('');
   const [cidrs, setCidrs] = useState('');
+  const [role, setRole] = useState<MemberRole>('mesh');
+  const [exitRegion, setExitRegion] = useState('');
+  const [exitEndpoints, setExitEndpoints] = useState('');
+  const [exitIsolation, setExitIsolation] = useState<ProxyIsolationMode>('proxy_only');
+  const [exitSni, setExitSni] = useState('www.microsoft.com');
+  const [exitPort, setExitPort] = useState('443');
+  const [exitLanes, setExitLanes] = useState('2');
+  const [rotateRealityKeys, setRotateRealityKeys] = useState(false);
   const [basicDirty, setBasicDirty] = useState(false);
   const [advancedDirty, setAdvancedDirty] = useState(false);
   const [config, setConfig] = useState<MemberConfig>();
@@ -78,6 +91,14 @@ export function MemberEditor({
     setHostname(member.hostname_override ?? '');
     setAddress(member.virtual_ipv4 ?? '');
     setCidrs((member.proxy_cidrs ?? []).join('\n'));
+    setRole(member.role ?? 'mesh');
+    setExitRegion(member.proxy_exit?.region ?? '');
+    setExitEndpoints((member.proxy_exit?.public_endpoints ?? []).join('\n'));
+    setExitIsolation(member.proxy_exit?.isolation ?? 'proxy_only');
+    setExitSni(member.proxy_exit?.reality_sni ?? 'www.microsoft.com');
+    setExitPort(String(member.proxy_exit?.reality_listen_port ?? 443));
+    setExitLanes(String(member.proxy_exit?.parallel_lanes ?? 2));
+    setRotateRealityKeys(false);
     setLoading(true);
     api
       .get_member_config(network.network_id, member.device_id)
@@ -186,6 +207,20 @@ export function MemberEditor({
           hostname_override: hostname.trim(),
           virtual_ipv4: address.trim(),
           proxy_cidrs: normalizedProxyCidrs ?? [],
+          role,
+          ...(role === 'proxy_exit'
+            ? {
+                proxy_exit: {
+                  region: exitRegion.trim(),
+                  public_endpoints: splitList(exitEndpoints),
+                  isolation: exitIsolation,
+                  reality_sni: exitSni.trim() || 'www.microsoft.com',
+                  reality_listen_port: Number(exitPort) || 443,
+                  parallel_lanes: Math.max(1, Math.min(8, Number(exitLanes) || 2)),
+                  rotate_reality_keys: rotateRealityKeys,
+                },
+              }
+            : {}),
         });
       }
 
@@ -271,6 +306,127 @@ export function MemberEditor({
                 disabled={busy}
               />
             </Field>
+            <Field label={t('roles.label')}>
+              <select
+                aria-label={t('roles.label')}
+                value={role}
+                onChange={event => {
+                  setRole(event.target.value as MemberRole);
+                  setBasicDirty(true);
+                }}
+                disabled={busy}
+              >
+                <option value="mesh">{t('roles.mesh')}</option>
+                <option value="proxy_exit">{t('roles.proxy_exit')}</option>
+                <option value="gateway">{t('roles.gateway')}</option>
+              </select>
+            </Field>
+            {role === 'proxy_exit' && (
+              <>
+                <Field label={t('roles.region')}>
+                  <input
+                    aria-label={t('roles.region')}
+                    placeholder={t('roles.regionPlaceholder')}
+                    value={exitRegion}
+                    onChange={event => {
+                      setExitRegion(event.target.value);
+                      setBasicDirty(true);
+                    }}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label={t('roles.publicEndpoints')}>
+                  <textarea
+                    aria-label={t('roles.publicEndpoints')}
+                    className="mono"
+                    rows={2}
+                    placeholder={t('roles.publicEndpointsPlaceholder')}
+                    value={exitEndpoints}
+                    onChange={event => {
+                      setExitEndpoints(event.target.value);
+                      setBasicDirty(true);
+                    }}
+                    disabled={busy}
+                  />
+                </Field>
+                <Field label={t('roles.isolation')}>
+                  <select
+                    aria-label={t('roles.isolation')}
+                    value={exitIsolation}
+                    onChange={event => {
+                      setExitIsolation(event.target.value as ProxyIsolationMode);
+                      setBasicDirty(true);
+                    }}
+                    disabled={busy}
+                  >
+                    <option value="proxy_only">{t('roles.isolationProxyOnly')}</option>
+                    <option value="mesh_and_proxy">{t('roles.isolationMeshAndProxy')}</option>
+                  </select>
+                </Field>
+                <details className="form-stack">
+                  <summary className="muted">{t('roles.advancedReality')}</summary>
+                  <Field label={t('roles.realitySni')}>
+                    <input
+                      aria-label={t('roles.realitySni')}
+                      className="mono"
+                      value={exitSni}
+                      onChange={event => {
+                        setExitSni(event.target.value);
+                        setBasicDirty(true);
+                      }}
+                      disabled={busy}
+                    />
+                  </Field>
+                  <Field label={t('roles.realityPort')}>
+                    <input
+                      aria-label={t('roles.realityPort')}
+                      className="mono"
+                      inputMode="numeric"
+                      value={exitPort}
+                      onChange={event => {
+                        setExitPort(event.target.value);
+                        setBasicDirty(true);
+                      }}
+                      disabled={busy}
+                    />
+                  </Field>
+                  <Field label={t('roles.parallelLanes')}>
+                    <input
+                      aria-label={t('roles.parallelLanes')}
+                      className="mono"
+                      inputMode="numeric"
+                      value={exitLanes}
+                      onChange={event => {
+                        setExitLanes(event.target.value);
+                        setBasicDirty(true);
+                      }}
+                      disabled={busy}
+                    />
+                  </Field>
+                  {member?.proxy_exit?.reality_public_key && (
+                    <Field label={t('roles.realityPublicKey')}>
+                      <input
+                        className="mono"
+                        readOnly
+                        value={member.proxy_exit.reality_public_key}
+                      />
+                    </Field>
+                  )}
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={rotateRealityKeys}
+                      onChange={event => {
+                        setRotateRealityKeys(event.target.checked);
+                        setBasicDirty(true);
+                      }}
+                      disabled={busy}
+                    />
+                    <span>{t('roles.rotateKeys')}</span>
+                  </label>
+                </details>
+              </>
+            )}
             <Field label={t('member.proxyCidrs')}>
               <textarea
                 aria-label={t('member.proxyCidrs')}

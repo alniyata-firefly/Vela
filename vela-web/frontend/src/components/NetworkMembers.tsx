@@ -257,6 +257,11 @@ export function NetworkMembers({
                         {t(`common:managementStatus.${connectionState}`)}
                         {' · '}
                         {t(runningStatusKey)}
+                        {member.role === 'proxy_exit'
+                          ? ` · ${member.proxy_exit?.region ? `${member.proxy_exit.region} ` : ''}${t('roles.proxy_exit')}`
+                          : member.role === 'gateway'
+                            ? ` · ${t('roles.gateway')}`
+                            : ''}
                         {member.temporary ? ` · ${t('members.credentialMember')}` : ''}
                       </small>
                     </span>

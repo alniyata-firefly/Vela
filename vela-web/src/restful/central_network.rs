@@ -10,13 +10,16 @@ use uuid::Uuid;
 
 use super::{AppStateInner, Error, HttpHandleError, authed_user_id, users::AuthSession};
 use crate::central_network::{
-    model::AclPolicy,
+    model::{AclPolicy, ProxyPolicyBundle},
     service::{
         AddMembersReq, CentralNetworkService, CentralNetworkServiceError, GenerateCredentialReq,
         MemberInfo, MembersView, NetworkCredentialInfo, NetworkDetail, NetworkSettings,
-        NetworkSummary, UpdateCredentialReq, UpdateMemberReq, UpdateNetworkReq,
+        NetworkSummary, ProxyEndpointRuntimeDto, ProxyPolicyView, ProxyRuntimeView,
+        SelectProxyGroupReq, TriggerProxyProbeReq, UpdateCredentialReq, UpdateMemberReq,
+        UpdateNetworkReq,
     },
 };
+use crate::db::ExternalProxyProviderRecord;
 
 type Service = Extension<Arc<CentralNetworkService>>;
 
@@ -329,6 +332,118 @@ impl CentralNetworkApi {
         })
     }
 
+    async fn get_proxy_policy(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+    ) -> Result<Json<ProxyPolicyView>, HttpHandleError> {
+        service
+            .get_proxy_policy(authed_user_id(&auth).await?, network_id)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn update_proxy_policy(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+        Json(policy): Json<ProxyPolicyBundle>,
+    ) -> Result<Json<ProxyPolicyView>, HttpHandleError> {
+        service
+            .update_proxy_policy(authed_user_id(&auth).await?, network_id, policy)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn query_proxy_runtime(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+    ) -> Result<Json<ProxyRuntimeView>, HttpHandleError> {
+        service
+            .query_proxy_runtime(authed_user_id(&auth).await?, network_id, None)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn select_proxy_group_target(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path((network_id, group_name)): Path<(Uuid, String)>,
+        Json(request): Json<SelectProxyGroupReq>,
+    ) -> Result<Json<serde_json::Value>, HttpHandleError> {
+        let active_target = service
+            .select_proxy_group_target(authed_user_id(&auth).await?, network_id, &group_name, request)
+            .await
+            .map_err(convert_error)?;
+        Ok(Json(serde_json::json!({ "active_target": active_target })))
+    }
+
+    async fn trigger_proxy_probe(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+        Json(request): Json<TriggerProxyProbeReq>,
+    ) -> Result<Json<Vec<ProxyEndpointRuntimeDto>>, HttpHandleError> {
+        service
+            .trigger_proxy_probe(authed_user_id(&auth).await?, network_id, request)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn list_proxy_providers(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+    ) -> Result<Json<Vec<ExternalProxyProviderRecord>>, HttpHandleError> {
+        service
+            .list_external_providers(authed_user_id(&auth).await?, network_id)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn upsert_proxy_provider(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path(network_id): Path<Uuid>,
+        Json(provider): Json<ExternalProxyProviderRecord>,
+    ) -> Result<Json<ExternalProxyProviderRecord>, HttpHandleError> {
+        service
+            .upsert_external_provider(authed_user_id(&auth).await?, network_id, provider)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
+    async fn delete_proxy_provider(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path((network_id, provider_id)): Path<(Uuid, String)>,
+    ) -> Result<StatusCode, HttpHandleError> {
+        service
+            .delete_external_provider(authed_user_id(&auth).await?, network_id, &provider_id)
+            .await
+            .map_err(convert_error)?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    async fn sync_proxy_provider(
+        auth: AuthSession,
+        Extension(service): Service,
+        Path((network_id, provider_id)): Path<(Uuid, String)>,
+    ) -> Result<Json<ExternalProxyProviderRecord>, HttpHandleError> {
+        service
+            .sync_external_provider(authed_user_id(&auth).await?, network_id, &provider_id)
+            .await
+            .map(Json)
+            .map_err(convert_error)
+    }
+
     pub fn build_route() -> Router<AppStateInner> {
         Router::new()
             .route(
@@ -345,6 +460,34 @@ impl CentralNetworkApi {
             .route(
                 "/api/v1/networks/{network-id}/acl-policy",
                 get(Self::get_acl_policy).put(Self::update_acl_policy),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-policy",
+                get(Self::get_proxy_policy).put(Self::update_proxy_policy),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-runtime",
+                get(Self::query_proxy_runtime),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-groups/{group-name}/select",
+                axum::routing::post(Self::select_proxy_group_target),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-probe",
+                axum::routing::post(Self::trigger_proxy_probe),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-providers",
+                get(Self::list_proxy_providers).post(Self::upsert_proxy_provider),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-providers/{provider-id}",
+                delete(Self::delete_proxy_provider),
+            )
+            .route(
+                "/api/v1/networks/{network-id}/proxy-providers/{provider-id}/sync",
+                axum::routing::post(Self::sync_proxy_provider),
             )
             .route(
                 "/api/v1/networks/{network-id}/members",

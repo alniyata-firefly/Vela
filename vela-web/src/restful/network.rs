@@ -614,6 +614,8 @@ impl NetworkApi {
                     support_heartbeat_policy: false,
                     support_auth_state: false,
                     runtime_control: None,
+                    support_proxy_policy_sync: false,
+                    support_proxy_compat: false,
                 }),
             };
             machines.push(ListMachineItem {

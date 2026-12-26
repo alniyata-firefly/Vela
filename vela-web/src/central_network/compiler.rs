@@ -19,9 +19,9 @@ use vela_core::{
 };
 
 use super::model::{
-    AclAction, AclDestination, AclPolicy, AclProtocol, AclProtocolTarget, AclSource,
-    CentralNetworkIntent, CredentialGrant, NetworkCredentialIntent, NetworkMemberIntent,
-    NetworkMode, member_group_name,
+    AclAction, AclDestination, AclPolicy, AclProtocol, AclProtocolTarget, AclRule, AclSource,
+    CentralNetworkIntent, CredentialGrant, MemberRole, NetworkCredentialIntent,
+    NetworkMemberIntent, NetworkMode, ProxyIsolationMode, member_group_name,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,8 +93,10 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
     validate_acl(intent.acl_policy.as_ref(), &members, &credentials)?;
 
     let addresses = assign_addresses(intent.virtual_cidr.as_deref(), &members)?;
-    let acl = compile_acl(intent.acl_policy.as_ref(), &members);
+    let synthesized_acl = build_effective_acl_policy(intent, &members);
+    let acl = compile_acl(synthesized_acl.as_ref(), &members, &intent.network_secret);
     let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
+    let proxy_exit_connectors = build_proxy_exit_peer_urls(&members);
     let managed_credentials: Vec<ManagedCredentialConfig> = credentials
         .iter()
         .map(|credential| compile_managed_credential(credential))
@@ -117,6 +119,57 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 .map(|subnet| i32::from(subnet.prefix))
                 .or(Some(24));
 
+            let mut member_peer_urls = peer_urls.clone();
+            let mut member_listeners = Vec::new();
+            let mut enable_exit_node = None;
+            let mut proxy_forward_by_system = None;
+            let mut disable_udp_hole_punching = None;
+            let mut disable_inner_encryption_on_tls = None;
+            let mut parallel_reality_lanes = None;
+
+            match member.role {
+                MemberRole::ProxyExit => {
+                    if let Some(exit) = &member.proxy_exit {
+                        if !exit.reality_private_key.is_empty() && !exit.reality_short_id.is_empty()
+                        {
+                            let sni = if exit.reality_sni.is_empty() {
+                                "www.microsoft.com"
+                            } else {
+                                exit.reality_sni.as_str()
+                            };
+                            let port = if exit.reality_listen_port == 0 {
+                                443
+                            } else {
+                                exit.reality_listen_port
+                            };
+                            member_listeners.push(format!(
+                                "reality://0.0.0.0:{port}?dest={sni}:443&private_key={}&short_id={}",
+                                exit.reality_private_key, exit.reality_short_id
+                            ));
+                        }
+                        disable_inner_encryption_on_tls =
+                            Some(exit.disable_inner_encryption_on_tls);
+                        parallel_reality_lanes = Some(exit.parallel_lanes.clamp(1, 8));
+                    }
+                    enable_exit_node = Some(true);
+                    proxy_forward_by_system = Some(true);
+                    disable_udp_hole_punching = Some(true);
+                }
+                MemberRole::Gateway => {
+                    proxy_forward_by_system = Some(true);
+                    if !proxy_exit_connectors.is_empty() {
+                        member_peer_urls.extend(proxy_exit_connectors.iter().cloned());
+                        disable_inner_encryption_on_tls = Some(true);
+                    }
+                }
+                MemberRole::Mesh => {
+                    if !proxy_exit_connectors.is_empty() {
+                        member_peer_urls.extend(proxy_exit_connectors.iter().cloned());
+                        disable_inner_encryption_on_tls = Some(true);
+                    }
+                }
+            }
+
             let base_config = NetworkConfig {
                 prefer_ipv6: Some(intent.prefer_ipv6),
                 instance_id: Some(intent.id.to_string()),
@@ -128,7 +181,14 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 network_secret: (!temporary).then(|| intent.network_secret.clone()),
                 networking_method: Some(networking_method as i32),
                 public_server_url: public_server_url.clone(),
-                peer_urls: peer_urls.clone(),
+                peer_urls: member_peer_urls,
+                listener_urls: member_listeners,
+                enable_exit_node,
+                proxy_forward_by_system,
+                disable_udp_hole_punching,
+                member_role: Some(member.role.as_str().to_owned()),
+                parallel_reality_lanes,
+                disable_inner_encryption_on_tls,
                 secure_mode: if temporary {
                     Some(SecureModeConfig {
                         enabled: true,
@@ -708,10 +768,123 @@ fn validate_protocol_target(rule_id: &str, target: &AclProtocolTarget) -> Result
     Ok(())
 }
 
+fn build_proxy_exit_peer_urls(members: &[&NetworkMemberIntent]) -> Vec<String> {
+    let mut urls = Vec::new();
+    for member in members {
+        if member.role != MemberRole::ProxyExit {
+            continue;
+        }
+        let Some(exit) = &member.proxy_exit else {
+            continue;
+        };
+        if exit.reality_public_key.is_empty() || exit.reality_short_id.is_empty() {
+            continue;
+        }
+        let sni = if exit.reality_sni.is_empty() {
+            "www.microsoft.com"
+        } else {
+            exit.reality_sni.as_str()
+        };
+        let port = if exit.reality_listen_port == 0 {
+            443
+        } else {
+            exit.reality_listen_port
+        };
+        let lanes = exit.parallel_lanes.clamp(1, 4);
+        for raw_ep in &exit.public_endpoints {
+            let trimmed = raw_ep.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let addr_port = if trimmed.contains("://") {
+                trimmed.to_owned()
+            } else if trimmed.starts_with('[') && trimmed.contains("]:") {
+                format!("reality://{trimmed}")
+            } else if trimmed.matches(':').count() == 1 {
+                format!("reality://{trimmed}")
+            } else if trimmed.contains(':') && !trimmed.starts_with('[') {
+                format!("reality://[{trimmed}]:{port}")
+            } else {
+                format!("reality://{trimmed}:{port}")
+            };
+            let sep = if addr_port.contains('?') { '&' } else { '?' };
+            let url = format!(
+                "{addr_port}{sep}sni={sni}&public_key={}&short_id={}",
+                exit.reality_public_key, exit.reality_short_id
+            );
+            for _ in 0..lanes {
+                urls.push(url.clone());
+            }
+        }
+    }
+    urls
+}
+
+fn build_effective_acl_policy(
+    intent: &CentralNetworkIntent,
+    members: &[&NetworkMemberIntent],
+) -> Option<AclPolicy> {
+    let proxy_only_exits: Vec<Uuid> = members
+        .iter()
+        .filter(|m| {
+            m.role == MemberRole::ProxyExit
+                && m.proxy_exit
+                    .as_ref()
+                    .is_none_or(|p| p.isolation == ProxyIsolationMode::ProxyOnly)
+        })
+        .map(|m| m.id)
+        .collect();
+    if proxy_only_exits.is_empty() {
+        return intent.acl_policy.clone();
+    }
+    let mut policy = intent.acl_policy.clone().unwrap_or_default();
+    let mut destinations = Vec::new();
+    for member in members {
+        if member.role == MemberRole::ProxyExit {
+            continue;
+        }
+        destinations.push(AclDestination::Member {
+            member_id: member.id,
+        });
+        if let Some(cfg) = &member.config_override {
+            if !cfg.proxy_cidrs.is_empty() {
+                destinations.push(AclDestination::Subnet {
+                    member_id: member.id,
+                    cidrs: cfg.proxy_cidrs.clone(),
+                });
+            }
+        }
+    }
+    if destinations.is_empty() {
+        return Some(policy);
+    }
+    let mut injected = Vec::with_capacity(proxy_only_exits.len());
+    for exit_id in proxy_only_exits {
+        injected.push(AclRule {
+            id: format!("builtin-proxy-only-{exit_id}"),
+            name: "ProxyOnly one-way isolation".to_owned(),
+            enabled: true,
+            action: AclAction::Deny,
+            sources: vec![AclSource::Member { member_id: exit_id }],
+            destinations: destinations.clone(),
+            protocols: vec![AclProtocolTarget {
+                protocol: AclProtocol::Any,
+                ports: Vec::new(),
+                stateful: false,
+            }],
+        });
+    }
+    injected.extend(policy.rules);
+    policy.rules = injected;
+    Some(policy)
+}
+
 fn compile_acl(
     policy: Option<&AclPolicy>,
     members: &[&NetworkMemberIntent],
+    network_secret: &str,
 ) -> HashMap<Uuid, Option<Acl>> {
+    use sha2::{Digest as _, Sha256};
     let Some(policy) = policy else {
         return members.iter().map(|member| (member.id, None)).collect();
     };
@@ -720,12 +893,18 @@ fn compile_acl(
     let permanent_groups: Vec<_> = members
         .iter()
         .filter(|member| member.credential_id.is_none())
-        .map(|member| vela::proto::acl::GroupIdentity {
-            group_name: member_group_name(member.id),
-            group_secret: member
-                .acl_group_secret
-                .clone()
-                .expect("validated permanent ACL group secret"),
+        .map(|member| {
+            let group_secret = member.acl_group_secret.clone().unwrap_or_else(|| {
+                let mut h = Sha256::new();
+                h.update(b"vela-proxy-only-acl:");
+                h.update(network_secret.as_bytes());
+                h.update(member.id.as_bytes());
+                vela_routing::hex_encode(&h.finalize())
+            });
+            vela::proto::acl::GroupIdentity {
+                group_name: member_group_name(member.id),
+                group_secret,
+            }
         })
         .collect();
     let mut inbound: HashMap<Uuid, Vec<Rule>> = members
@@ -963,6 +1142,8 @@ mod tests {
             acl_group_secret: credential_id
                 .is_none()
                 .then(|| format!("group-secret-{device_id}")),
+            role: MemberRole::Mesh,
+            proxy_exit: None,
         }
     }
 
@@ -1862,5 +2043,86 @@ mod tests {
             .collect();
         assert!(declared_names.contains(member_group_name(Uuid::from_u128(1)).as_str()));
         assert!(declared_names.contains(member_group_name(new_member_id).as_str()));
+    }
+
+    #[test]
+    fn compiles_proxy_exit_with_auto_reality_and_proxy_only_isolation_acl() {
+        let mut exit = member(2, "vps-tw", None);
+        exit.role = MemberRole::ProxyExit;
+        let mut exit_spec = super::super::model::ProxyExitSpec {
+            region: "TW".to_owned(),
+            public_endpoints: vec!["203.0.113.10:443".to_owned()],
+            isolation: ProxyIsolationMode::ProxyOnly,
+            parallel_lanes: 2,
+            ..Default::default()
+        };
+        exit_spec.ensure_generated_keys();
+        exit.proxy_exit = Some(exit_spec);
+
+        let client = member(1, "phone-1", None);
+        let intent = CentralNetworkIntent {
+            id: Uuid::from_u128(99),
+            user_id: 1,
+            display_name: "Unified".to_owned(),
+            network_name: "unified-net".to_owned(),
+            network_secret: "secret-123".to_owned(),
+            mode: NetworkMode::Standalone,
+            virtual_cidr: Some("10.144.144.0/24".to_owned()),
+            secure_mode: false,
+            prefer_ipv6: true,
+            transport: Default::default(),
+            members: vec![client.clone(), exit.clone()],
+            credentials: Vec::new(),
+            acl_policy: None,
+        };
+
+        let compiled = compile(&intent).unwrap();
+        let compiled_exit = compiled
+            .members
+            .iter()
+            .find(|m| m.member_id == exit.id)
+            .unwrap();
+        let compiled_client = compiled
+            .members
+            .iter()
+            .find(|m| m.member_id == client.id)
+            .unwrap();
+
+        assert_eq!(
+            compiled_exit.network_config.member_role.as_deref(),
+            Some("proxy_exit")
+        );
+        assert_eq!(compiled_exit.network_config.enable_exit_node, Some(true));
+        assert_eq!(
+            compiled_exit.network_config.proxy_forward_by_system,
+            Some(true)
+        );
+        assert_eq!(
+            compiled_exit.network_config.disable_inner_encryption_on_tls,
+            Some(true)
+        );
+        assert!(compiled_exit
+            .network_config
+            .listener_urls
+            .iter()
+            .any(|u| u.starts_with("reality://0.0.0.0:443?dest=www.microsoft.com:443&private_key=")));
+
+        let reality_peers: Vec<_> = compiled_client
+            .network_config
+            .peer_urls
+            .iter()
+            .filter(|u| u.starts_with("reality://203.0.113.10:443?"))
+            .collect();
+        assert_eq!(reality_peers.len(), 2);
+        let client_acl = compiled_client
+            .network_config
+            .acl
+            .as_ref()
+            .expect("ProxyOnly ACL must be synthesized");
+        let inbound_rules = &client_acl.acl_v1.as_ref().unwrap().chains[0].rules;
+        assert!(inbound_rules.iter().any(|r| {
+            r.action == vela::proto::acl::Action::Drop as i32
+                && r.source_groups.contains(&member_group_name(exit.id))
+        }));
     }
 }

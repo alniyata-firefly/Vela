@@ -26,8 +26,10 @@ use vela::proto::api::instance::{
     VpnPortalRpcClientFactory, instance_identifier,
 };
 use vela::proto::api::manage::{
-    CollectNetworkInfoResponse, GetNetworkInterfacesResponse, ValidateConfigResponse,
-    VpnPortalClientConfig,
+    CollectNetworkInfoResponse, GetNetworkInterfacesResponse, ProxyEndpointRuntime, ProxyPolicyRpc,
+    ProxyPolicyRpcClientFactory, QueryProxyRuntimeRequest, QueryProxyRuntimeResponse,
+    SelectProxyGroupTargetRequest, SelectProxyGroupTargetResponse, TriggerProxyProbeRequest,
+    ValidateConfigResponse, VpnPortalClientConfig,
 };
 use vela::proto::rpc_types::controller::BaseController;
 use vela::web_client::{self, WebClient};
@@ -407,6 +409,90 @@ async fn get_vpn_portal_info(instance_id: String) -> Result<Option<VpnPortalInfo
         .await
         .map_err(|e| e.to_string())?;
     Ok(response.vpn_portal_info)
+}
+
+#[tauri::command]
+async fn query_proxy_runtime(instance_id: String) -> Result<QueryProxyRuntimeResponse, String> {
+    let instance_id = instance_id
+        .parse::<uuid::Uuid>()
+        .map_err(|e| e.to_string())?;
+    let client_manager = get_client_manager!()?;
+    let client = client_manager
+        .rpc_manager
+        .rpc_client()
+        .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string());
+    client
+        .query_proxy_runtime(
+            BaseController::default(),
+            QueryProxyRuntimeRequest {
+                inst_id: Some(instance_id.into()),
+                include_connections: false,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn select_proxy_group_target(
+    instance_id: String,
+    group_name: String,
+    target_id: String,
+    mode_override: Option<String>,
+) -> Result<SelectProxyGroupTargetResponse, String> {
+    let instance_id = instance_id
+        .parse::<uuid::Uuid>()
+        .map_err(|e| e.to_string())?;
+    let client_manager = get_client_manager!()?;
+    let client = client_manager
+        .rpc_manager
+        .rpc_client()
+        .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string());
+    let resp = client
+        .select_proxy_group_target(
+            BaseController::default(),
+            SelectProxyGroupTargetRequest {
+                inst_id: Some(instance_id.into()),
+                group_name,
+                target_id,
+                mode_override,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.ok {
+        return Err(resp
+            .error_msg
+            .unwrap_or_else(|| "select proxy group target rejected".to_owned()));
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn trigger_proxy_probe(
+    instance_id: String,
+    group_name: Option<String>,
+) -> Result<Vec<ProxyEndpointRuntime>, String> {
+    let instance_id = instance_id
+        .parse::<uuid::Uuid>()
+        .map_err(|e| e.to_string())?;
+    let client_manager = get_client_manager!()?;
+    let client = client_manager
+        .rpc_manager
+        .rpc_client()
+        .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string());
+    let resp = client
+        .trigger_proxy_probe(
+            BaseController::default(),
+            TriggerProxyProbeRequest {
+                inst_id: Some(instance_id.into()),
+                group_name,
+                endpoint_id: None,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resp.endpoints)
 }
 
 #[tauri::command]
@@ -1826,6 +1912,9 @@ pub fn run_gui() -> std::process::ExitCode {
             get_network_interfaces,
             get_vpn_portal_info,
             patch_vpn_portal_clients,
+            query_proxy_runtime,
+            select_proxy_group_target,
+            trigger_proxy_probe,
             set_logging_level,
             set_tun_fd,
             clear_tun_fd,

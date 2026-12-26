@@ -6,6 +6,7 @@ use vela::common::config::{Flags, NetworkConfig};
 use vela::proto::common::CompressionAlgoPb;
 use vela::tunnel::IpScheme;
 use vela_core::config::EncryptionAlgorithm;
+pub use vela_routing::{MemberRole, ProxyIsolationMode, ProxyPolicyBundle};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -268,6 +269,70 @@ pub enum NetworkMode {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyExitSpec {
+    pub region: String,
+    pub public_endpoints: Vec<String>,
+    pub isolation: ProxyIsolationMode,
+    pub reality_private_key: String,
+    pub reality_public_key: String,
+    pub reality_short_id: String,
+    pub reality_sni: String,
+    pub reality_listen_port: u16,
+    pub parallel_lanes: u32,
+    pub disable_inner_encryption_on_tls: bool,
+}
+
+impl Default for ProxyExitSpec {
+    fn default() -> Self {
+        Self {
+            region: String::new(),
+            public_endpoints: Vec::new(),
+            isolation: ProxyIsolationMode::ProxyOnly,
+            reality_private_key: String::new(),
+            reality_public_key: String::new(),
+            reality_short_id: String::new(),
+            reality_sni: "www.microsoft.com".to_owned(),
+            reality_listen_port: 443,
+            parallel_lanes: 2,
+            disable_inner_encryption_on_tls: true,
+        }
+    }
+}
+
+impl ProxyExitSpec {
+    /// Auto-generate REALITY X25519 keypair and short_id if absent (zero manual key handling).
+    pub fn ensure_generated_keys(&mut self) {
+        use base64::Engine as _;
+        use rand::RngCore as _;
+        if self.reality_private_key.trim().is_empty() || self.reality_public_key.trim().is_empty() {
+            let mut raw = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut raw);
+            let secret = x25519_dalek::StaticSecret::from(raw);
+            let public = x25519_dalek::PublicKey::from(&secret);
+            self.reality_private_key =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.to_bytes());
+            self.reality_public_key =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.to_bytes());
+        }
+        if self.reality_short_id.trim().is_empty() {
+            let mut sid = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut sid);
+            self.reality_short_id = vela_routing::hex_encode(&sid);
+        }
+        if self.reality_sni.trim().is_empty() {
+            self.reality_sni = "www.microsoft.com".to_owned();
+        }
+        if self.reality_listen_port == 0 {
+            self.reality_listen_port = 443;
+        }
+        if self.parallel_lanes == 0 {
+            self.parallel_lanes = 2;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkMemberIntent {
     pub id: Uuid,
@@ -281,6 +346,10 @@ pub struct NetworkMemberIntent {
     pub credential_id: Option<String>,
     /// 永久管理员分组证明所用的 HMAC 密钥材料；临时成员通过凭据授权认证分组，须留空。
     pub acl_group_secret: Option<String>,
+    #[serde(default)]
+    pub role: MemberRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_exit: Option<ProxyExitSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

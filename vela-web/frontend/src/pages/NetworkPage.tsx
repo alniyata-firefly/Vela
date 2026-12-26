@@ -13,6 +13,7 @@ import { NetworkMembers } from '../components/NetworkMembers';
 import { CredentialPanel } from '../components/CredentialPanel';
 import { AclPolicyPanel } from '../components/AclPolicyPanel';
 import { NetworkObservability } from '../components/NetworkObservability';
+import { ProxyRoutingPanel } from '../components/ProxyRoutingPanel';
 
 interface NetworkPageProps {
   api: ApiClient;
@@ -167,6 +168,7 @@ export function NetworkPage({
     { id: 'members', label: t('tabs.members'), count: membersResource.data?.members.length },
     { id: 'observability', label: t('tabs.observability') },
     { id: 'acl', label: t('tabs.acl') },
+    { id: 'proxy', label: t('tabs.proxy') },
     ...(network.secure_mode ? [{ id: 'credentials', label: t('tabs.credentials') }] : []),
     { id: 'settings', label: t('tabs.settings') },
   ];
@@ -305,6 +307,8 @@ export function NetworkPage({
             onChanged={handleRefresh}
           />
         )}
+
+        {currentTab === 'proxy' && <ProxyRoutingPanel api={api} networkId={networkId} />}
 
         {currentTab === 'credentials' && (
           <CredentialPanel

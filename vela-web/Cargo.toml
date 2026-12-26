@@ -12,6 +12,8 @@ description = "Config server for easytier. vela-core gets config from this and w
 optionize.workspace = true
 vela = { workspace = true, default-features = true }
 vela-core = { workspace = true, default-features = true }
+vela-routing.workspace = true
+vela-proxy-compat = { workspace = true, optional = true, default-features = false }
 tracing.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
@@ -98,8 +100,9 @@ thunk-rs = { workspace = true, features = [
 ] }
 
 [features]
-default = []
+default = ["proxy-compat"]
 embed = ["dep:axum-embed"]
+proxy-compat = ["dep:vela-proxy-compat"]
 
 [package.metadata.cargo-machete]
 ignored = [

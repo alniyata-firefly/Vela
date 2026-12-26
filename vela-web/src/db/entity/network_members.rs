@@ -26,6 +26,10 @@ pub struct Model {
     pub credential_id: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub acl_group_secret: Option<String>,
+    #[sea_orm(column_type = "Text")]
+    pub role: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub proxy_exit_config: Option<String>,
     pub create_time: DateTimeWithTimeZone,
     pub update_time: DateTimeWithTimeZone,
 }

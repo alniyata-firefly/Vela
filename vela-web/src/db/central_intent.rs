@@ -42,6 +42,8 @@ struct PreparedMember {
     override_config: Option<String>,
     credential_id: Option<String>,
     acl_group_secret: Option<String>,
+    role: String,
+    proxy_exit_config: Option<String>,
 }
 
 struct PreparedCredential {
@@ -114,6 +116,8 @@ fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, Centra
             override_config: member.config_override.as_ref().map(json).transpose()?,
             credential_id: member.credential_id.clone(),
             acl_group_secret: member.acl_group_secret.clone(),
+            role: member.role.as_str().to_owned(),
+            proxy_exit_config: member.proxy_exit.as_ref().map(json).transpose()?,
         });
     }
     members.sort_by_key(|member| member.device_id);
@@ -515,8 +519,8 @@ async fn persist_intent(
             INSERT INTO network_members (
                 user_id, network_id, id, device_id, hostname_override,
                 virtual_ipv4, allocated_ipv4, override_config, credential_id,
-                acl_group_secret, create_time, update_time
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                acl_group_secret, role, proxy_exit_config, create_time, update_time
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(prepared.intent.user_id)
@@ -529,6 +533,8 @@ async fn persist_intent(
         .bind(&member.override_config)
         .bind(&member.credential_id)
         .bind(&member.acl_group_secret)
+        .bind(&member.role)
+        .bind(&member.proxy_exit_config)
         .bind(now)
         .bind(now)
         .execute(&mut **transaction)
@@ -692,11 +698,13 @@ async fn load_intent(
         Option<String>,
         Option<String>,
         Option<String>,
+        String,
+        Option<String>,
     );
     let member_rows: Vec<MemberRow> = sqlx::query_as(
         r#"
         SELECT allocated_ipv4, id, device_id, hostname_override, virtual_ipv4,
-            override_config, credential_id, acl_group_secret
+            override_config, credential_id, acl_group_secret, role, proxy_exit_config
         FROM network_members
         WHERE user_id = ? AND network_id = ?
         ORDER BY id
@@ -719,7 +727,21 @@ async fn load_intent(
                 override_config,
                 credential_id,
                 acl_group_secret,
+                role,
+                proxy_exit_config,
             )| {
+                let role = vela_routing::MemberRole::parse(&role).ok_or_else(|| {
+                    CentralIntentError::InvalidStoredData(format!("invalid member role {role}"))
+                })?;
+                let proxy_exit = proxy_exit_config
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| {
+                        CentralIntentError::InvalidStoredData(format!(
+                            "invalid proxy_exit config: {error}"
+                        ))
+                    })?;
                 Ok(NetworkMemberIntent {
                     id: Uuid::parse_str(&id).map_err(|_| {
                         CentralIntentError::InvalidStoredData(format!("invalid member id {id}"))
@@ -739,6 +761,8 @@ async fn load_intent(
                         })?,
                     credential_id,
                     acl_group_secret,
+                    role,
+                    proxy_exit,
                 })
             },
         )
@@ -787,6 +811,8 @@ mod tests {
             config_override: None,
             credential_id: credential_id.map(str::to_owned),
             acl_group_secret: None,
+            role: vela_routing::MemberRole::Mesh,
+            proxy_exit: None,
         }
     }
 

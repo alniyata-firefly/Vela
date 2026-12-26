@@ -189,6 +189,155 @@ export interface CentralNetworkDetail extends Omit<CentralNetworkSummary, 'onlin
   transport?: CentralNetworkTransport;
 }
 
+export type MemberRole = 'mesh' | 'proxy_exit' | 'gateway';
+export type ProxyIsolationMode = 'proxy_only' | 'mesh_and_proxy';
+export type RoutingMode = 'mesh_only' | 'smart_rule' | 'global_proxy';
+
+export interface ProxyExitView {
+  region: string;
+  public_endpoints: string[];
+  isolation: ProxyIsolationMode;
+  reality_public_key: string;
+  reality_short_id: string;
+  reality_sni: string;
+  reality_listen_port: number;
+  parallel_lanes: number;
+  disable_inner_encryption_on_tls: boolean;
+}
+
+export interface ProxyExitUpdateReq {
+  region?: string;
+  public_endpoints?: string[];
+  isolation?: ProxyIsolationMode;
+  reality_sni?: string;
+  reality_listen_port?: number;
+  parallel_lanes?: number;
+  disable_inner_encryption_on_tls?: boolean;
+  rotate_reality_keys?: boolean;
+}
+
+export interface PolicyGroupFilter {
+  kinds?: string[];
+  regions?: string[];
+  include_tags?: string[];
+  exclude_tags?: string[];
+  include_regex?: string | null;
+  exclude_regex?: string | null;
+}
+
+export interface PolicyGroupSpec {
+  name: string;
+  kind: 'select' | 'url_test' | 'fallback' | 'load_balance';
+  candidates: string[];
+  filter?: PolicyGroupFilter | null;
+  default_target?: string | null;
+  probe_url: string;
+  probe_interval_secs: number;
+  latency_threshold_ms: number;
+  tolerance_ms: number;
+  region_priority: string[];
+}
+
+export interface RuleSpec {
+  id: string;
+  name: string;
+  enabled: boolean;
+  condition:
+    | { type: 'domain'; values: string[] }
+    | { type: 'domain_suffix'; values: string[] }
+    | { type: 'domain_keyword'; values: string[] }
+    | { type: 'ip_cidr'; values: string[] }
+    | { type: 'rule_set'; tags: string[] }
+    | { type: 'match_all' };
+  target: string;
+}
+
+export interface ProxyPolicyBundle {
+  enabled: boolean;
+  mode: RoutingMode;
+  default_group: string;
+  endpoints: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    region: string;
+    tags: string[];
+    enabled: boolean;
+  }>;
+  groups: PolicyGroupSpec[];
+  rule_sets: Array<{
+    tag: string;
+    format: string;
+    url?: string | null;
+    update_interval_secs: number;
+    sha256?: string | null;
+  }>;
+  rules: RuleSpec[];
+  dns: {
+    enabled: boolean;
+    hijack_port_53: boolean;
+    reverse_mapping: boolean;
+    store_fakeip: boolean;
+    servers: any[];
+    rules: any[];
+    final_server: string;
+    default_domain_resolver: string;
+  };
+  disallowed_applications: string[];
+  direct_bypass_cidrs: string[];
+  sniffer_enabled: boolean;
+}
+
+export interface ProxyPolicyView {
+  policy: ProxyPolicyBundle;
+  revision_sha256: string;
+  proxy_compat_enabled: boolean;
+}
+
+export interface ProxyEndpointRuntimeDto {
+  id: string;
+  name: string;
+  kind: string;
+  region: string;
+  tags: string[];
+  alive: boolean;
+  rtt_ms?: number | null;
+  tx_bytes: number;
+  rx_bytes: number;
+}
+
+export interface ProxyGroupRuntimeDto {
+  name: string;
+  kind: string;
+  active_target: string;
+  manual_selection?: string | null;
+  candidates: string[];
+}
+
+export interface ProxyRuntimeView {
+  enabled: boolean;
+  mode: RoutingMode | string;
+  revision_sha256: string;
+  proxy_compat_supported: boolean;
+  groups: ProxyGroupRuntimeDto[];
+  endpoints: ProxyEndpointRuntimeDto[];
+}
+
+export interface ExternalProxyProviderRecord {
+  id: string;
+  name: string;
+  url: string;
+  format: string;
+  update_interval_secs: number;
+  include_regex?: string | null;
+  exclude_regex?: string | null;
+  enabled: boolean;
+  last_sync_unix?: number | null;
+  last_error?: string | null;
+  content_sha256?: string | null;
+  cached_endpoints: Array<{ id: string; name: string; region: string; tags: string[] }>;
+}
+
 export interface CentralNetworkMember {
   deployment?: DeploymentStatus;
   member_id: string;
@@ -209,6 +358,8 @@ export interface CentralNetworkMember {
   temporary?: boolean;
   credential_id?: string | null;
   credential_expiry_unix?: number | null;
+  role?: MemberRole;
+  proxy_exit?: ProxyExitView | null;
 }
 
 export interface GatewayInfo {
@@ -718,10 +869,74 @@ export class ApiClient {
     return await this.client.put<any, AclPolicyInfo>(`/networks/${network_id}/acl-policy`, policy);
   }
 
+  public async get_proxy_policy(network_id: string): Promise<ProxyPolicyView> {
+    return await this.client.get<any, ProxyPolicyView>(`/networks/${network_id}/proxy-policy`);
+  }
+
+  public async update_proxy_policy(network_id: string, policy: ProxyPolicyBundle): Promise<ProxyPolicyView> {
+    return await this.client.put<any, ProxyPolicyView>(`/networks/${network_id}/proxy-policy`, policy);
+  }
+
+  public async query_proxy_runtime(network_id: string): Promise<ProxyRuntimeView> {
+    return await this.client.get<any, ProxyRuntimeView>(`/networks/${network_id}/proxy-runtime`);
+  }
+
+  public async select_proxy_group_target(
+    network_id: string,
+    group_name: string,
+    payload: { target_id: string; mode_override?: string },
+  ): Promise<{ active_target: string }> {
+    return await this.client.post<any, { active_target: string }>(
+      `/networks/${network_id}/proxy-groups/${encodeURIComponent(group_name)}/select`,
+      payload,
+    );
+  }
+
+  public async trigger_proxy_probe(
+    network_id: string,
+    payload: { group_name?: string; endpoint_id?: string } = {},
+  ): Promise<ProxyEndpointRuntimeDto[]> {
+    return await this.client.post<any, ProxyEndpointRuntimeDto[]>(`/networks/${network_id}/proxy-probe`, payload);
+  }
+
+  public async list_proxy_providers(network_id: string): Promise<ExternalProxyProviderRecord[]> {
+    return await this.client.get<any, ExternalProxyProviderRecord[]>(`/networks/${network_id}/proxy-providers`);
+  }
+
+  public async upsert_proxy_provider(
+    network_id: string,
+    provider: Partial<ExternalProxyProviderRecord> & { name: string; url: string },
+  ): Promise<ExternalProxyProviderRecord> {
+    return await this.client.post<any, ExternalProxyProviderRecord>(
+      `/networks/${network_id}/proxy-providers`,
+      provider,
+    );
+  }
+
+  public async delete_proxy_provider(network_id: string, provider_id: string): Promise<undefined> {
+    await this.client.delete(`/networks/${network_id}/proxy-providers/${encodeURIComponent(provider_id)}`);
+  }
+
+  public async sync_proxy_provider(
+    network_id: string,
+    provider_id: string,
+  ): Promise<ExternalProxyProviderRecord> {
+    return await this.client.post<any, ExternalProxyProviderRecord>(
+      `/networks/${network_id}/proxy-providers/${encodeURIComponent(provider_id)}/sync`,
+      {},
+    );
+  }
+
   public async update_network_member(
     network_id: string,
     device_id: string,
-    update: { hostname_override?: string | null; virtual_ipv4?: string | null; proxy_cidrs?: string[] },
+    update: {
+      hostname_override?: string | null;
+      virtual_ipv4?: string | null;
+      proxy_cidrs?: string[];
+      role?: MemberRole;
+      proxy_exit?: ProxyExitUpdateReq;
+    },
   ): Promise<CentralNetworkMember> {
     return await this.client.patch<any, CentralNetworkMember>(
       `/networks/${network_id}/members/${device_id}`,

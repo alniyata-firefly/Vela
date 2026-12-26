@@ -53,6 +53,58 @@ export const clearTunFd = (instanceId: string, requestId: string) =>
 
 export const getEasytierVersion = () => invoke<string>('easytier_version')
 
+export interface GuiProxyEndpointRuntime {
+  id: string
+  name: string
+  kind: string
+  region: string
+  alive: boolean
+  rtt_ms?: number | null
+  tx_bytes: number
+  rx_bytes: number
+}
+
+export interface GuiProxyGroupRuntime {
+  name: string
+  kind: string
+  active_target: string
+  manual_selection?: string | null
+  candidates: string[]
+}
+
+export interface GuiProxyRuntimeSnapshot {
+  enabled: boolean
+  mode: string
+  active_revision_sha256: string
+  proxy_compat_supported: boolean
+  groups: GuiProxyGroupRuntime[]
+  endpoints: GuiProxyEndpointRuntime[]
+}
+
+export async function queryProxyRuntime(instanceId: string): Promise<GuiProxyRuntimeSnapshot | undefined> {
+  try {
+    return await invoke<GuiProxyRuntimeSnapshot>('query_proxy_runtime', { instanceId })
+  } catch {
+    return undefined
+  }
+}
+
+export const selectProxyGroupTarget = (
+  instanceId: string,
+  groupName: string,
+  targetId: string,
+  modeOverride?: string,
+) =>
+  invoke('select_proxy_group_target', {
+    instanceId,
+    groupName,
+    targetId,
+    modeOverride,
+  })
+
+export const triggerProxyProbe = (instanceId: string, groupName?: string) =>
+  invoke<GuiProxyEndpointRuntime[]>('trigger_proxy_probe', { instanceId, groupName })
+
 export const listNetworkInstanceIds = () => invoke<Api.ListNetworkInstanceIdResponse>('list_network_instance_ids')
 
 export const deleteNetworkInstance = (instanceId: string) => invoke('remove_network_instance', { instanceId })

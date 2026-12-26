@@ -95,6 +95,7 @@
     "members": "成员",
     "observability": "节点指标",
     "acl": "访问规则",
+    "proxy": "分流与代理",
     "credentials": "入网凭据",
     "settings": "网络设置"
   },
@@ -416,5 +417,74 @@
     "enable_udp_fec_kcp": "包含 KCP 代理",
     "enable_udp_fec_quic": "包含 QUIC 代理",
     "enable_mss_clamp": "TCP MSS 自动钳制"
+  },
+  "roles": {
+    "label": "节点角色",
+    "mesh": "组网节点",
+    "proxy_exit": "代理出口",
+    "gateway": "旁路网关",
+    "region": "地区标签",
+    "regionPlaceholder": "例如 HK、TW、JP",
+    "publicEndpoints": "对外接入地址",
+    "publicEndpointsPlaceholder": "每行一个 IP:端口 或 域名:端口",
+    "isolation": "单向安全隔离",
+    "isolationProxyOnly": "仅允许出网，禁止出口反向访问内网（推荐）",
+    "isolationMeshAndProxy": "允许双向组网互访",
+    "advancedReality": "高级传输参数（REALITY 自动托管）",
+    "realitySni": "伪装域名 SNI",
+    "realityPort": "监听端口",
+    "parallelLanes": "并发通道数",
+    "realityPublicKey": "托管公钥",
+    "realityShortId": "Short ID",
+    "rotateKeys": "保存时轮换 REALITY 密钥"
+  },
+  "proxy": {
+    "enableTitle": "启用代理与分流",
+    "enableAction": "开启代理与分流",
+    "disableAction": "关闭代理功能",
+    "saved": "分流策略已保存并热下发。",
+    "subtabs": {
+      "groups": "出口与策略组",
+      "rules": "分流规则",
+      "providers": "外部订阅"
+    },
+    "mode": {
+      "label": "分流模式",
+      "mesh_only": "仅组网",
+      "smart_rule": "智能分流",
+      "global_proxy": "全局代理"
+    },
+    "probe": "一键测速",
+    "probing": "测速中…",
+    "nativeTag": "原生出口",
+    "externalTag": "外部节点",
+    "active": "当前使用",
+    "noEndpoints": "尚未配置代理出口或外部订阅节点",
+    "builtinNotice": "内网虚拟网段、子网代理及节点控制通道默认置顶防环路，无需手动维护。",
+    "presets": "规则集预设",
+    "presetCnDirect": "国内直连（geosite-cn）",
+    "presetOverseas": "常见海外代理（geosite-geolocation-!cn）",
+    "presetAdReject": "精简广告拦截（ad-reject）",
+    "customRules": "自定义规则",
+    "addRule": "添加规则",
+    "ruleValuePlaceholder": "域名后缀或网段，例如 openai.com",
+    "ruleTargetDirect": "直连",
+    "ruleTargetReject": "拒绝",
+    "advancedDns": "高级 DNS 与 FakeIP 参数",
+    "dnsHijack": "劫持 53 端口统一分流",
+    "dnsReverse": "RealIP 反向域名映射",
+    "dnsStoreFakeIp": "持久化 FakeIP 缓存",
+    "sniffer": "首包协议嗅探（TLS SNI / HTTP / QUIC）",
+    "providers": {
+      "add": "添加订阅",
+      "sync": "同步",
+      "empty": "暂未添加外部订阅源",
+      "name": "订阅名称",
+      "url": "订阅链接",
+      "excludeRegex": "排除节点正则",
+      "nodesCount": "{{count}} 个节点",
+      "synced": "订阅已同步"
+    },
+    "save": "保存并热更新"
   }
 }

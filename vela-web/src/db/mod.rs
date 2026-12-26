@@ -6,8 +6,10 @@ mod devices;
 #[allow(unused_imports)]
 pub mod entity;
 mod management_connection_events;
+mod proxy_policy;
 
 pub(crate) use central_intent::{CentralIntentError, CentralOwnedRuntimeConfig};
+pub use proxy_policy::ExternalProxyProviderRecord;
 pub(crate) use device_access_tokens::token_hash as device_access_token_hash;
 pub(crate) use device_access_tokens::{
     DeviceAccessTokenInfo, DeviceTokenIdentity, IssuedDeviceAccessToken,

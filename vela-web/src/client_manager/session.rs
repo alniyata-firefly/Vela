@@ -13,7 +13,10 @@ use vela::proto::{
     api::{
         config::{ConfigRpc, ConfigRpcClientFactory},
         instance::{PeerManageRpc, PeerManageRpcClientFactory},
-        manage::{WebClientService, WebClientServiceClientFactory},
+        manage::{
+            ProxyPolicyRpc, ProxyPolicyRpcClientFactory, WebClientService,
+            WebClientServiceClientFactory,
+        },
     },
     rpc::bidirect::BidirectRpcManager,
     rpc_types::{self, controller::BaseController},
@@ -1159,6 +1162,8 @@ impl Debug for Session {
 pub(super) type SessionRpcClient = Box<dyn WebClientService<Controller = BaseController> + Send>;
 pub(super) type SessionConfigClient = Box<dyn ConfigRpc<Controller = BaseController> + Send>;
 pub(super) type SessionPeerClient = Box<dyn PeerManageRpc<Controller = BaseController> + Send>;
+pub(crate) type SessionProxyPolicyClient =
+    Box<dyn ProxyPolicyRpc<Controller = BaseController> + Send>;
 
 impl Session {
     pub fn new(
@@ -1307,6 +1312,28 @@ impl Session {
 
     pub fn scoped_config_client(&self) -> SessionConfigClient {
         self.scoped_client::<ConfigRpcClientFactory<BaseController>>()
+    }
+
+    pub fn scoped_proxy_policy_client(&self) -> SessionProxyPolicyClient {
+        self.scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>()
+    }
+
+    pub async fn supports_proxy_policy_sync(&self) -> bool {
+        self.data
+            .read()
+            .await
+            .req
+            .as_ref()
+            .is_some_and(|req| req.support_proxy_policy_sync)
+    }
+
+    pub async fn supports_proxy_compat(&self) -> bool {
+        self.data
+            .read()
+            .await
+            .req
+            .as_ref()
+            .is_some_and(|req| req.support_proxy_compat)
     }
 
     pub(super) async fn notify_managed_runtime_state_changed(
