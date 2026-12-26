@@ -13,6 +13,7 @@ mod logger_rpc;
 #[cfg(feature = "management")]
 pub(super) mod packet_proxy;
 mod process_rpc;
+pub mod proxy_policy_rpc;
 #[cfg(feature = "management")]
 pub mod remote_client;
 mod web_client;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 #[cfg(any(not(feature = "management"), test))]
 use vela_proto::api::config::ConfigRpcServer;
-use vela_proto::api::manage::WebClientServiceServer;
+use vela_proto::api::manage::{ProxyPolicyRpc, ProxyPolicyRpcServer, WebClientServiceServer};
 #[cfg(feature = "management")]
 use vela_proto::{
     api::logger::{LoggerRpc, LoggerRpcServer},
@@ -52,6 +53,10 @@ pub use logger_rpc::{
 pub use process_rpc::{
     ConfigFileStorage, InstanceMutationHooks, InstanceMutationResult, ProcessManagement,
     ProcessManagementRpc, UnsupportedConfigFileStorage,
+};
+pub use proxy_policy_rpc::{
+    ProxyPolicyHandler, ProxyPolicyManagementRpc, get_proxy_policy_handler,
+    register_proxy_policy_handler, unregister_proxy_policy_handler,
 };
 #[cfg(target_os = "wasi")]
 pub(crate) use web_client::WebClientBackend;
@@ -97,6 +102,7 @@ pub fn register_management_rpc<F, H>(
         WebClientServiceServer::new(ProcessManagementRpc::<F>::new(instances, hooks, storage)),
         "",
     );
+    registry.register(ProxyPolicyRpcServer::new(ProxyPolicyManagementRpc), "");
 }
 
 /// 注册 vela-web 所需的精简反向 RPC 服务集。
@@ -120,6 +126,7 @@ pub(crate) fn register_web_client_rpc<F, H>(
         WebClientServiceServer::new(ProcessManagementRpc::<F>::new(instances, hooks, storage)),
         "",
     );
+    registry.register(ProxyPolicyRpcServer::new(ProxyPolicyManagementRpc), "");
 }
 
 #[cfg(feature = "management")]
@@ -144,6 +151,15 @@ where
     if service_name == "api.logger.LoggerRpcService" {
         return LoggerRpc::json_call_method(
             &LoggerManagementRpc::new(logger),
+            BaseController::default(),
+            method_name,
+            payload,
+        )
+        .await;
+    }
+    if service_name == "api.manage.ProxyPolicyRpc" {
+        return ProxyPolicyRpc::json_call_method(
+            &ProxyPolicyManagementRpc,
             BaseController::default(),
             method_name,
             payload,

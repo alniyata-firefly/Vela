@@ -4,6 +4,8 @@ members = [
     "vela-core",
     "vela-proto",
     "vela-reality",
+    "vela-routing",
+    "vela-proxy-compat",
     "vela",
     "vela-web",
     "vela-gui/src-tauri",
@@ -51,6 +53,8 @@ vela-ohos-core = { version = "0.1.0", path = "vela-contrib/vela-ohrs/crates/vela
 vela-ohos-features = { version = "0.1.0", path = "vela-contrib/vela-ohrs/crates/vela-ohos-features", default-features = false }
 vela-proto = { version = "3.0.0", path = "vela-proto", default-features = false }
 vela-reality = { version = "3.0.0", path = "vela-reality" }
+vela-routing = { version = "3.0.0", path = "vela-routing" }
+vela-proxy-compat = { version = "3.0.0", path = "vela-proxy-compat", default-features = false }
 futures = "0.3"
 gethostname = "1.1"
 guarden = "0.3"

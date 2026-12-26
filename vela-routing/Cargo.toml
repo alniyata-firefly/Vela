@@ -1,0 +1,31 @@
+[package]
+name = "vela-routing"
+description = "Unified rule engine, policy router, sing-box-style DnsRouter, FakeIP, sniffer, and L3 NAT for Vela."
+homepage = "https://github.com/alniyata-firefly/Vela"
+repository = "https://github.com/alniyata-firefly/Vela"
+version = "3.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file = "../LICENSE"
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+cidr = { workspace = true, features = ["serde"] }
+dashmap.workspace = true
+flate2 = "1.1.10"
+futures.workspace = true
+hickory-proto = { version = "0.25.2", default-features = false, features = ["text-parsing"] }
+parking_lot.workspace = true
+prefix-trie = { version = "0.10.1", features = ["cidr"] }
+regex = "1.13.1"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+wildmatch = "2.6.1"

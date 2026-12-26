@@ -34,9 +34,10 @@ pub(crate) use full::register_web_client_rpc;
 pub use full::{
     ConfigFileStorage, ConfigPatchPersistence, ConfigServerEndpoint, ConfigServerEndpoints,
     InstanceMutationHooks, InstanceMutationResult, ProcessManagement, ProcessManagementRpc,
-    UnsupportedConfigFileStorage, WebClient, WebClientConfig, WebClientConnectionState,
-    apply_config_patch, config_source_from_rpc, config_source_to_rpc,
-    network_instance_running_info,
+    ProxyPolicyHandler, ProxyPolicyManagementRpc, UnsupportedConfigFileStorage, WebClient,
+    WebClientConfig, WebClientConnectionState, apply_config_patch, config_source_from_rpc,
+    config_source_to_rpc, get_proxy_policy_handler, network_instance_running_info,
+    register_proxy_policy_handler, unregister_proxy_policy_handler,
 };
 #[cfg(feature = "management")]
 pub use full::{

@@ -79,6 +79,11 @@ impl HostPacket {
     }
 
     #[inline]
+    pub fn mut_payload(&mut self) -> &mut [u8] {
+        self.inner.mut_payload()
+    }
+
+    #[inline]
     pub fn is_vnet_gso(&self) -> bool {
         self.inner.is_vnet_gso()
     }

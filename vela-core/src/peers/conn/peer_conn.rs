@@ -537,6 +537,22 @@ impl PeerConn {
             && info.is_some_and(|i| i.tunnel_type == "reality" || i.tunnel_type == "tcp")
     }
 
+    pub(crate) const CLEARTEXT_ON_TLS_FEATURE: &'static str = "cleartext-on-tls-v1";
+
+    fn tunnel_is_tls_encrypted(info: Option<&TunnelInfo>) -> bool {
+        info.is_some_and(|i| i.tunnel_type == "reality" || i.tunnel_type == "wss")
+    }
+
+    pub(crate) fn supports_cleartext_on_tls(&self) -> bool {
+        self.context.flags().disable_inner_encryption_on_tls
+            && Self::tunnel_is_tls_encrypted(self.tunnel_info.as_ref())
+            && self.info.as_ref().is_some_and(|info| {
+                info.features
+                    .iter()
+                    .any(|f| f == Self::CLEARTEXT_ON_TLS_FEATURE)
+            })
+    }
+
     pub(crate) fn supports_tunnel_gso(&self) -> bool {
         Self::tunnel_supports_gso(self.tunnel_info.as_ref())
             && self.info.as_ref().is_some_and(|info| {
@@ -553,6 +569,11 @@ impl PeerConn {
         ];
         if Self::tunnel_supports_gso(self.tunnel_info.as_ref()) {
             features.push(crate::packet::vnet::TUNNEL_GSO_FEATURE.to_owned());
+        }
+        if self.context.flags().disable_inner_encryption_on_tls
+            && Self::tunnel_is_tls_encrypted(self.tunnel_info.as_ref())
+        {
+            features.push(Self::CLEARTEXT_ON_TLS_FEATURE.to_owned());
         }
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());

@@ -123,6 +123,7 @@ pub struct Peer {
     data_active: Arc<AtomicBool>,
     supports_header_comp: AtomicBool,
     supports_tunnel_gso: Arc<AtomicBool>,
+    supports_cleartext_on_tls: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     connection_binding: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
@@ -147,6 +148,8 @@ impl Peer {
         let data_active = Arc::new(AtomicBool::new(false));
         let supports_tunnel_gso = Arc::new(AtomicBool::new(false));
         let supports_tunnel_gso_copy = supports_tunnel_gso.clone();
+        let supports_cleartext_on_tls = Arc::new(AtomicBool::new(false));
+        let supports_cleartext_on_tls_copy = supports_cleartext_on_tls.clone();
         let flow_bindings = Mutex::new(FlowBindings::default());
 
         let conns_copy = conns.clone();
@@ -187,6 +190,13 @@ impl Peer {
                                         .filter(|e| !e.value().is_closed())
                                         .all(|e| e.value().supports_tunnel_gso());
                                 supports_tunnel_gso_copy.store(gso_ok, Ordering::Release);
+                                let cleartext_tls_ok = !conns_copy.is_empty()
+                                    && conns_copy
+                                        .iter()
+                                        .filter(|e| !e.value().is_closed())
+                                        .all(|e| e.value().supports_cleartext_on_tls());
+                                supports_cleartext_on_tls_copy
+                                    .store(cleartext_tls_ok, Ordering::Release);
                                 removed_conn
                             };
 
@@ -286,6 +296,7 @@ impl Peer {
             data_active,
             supports_header_comp: AtomicBool::new(false),
             supports_tunnel_gso,
+            supports_cleartext_on_tls,
             peer_identity_type,
             connection_binding,
             default_conn_clear_task,
@@ -345,6 +356,14 @@ impl Peer {
                 .filter(|e| !e.value().is_closed())
                 .all(|e| e.value().supports_tunnel_gso());
         self.supports_tunnel_gso.store(all_gso, Ordering::Release);
+        let all_cleartext_tls = !self.conns.is_empty()
+            && self
+                .conns
+                .iter()
+                .filter(|e| !e.value().is_closed())
+                .all(|e| e.value().supports_cleartext_on_tls());
+        self.supports_cleartext_on_tls
+            .store(all_cleartext_tls, Ordering::Release);
         if conn_gso {
             tracing::info!(
                 peer_id = self.peer_node_id,
@@ -550,6 +569,10 @@ impl Peer {
 
     pub(crate) fn supports_tunnel_gso(&self) -> bool {
         self.supports_tunnel_gso.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn supports_cleartext_on_tls(&self) -> bool {
+        self.supports_cleartext_on_tls.load(Ordering::Acquire)
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {

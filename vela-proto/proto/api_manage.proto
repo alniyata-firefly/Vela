@@ -137,6 +137,9 @@ message NetworkConfig {
   optional bool enable_udp_fec_kcp = 96;
   optional bool enable_udp_fec_quic = 97;
   optional bool enable_mss_clamp = 98;
+  optional string member_role = 99;
+  optional uint32 parallel_reality_lanes = 100;
+  optional bool disable_inner_encryption_on_tls = 101;
 }
 
 message ConfigStringList {
@@ -349,4 +352,110 @@ service WebClientService {
       returns (SaveNetworkInstanceConfigResponse) {}
   rpc StopNetworkInstance(StopNetworkInstanceRequest)
       returns (StopNetworkInstanceResponse) {}
+}
+
+message RuleSetBlobRef {
+  string tag = 1;
+  string sha256 = 2;
+  bytes payload = 3;
+  string format = 4;
+}
+
+message SyncProxyPolicyRequest {
+  common.UUID inst_id = 1;
+  string policy_revision_sha256 = 2;
+  bytes policy_bundle_json = 3;
+  repeated RuleSetBlobRef rule_sets = 4;
+  bool check_only = 5;
+}
+
+message SyncProxyPolicyResponse {
+  bool accepted = 1;
+  bool need_full_payload = 2;
+  string active_revision_sha256 = 3;
+  optional string error_msg = 4;
+}
+
+message ProxyEndpointRuntime {
+  string id = 1;
+  string name = 2;
+  string kind = 3;
+  string region = 4;
+  repeated string tags = 5;
+  bool alive = 6;
+  optional uint32 rtt_ms = 7;
+  uint64 tx_bytes = 8;
+  uint64 rx_bytes = 9;
+}
+
+message ProxyGroupRuntime {
+  string name = 1;
+  string kind = 2;
+  string active_target = 3;
+  optional string manual_selection = 4;
+  repeated string candidates = 5;
+}
+
+message ProxyConnectionSummary {
+  string id = 1;
+  string protocol = 2;
+  string src_addr = 3;
+  string dst_host = 4;
+  string dst_ip = 5;
+  uint32 dst_port = 6;
+  string matched_rule = 7;
+  string outbound_id = 8;
+  string outbound_kind = 9;
+  uint64 tx_bytes = 10;
+  uint64 rx_bytes = 11;
+  uint64 started_unix_ms = 12;
+}
+
+message QueryProxyRuntimeRequest {
+  common.UUID inst_id = 1;
+  bool include_connections = 2;
+}
+
+message QueryProxyRuntimeResponse {
+  bool enabled = 1;
+  string mode = 2;
+  string active_revision_sha256 = 3;
+  bool proxy_compat_supported = 4;
+  repeated ProxyGroupRuntime groups = 5;
+  repeated ProxyEndpointRuntime endpoints = 6;
+  repeated ProxyConnectionSummary connections = 7;
+}
+
+message SelectProxyGroupTargetRequest {
+  common.UUID inst_id = 1;
+  string group_name = 2;
+  string target_id = 3;
+  optional string mode_override = 4;
+}
+
+message SelectProxyGroupTargetResponse {
+  bool ok = 1;
+  string active_target = 2;
+  optional string error_msg = 3;
+}
+
+message TriggerProxyProbeRequest {
+  common.UUID inst_id = 1;
+  optional string group_name = 2;
+  optional string endpoint_id = 3;
+}
+
+message TriggerProxyProbeResponse {
+  repeated ProxyEndpointRuntime endpoints = 1;
+}
+
+service ProxyPolicyRpc {
+  rpc SyncProxyPolicy(SyncProxyPolicyRequest)
+      returns (SyncProxyPolicyResponse) {}
+  rpc QueryProxyRuntime(QueryProxyRuntimeRequest)
+      returns (QueryProxyRuntimeResponse) {}
+  rpc SelectProxyGroupTarget(SelectProxyGroupTargetRequest)
+      returns (SelectProxyGroupTargetResponse) {}
+  rpc TriggerProxyProbe(TriggerProxyProbeRequest)
+      returns (TriggerProxyProbeResponse) {}
 }

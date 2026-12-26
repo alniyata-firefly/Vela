@@ -95,8 +95,16 @@ async fn peer_conn_handshake_over_memory_tunnel() {
     server_ret.unwrap();
     assert_eq!(client.get_peer_id(), 2);
     assert_eq!(server.get_peer_id(), 1);
-    assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
-    assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
+    assert_eq!(
+        client.get_conn_info().features,
+        ["liveness-echo-v1", "header-comp-v1"]
+    );
+    assert_eq!(
+        server.get_conn_info().features,
+        ["liveness-echo-v1", "header-comp-v1"]
+    );
+    assert!(!client.supports_cleartext_on_tls());
+    assert!(!server.supports_cleartext_on_tls());
 }
 
 #[tokio::test(start_paused = true)]
@@ -361,11 +369,11 @@ async fn peer_conn_noise_handshake_advertises_liveness_echo() {
     server_ret.unwrap();
     assert_eq!(
         client.get_conn_info().features,
-        ["liveness-echo-v1", "encrypted-root-v1"]
+        ["liveness-echo-v1", "header-comp-v1", "encrypted-root-v1"]
     );
     assert_eq!(
         server.get_conn_info().features,
-        ["liveness-echo-v1", "encrypted-root-v1"]
+        ["liveness-echo-v1", "header-comp-v1", "encrypted-root-v1"]
     );
 }
 

@@ -23,11 +23,75 @@ use crate::{
 };
 
 const ICMP_ECHO_REPLY: u8 = 0;
+const ICMP_DEST_UNREACHABLE: u8 = 3;
 const ICMP_ECHO_REQUEST: u8 = 8;
+const ICMP_TIME_EXCEEDED: u8 = 11;
+const ICMPV6_DEST_UNREACHABLE: u8 = 1;
+const ICMPV6_PACKET_TOO_BIG: u8 = 2;
+const ICMPV6_TIME_EXCEEDED: u8 = 3;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
 
 impl ParsedIpPacket<'_> {
+    /// If this inbound packet is an ICMPv4/ICMPv6 error message (Dest Unreachable,
+    /// Packet Too Big, Time Exceeded), extract the expected `OutboundAllowRecord`
+    /// corresponding to the embedded original outbound IP packet (RFC 792 / RFC 4443).
+    /// Allows legitimate PMTUD & traceroute replies for client-initiated flows while
+    /// still dropping unsolicited/spoofed ICMP errors under `ProxyOnly` ACLs.
+    fn embedded_icmp_error_allow_record(&self) -> Option<OutboundAllowRecord> {
+        let is_icmp_err = match self.protocol {
+            IP_PROTO_ICMP => {
+                self.transport_payload.len() >= 28
+                    && matches!(
+                        self.transport_payload[0],
+                        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED
+                    )
+            }
+            IP_PROTO_ICMPV6 => {
+                self.transport_payload.len() >= 48
+                    && matches!(
+                        self.transport_payload[0],
+                        ICMPV6_DEST_UNREACHABLE | ICMPV6_PACKET_TOO_BIG | ICMPV6_TIME_EXCEEDED
+                    )
+            }
+            _ => false,
+        };
+        if !is_icmp_err || self.is_non_initial_fragment {
+            return None;
+        }
+        let inner = parse_ip_packet(&self.transport_payload[8..])?;
+        if inner.is_non_initial_fragment {
+            return None;
+        }
+        // Embedded ICMP error quotes at least the first 8 bytes of L4 header (RFC 792/4443).
+        let (src_port, dst_port) = match inner.protocol {
+            IP_PROTO_TCP | IP_PROTO_UDP => {
+                if inner.transport_payload.len() < 4 {
+                    return None;
+                }
+                (
+                    Some(u16::from_be_bytes([
+                        inner.transport_payload[0],
+                        inner.transport_payload[1],
+                    ])),
+                    Some(u16::from_be_bytes([
+                        inner.transport_payload[2],
+                        inner.transport_payload[3],
+                    ])),
+                )
+            }
+            IP_PROTO_ICMP | IP_PROTO_ICMPV6 => (None, None),
+            _ => return None,
+        };
+        Some(OutboundAllowRecord {
+            src_ip: inner.dst_ip,
+            dst_ip: inner.src_ip,
+            src_port: dst_port,
+            dst_port: src_port,
+            protocol: acl_protocol(inner.protocol),
+        })
+    }
+
     fn can_use_allow_record(&self, is_in: bool) -> bool {
         let expected_type = match (self.protocol, is_in) {
             (IP_PROTO_ICMP, false) => ICMP_ECHO_REQUEST,
@@ -185,7 +249,7 @@ impl AclFilter {
         packet: &ZCPacket,
         is_in: bool,
         route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
-    ) -> Option<(PacketInfo, bool)> {
+    ) -> Option<(PacketInfo, bool, Option<OutboundAllowRecord>)> {
         let raw = packet.payload();
         let payload = if packet.is_vnet_gso() {
             raw.get(crate::packet::vnet::VIRTIO_NET_HDR_LEN..)?
@@ -210,6 +274,11 @@ impl AclFilter {
             .get_dst_peer_id()
             .map(|peer_id| route.get_peer_groups(peer_id))
             .unwrap_or_else(|| Arc::new(Vec::new()));
+        let icmp_err_record = if is_in {
+            parsed.embedded_icmp_error_allow_record()
+        } else {
+            None
+        };
 
         Some((
             PacketInfo {
@@ -223,6 +292,7 @@ impl AclFilter {
                 dst_groups,
             },
             parsed.can_use_allow_record(is_in),
+            icmp_err_record,
         ))
     }
 
@@ -323,7 +393,7 @@ impl AclFilter {
             return true;
         }
 
-        let (packet_info, can_use_allow_record) = match self
+        let (packet_info, can_use_allow_record, icmp_err_record) = match self
             .extract_packet_info(packet, is_in, route)
         {
             Some(info) => info,
@@ -374,19 +444,34 @@ impl AclFilter {
                 true
             }
             Action::Drop => {
-                if is_in && can_use_allow_record {
-                    let record = OutboundAllowRecord::new_from_inbound_packet(&packet_info);
-                    let entry = self.outbound_allow_records.entry(record);
-                    if let dashmap::Entry::Occupied(mut entry) = entry {
-                        entry.insert(Instant::now());
-                        tracing::trace!(
-                            "ACL: Allowing {:?} packet from {} to {} because of existing allow record, chain_type: {:?}",
-                            packet_info.protocol,
-                            packet_info.src_ip,
-                            packet_info.dst_ip,
-                            chain_type,
-                        );
-                        return true;
+                if is_in {
+                    if can_use_allow_record {
+                        let record = OutboundAllowRecord::new_from_inbound_packet(&packet_info);
+                        let entry = self.outbound_allow_records.entry(record);
+                        if let dashmap::Entry::Occupied(mut entry) = entry {
+                            entry.insert(Instant::now());
+                            tracing::trace!(
+                                "ACL: Allowing {:?} packet from {} to {} because of existing allow record, chain_type: {:?}",
+                                packet_info.protocol,
+                                packet_info.src_ip,
+                                packet_info.dst_ip,
+                                chain_type,
+                            );
+                            return true;
+                        }
+                    } else if let Some(err_record) = icmp_err_record {
+                        if let dashmap::Entry::Occupied(mut entry) =
+                            self.outbound_allow_records.entry(err_record)
+                        {
+                            entry.insert(Instant::now());
+                            tracing::trace!(
+                                "ACL: Allowing {:?} ICMP error from {} to {} matching active outbound flow",
+                                packet_info.protocol,
+                                packet_info.src_ip,
+                                packet_info.dst_ip,
+                            );
+                            return true;
+                        }
                     }
                 }
 
@@ -424,10 +509,10 @@ mod tests {
     };
 
     use super::{
-        AclFilter, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
-        IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_TCP, IP_PROTO_UDP, IP_PROTO_UNSPECIFIED,
-        OutboundAllowRecord, PacketType, ZCPacket, acl_protocol, parse_ip_packet,
-        parse_transport_ports,
+        AclFilter, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_TIME_EXCEEDED, ICMPV6_ECHO_REPLY,
+        ICMPV6_ECHO_REQUEST, ICMPV6_PACKET_TOO_BIG, IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_TCP,
+        IP_PROTO_UDP, IP_PROTO_UNSPECIFIED, OutboundAllowRecord, PacketType, ZCPacket,
+        acl_protocol, parse_ip_packet, parse_transport_ports,
     };
 
     impl AclFilter {
@@ -743,7 +828,7 @@ mod tests {
         let mut packet = ZCPacket::new_with_payload(&bytes);
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
         let filter = AclFilter::new();
-        let (info, can_use_allow_record) = filter
+        let (info, can_use_allow_record, _) = filter
             .extract_packet_info(&packet, true, &TestRoute)
             .unwrap();
         assert_eq!(info.src_ip, IpAddr::V6(src));
@@ -944,5 +1029,94 @@ mod tests {
             filter.process_packet_with_acl(&truncated, true, local_v4, |_| false, &TestRoute),
             "truncated packet must follow chain default Allow action"
         );
+    }
+
+    #[tokio::test]
+    async fn icmp_v4_and_v6_errors_pass_only_for_active_outbound_flows() {
+        let acl = Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "proxy_only_inbound".into(),
+                    chain_type: ChainType::Inbound as i32,
+                    default_action: Action::Drop as i32,
+                    enabled: true,
+                    rules: vec![],
+                    ..Default::default()
+                }],
+                group: None,
+            }),
+        };
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&acl));
+
+        // 1. IPv4 UDP outbound probe (10.144.144.2:41000 -> 1.1.1.1:33434)
+        let local_v4 = Some(Ipv4Addr::new(10, 144, 144, 2));
+        let mut udp4 = vec![0u8; 28];
+        udp4[0] = 0x45;
+        udp4[2..4].copy_from_slice(&28u16.to_be_bytes());
+        udp4[8] = 1;
+        udp4[9] = IP_PROTO_UDP;
+        udp4[12..16].copy_from_slice(&[10, 144, 144, 2]);
+        udp4[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        udp4[20..22].copy_from_slice(&41000u16.to_be_bytes());
+        udp4[22..24].copy_from_slice(&33434u16.to_be_bytes());
+        udp4[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let mut out4 = ZCPacket::new_with_payload(&udp4);
+        out4.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        assert!(filter.process_packet_with_acl(&out4, false, local_v4, |_| false, &TestRoute));
+
+        // Matching ICMPv4 Time Exceeded (Type 11) from intermediate router 203.0.113.1 -> 10.144.144.2
+        let mut icmp4 = vec![0u8; 20 + 8 + udp4.len()];
+        let len4 = icmp4.len() as u16;
+        icmp4[0] = 0x45;
+        icmp4[2..4].copy_from_slice(&len4.to_be_bytes());
+        icmp4[8] = 64;
+        icmp4[9] = IP_PROTO_ICMP;
+        icmp4[12..16].copy_from_slice(&[203, 0, 113, 1]);
+        icmp4[16..20].copy_from_slice(&[10, 144, 144, 2]);
+        icmp4[20] = ICMP_TIME_EXCEEDED;
+        icmp4[28..].copy_from_slice(&udp4);
+        let mut in4 = ZCPacket::new_with_payload(&icmp4);
+        in4.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(filter.process_packet_with_acl(&in4, true, local_v4, |_| false, &TestRoute));
+
+        // Unsolicited spoofed ICMPv4 error quoting unknown port 55555 must STILL be dropped!
+        let mut spoof4 = icmp4.clone();
+        spoof4[28 + 20..28 + 22].copy_from_slice(&55555u16.to_be_bytes());
+        let mut spoof_in4 = ZCPacket::new_with_payload(&spoof4);
+        spoof_in4.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(!filter.process_packet_with_acl(&spoof_in4, true, local_v4, |_| false, &TestRoute));
+
+        // 2. IPv6 TCP outbound packet (fd00:144::2:51000 -> 2606:4700:4700::1111:443)
+        let local_v6: Ipv6Addr = "fd00:144::2".parse().unwrap();
+        let remote_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let router_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let mut tcp6 = vec![0u8; 60];
+        tcp6[0] = 0x60;
+        tcp6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        tcp6[6] = IP_PROTO_TCP;
+        tcp6[7] = 64;
+        tcp6[8..24].copy_from_slice(&local_v6.octets());
+        tcp6[24..40].copy_from_slice(&remote_v6.octets());
+        tcp6[40..42].copy_from_slice(&51000u16.to_be_bytes());
+        tcp6[42..44].copy_from_slice(&443u16.to_be_bytes());
+        let mut out6 = ZCPacket::new_with_payload(&tcp6);
+        out6.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        assert!(filter.process_packet_with_acl(&out6, false, None, |ip| ip == local_v6, &TestRoute));
+
+        // Matching ICMPv6 Packet Too Big (Type 2) quoting first 8 bytes of TCP header
+        let mut icmp6 = vec![0u8; 40 + 8 + 48];
+        let payload_len6 = (8 + 48) as u16;
+        icmp6[0] = 0x60;
+        icmp6[4..6].copy_from_slice(&payload_len6.to_be_bytes());
+        icmp6[6] = IP_PROTO_ICMPV6;
+        icmp6[7] = 64;
+        icmp6[8..24].copy_from_slice(&router_v6.octets());
+        icmp6[24..40].copy_from_slice(&local_v6.octets());
+        icmp6[40] = ICMPV6_PACKET_TOO_BIG;
+        icmp6[48..96].copy_from_slice(&tcp6[..48]);
+        let mut in6 = ZCPacket::new_with_payload(&icmp6);
+        in6.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(filter.process_packet_with_acl(&in6, true, None, |ip| ip == local_v6, &TestRoute));
     }
 }

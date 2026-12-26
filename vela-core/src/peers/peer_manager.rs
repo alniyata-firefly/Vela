@@ -1817,6 +1817,28 @@ impl PeerManagerCore {
             .await
     }
 
+    pub async fn send_msg_to_peer_id(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        self.outbound_packet_router
+            .send_msg_to_peer_id(msg, dst_peer_id, is_exit_node)
+            .await
+    }
+
+    pub async fn resolve_peer_id_by_ip(&self, ip_addr: IpAddr) -> Option<PeerId> {
+        match ip_addr {
+            IpAddr::V4(v4) => self.get_msg_dst_peer_ipv4(&v4).await.0.into_iter().next(),
+            IpAddr::V6(v6) => self.get_msg_dst_peer_ipv6(&v6).await.0.into_iter().next(),
+        }
+    }
+
+    pub fn try_send_to_nic(&self, packet: HostPacket) {
+        let _ = self.nic_channel.try_send(packet);
+    }
+
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.outbound_packet_router
             .check_allow_kcp_to_dst(dst_ip)
@@ -2906,6 +2928,122 @@ impl PeerOutboundPacketRouter {
             .into_vec()
     }
 
+    pub async fn send_msg_to_peer_id(
+        &self,
+        mut msg: ZCPacket,
+        dst_peer_id: PeerId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        let packet_policy = self.context.packet_policy();
+        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        if msg.is_vnet_gso() {
+            if dst_peer_id != self.my_peer_id
+                && self.data_compress_algo == CompressorAlgo::None
+                && self.peers.peer_supports_tunnel_gso(dst_peer_id)
+            {
+                msg.fill_peer_manager_hdr(
+                    self.my_peer_id,
+                    dst_peer_id,
+                    PacketType::DataVnet as u8,
+                );
+                if self.acl_filter.is_enabled()
+                    && !self.acl_filter.process_packet_with_acl(
+                        &msg,
+                        false,
+                        None,
+                        |_| false,
+                        self.route.as_ref(),
+                    )
+                {
+                    return Ok(());
+                }
+                msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+                let skip_inner_encryption = self.is_secure_mode_enabled
+                    || self.peers.peer_supports_cleartext_on_tls(dst_peer_id);
+                if !skip_inner_encryption {
+                    self.encryptor
+                        .encrypt(&mut msg)
+                        .with_context(|| "encrypt failed")?;
+                }
+                msg.mut_peer_manager_header()
+                    .unwrap()
+                    .set_latency_first(packet_policy.latency_first)
+                    .set_exit_node(is_exit_node);
+                self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+                self.counters.self_tx_packets.inc();
+                return send_msg_internal(
+                    self.peers.as_ref(),
+                    &self.foreign_network_client,
+                    &self.relay_peer_map,
+                    Some(&self.traffic_metrics),
+                    msg,
+                    dst_peer_id,
+                    packet_policy.p2p_only,
+                )
+                .await;
+            }
+            let mut segments = std::collections::VecDeque::new();
+            crate::packet::vnet::split_vnet_packet(msg.payload(), &mut segments);
+            let mut last_err = None;
+            for seg in segments {
+                if let Err(err) = self
+                    .send_single_msg_to_peer_id(seg, dst_peer_id, is_exit_node)
+                    .await
+                {
+                    last_err = Some(err);
+                }
+            }
+            return match last_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+
+        self.send_single_msg_to_peer_id(msg, dst_peer_id, is_exit_node)
+            .await
+    }
+
+    async fn send_single_msg_to_peer_id(
+        &self,
+        mut msg: ZCPacket,
+        peer_id: PeerId,
+        is_exit_node: bool,
+    ) -> Result<(), Error> {
+        msg.fill_peer_manager_hdr(self.my_peer_id, peer_id, PacketType::Data as u8);
+        msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+        let packet_policy = self.context.packet_policy();
+        let header_comp_peer = self
+            .peers
+            .peer_supports_header_comp(peer_id)
+            .then_some(peer_id);
+        try_compress_and_encrypt(
+            self.data_compress_algo,
+            &self.encryptor,
+            &mut msg,
+            self.is_secure_mode_enabled || self.peers.peer_supports_cleartext_on_tls(peer_id),
+            header_comp_peer,
+        )
+        .await?;
+        let hdr = msg.mut_peer_manager_header().unwrap();
+        hdr.set_latency_first(packet_policy.latency_first)
+            .set_exit_node(is_exit_node);
+        hdr.to_peer_id.set(peer_id);
+        self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+        self.counters.self_tx_packets.inc();
+        send_msg_internal(
+            self.peers.as_ref(),
+            &self.foreign_network_client,
+            &self.relay_peer_map,
+            Some(&self.traffic_metrics),
+            msg,
+            peer_id,
+            packet_policy.p2p_only,
+        )
+        .await
+    }
+
     pub async fn send_msg_by_ip(
         &self,
         mut msg: ZCPacket,
@@ -2927,7 +3065,6 @@ impl PeerOutboundPacketRouter {
             } = lookup
                 && dst_peer_id != self.my_peer_id
                 && !filters_registered
-                && !self.acl_filter.is_enabled()
                 && self.data_compress_algo == CompressorAlgo::None
                 && self.peers.peer_supports_tunnel_gso(dst_peer_id)
             {
@@ -2940,12 +3077,25 @@ impl PeerOutboundPacketRouter {
                     dst_peer_id,
                     PacketType::DataVnet as u8,
                 );
+                if self.acl_filter.is_enabled()
+                    && !self.acl_filter.process_packet_with_acl(
+                        &msg,
+                        false,
+                        None,
+                        |_| false,
+                        self.route.as_ref(),
+                    )
+                {
+                    return Ok(());
+                }
                 msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
 
                 self.counters
                     .compress_tx_bytes_before
                     .add(msg.buf_len() as u64);
-                if !self.is_secure_mode_enabled {
+                let skip_inner_encryption = self.is_secure_mode_enabled
+                    || self.peers.peer_supports_cleartext_on_tls(dst_peer_id);
+                if !skip_inner_encryption {
                     self.encryptor
                         .encrypt(&mut msg)
                         .with_context(|| "encrypt failed")?;
@@ -3101,7 +3251,8 @@ impl PeerOutboundPacketRouter {
                     self.data_compress_algo,
                     &self.encryptor,
                     &mut msg,
-                    self.is_secure_mode_enabled,
+                    self.is_secure_mode_enabled
+                        || self.peers.peer_supports_cleartext_on_tls(peer_id),
                     header_comp_peer,
                 )
                 .await?;
@@ -3580,9 +3731,13 @@ impl PeerPacketRouter {
             return;
         }
         if !self.secure_mode_enabled {
-            if let Err(e) = self.encryptor.decrypt(&mut ret) {
-                tracing::error!(?e, "decrypt failed");
-                return;
+            let skip_decrypt =
+                !is_encrypted && self.peers.peer_supports_cleartext_on_tls(from_peer_id);
+            if !skip_decrypt {
+                if let Err(e) = self.encryptor.decrypt(&mut ret) {
+                    tracing::error!(?e, "decrypt failed");
+                    return;
+                }
             }
         } else if is_encrypted {
             match self.relay_peer_map.decrypt_if_needed(&mut ret).await {

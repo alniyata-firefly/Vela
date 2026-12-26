@@ -100,6 +100,13 @@ message Flags {
   // fallback to L2 TC-BPF, L2 TC-BPF on VLAN/virtual/single-queue NICs,
   // L4 userspace when unavailable), "tc", "xdp", or "off".
   string bpf_relay_mode = 50 [(easytier.flag) = { default: "auto" }];
+
+  // Node role in unified mesh/proxy networks: "mesh", "proxy_exit", or "gateway".
+  string member_role = 51 [(easytier.flag) = { default: "mesh" }];
+  // Parallel REALITY lane count for proxy_exit ECMP striping.
+  uint32 parallel_reality_lanes = 52 [(easytier.flag) = { default: "2" }];
+  // Skip redundant inner AEAD encryption on per-peer TLS/REALITY-only connections.
+  bool disable_inner_encryption_on_tls = 53 [(easytier.flag) = { default: "false" }];
 }
 
 
@@ -272,6 +279,8 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  bool support_cleartext_on_tls = 12;
+  bool is_proxy_exit = 13;
 }
 
 enum SocketType {
