@@ -102,15 +102,18 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             );
         }
         GlobalCtxEvent::ListenerAddFailed(listener, msg) => {
+            let listener = vela_core::connectivity::manual::redacted_endpoint_url(&listener);
             event!(warn, %listener, msg, "[{}] listener add failed", instance_id);
         }
         GlobalCtxEvent::ListenerAcceptFailed(listener, msg) => {
+            let listener = vela_core::connectivity::manual::redacted_endpoint_url(&listener);
             event!(warn, %listener, msg, "[{}] listener accept failed", instance_id);
         }
         GlobalCtxEvent::ListenerAdded(listener) => {
             if listener.scheme() == "ring" {
                 return;
             }
+            let listener = vela_core::connectivity::manual::redacted_endpoint_url(&listener);
             event!(
                 info,
                 %listener,
@@ -119,6 +122,8 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             );
         }
         GlobalCtxEvent::ConnectionAccepted(local, remote) => {
+            let local = safe_endpoint_text(&local);
+            let remote = safe_endpoint_text(&remote);
             event!(
                 info,
                 category: "CONNECTION",
@@ -129,6 +134,8 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             );
         }
         GlobalCtxEvent::ConnectionError(local, remote, err) => {
+            let local = safe_endpoint_text(&local);
+            let remote = safe_endpoint_text(&remote);
             event!(
                 info,
                 category: "CONNECTION",
@@ -144,6 +151,10 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             mapped_listener,
             backend,
         } => {
+            let local_listener =
+                vela_core::connectivity::manual::redacted_endpoint_url(&local_listener);
+            let mapped_listener =
+                vela_core::connectivity::manual::redacted_endpoint_url(&mapped_listener);
             event!(
                 info,
                 %local_listener,

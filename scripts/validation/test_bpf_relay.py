@@ -426,7 +426,7 @@ def test_builtin_vlan_fallback(et_core, family, results):
         assert wait_ping(NS_A, ov_b, timeout=18.0), f"VLAN tunnel failed:\n{open(r_log).read()[-1000:]}"
 
         txt = wait_log_contains(r_log, "BPF relay fast-path attached", timeout=6.0)
-        assert "tc_bpf" in txt and "Operation not supported" in txt, f"Expected XDP -EOPNOTSUPP -> TC fallback log:\n{txt}"
+        assert "tc_bpf" in txt and ("Operation not supported" in txt or "Not supported" in txt), f"Expected XDP -EOPNOTSUPP -> TC fallback log:\n{txt}"
         ns_sh(NS_A, f"ping -c 3 -i 0.05 {ov_b} >/dev/null")
         clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
         c0 = read_proc_cpu_ticks(p_r.pid)

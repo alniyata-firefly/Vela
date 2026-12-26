@@ -396,13 +396,15 @@ async fn run_listener<Accepted, H>(
                     }
                     Err(error) => {
                         listen_error_count = listen_error_count.saturating_add(1);
+                        let safe_url =
+                            crate::connectivity::manual::redacted_endpoint_url(&listener.local_url());
                         events.emit(CoreEvent::ListenerAddFailed {
                             url: listener.local_url(),
                             error: format!("{error:?}"),
                             retry_count: listen_error_count,
                             will_retry: true,
                         });
-                        tracing::error!(?error, ?listener, "listener listen error");
+                        tracing::error!(?error, listener = %safe_url, "listener listen error");
                         drop(listener);
                         crate::foundation::time::sleep(options.listen_retry_delay).await;
                         continue;
@@ -418,11 +420,13 @@ async fn run_listener<Accepted, H>(
             let accepted = match listener.accept().await {
                 Ok(accepted) => accepted,
                 Err(error) => {
+                    let safe_url =
+                        crate::connectivity::manual::redacted_endpoint_url(&listener_url);
                     events.emit(CoreEvent::ListenerAcceptFailed {
                         url: listener_url.clone(),
                         error: format!("{error:?}"),
                     });
-                    tracing::error!(?error, ?listener, "listener accept error");
+                    tracing::error!(?error, listener = %safe_url, "listener accept error");
                     break;
                 }
             };

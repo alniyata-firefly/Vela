@@ -294,6 +294,9 @@ pub struct VirtualNic {
     ifname: Option<String>,
     ifcfg: Box<dyn IfConfiguerTrait + Send + Sync + 'static>,
 
+    #[cfg(all(target_os = "linux", not(mobile)))]
+    extra_vnet_fds: Vec<Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>>,
+
     // 保留网卡名占位直至防火墙规则清理完成；转发任务停止时设备本身可能已销毁。
     #[cfg(target_os = "windows")]
     name_reservation: Option<std::os::windows::io::OwnedHandle>,
@@ -327,6 +330,8 @@ impl VirtualNic {
             config,
             ifname: None,
             ifcfg: Box::new(IfConfiger::default()),
+            #[cfg(all(target_os = "linux", not(mobile)))]
+            extra_vnet_fds: Vec::new(),
             #[cfg(target_os = "windows")]
             name_reservation: None,
         }
@@ -644,6 +649,58 @@ impl VirtualNic {
     }
 
     pub async fn create_dev(&mut self) -> Result<Box<dyn Tunnel>, Error> {
+        #[cfg(all(target_os = "linux", not(mobile)))]
+        {
+            self.extra_vnet_fds.clear();
+            Self::ensure_tun_device_node().await;
+            let requested_queues = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            let vnet_res = {
+                let _g = self.config.net_ns.guard();
+                crate::instance::tun_vnet::open_linux_vnet_tun_multi(
+                    &self.config.dev_name,
+                    requested_queues,
+                )
+            };
+            match vnet_res {
+                Ok((fds, ifname)) => {
+                    self.ifcfg.wait_interface_show(ifname.as_str()).await?;
+                    {
+                        let _g = self.config.net_ns.guard();
+                        self.ifcfg.set_mtu(ifname.as_str(), self.config.mtu).await?;
+                    }
+                    let mut async_fds = Vec::with_capacity(fds.len());
+                    for fd in fds {
+                        async_fds.push(Arc::new(tokio::io::unix::AsyncFd::new(fd)?));
+                    }
+                    let actual_queues = async_fds.len();
+                    let primary_fd = async_fds[0].clone();
+                    self.extra_vnet_fds.extend(async_fds.into_iter().skip(1));
+                    let ft = TunnelWrapper::new(
+                        crate::instance::tun_vnet::VnetTunStream::new(primary_fd.clone()),
+                        crate::instance::tun_vnet::VnetTunSink::new(primary_fd),
+                        None,
+                    );
+                    self.ifname = Some(ifname.clone());
+                    tracing::info!(
+                        %ifname,
+                        mtu = self.config.mtu,
+                        queues = actual_queues,
+                        "Linux TUN created with IFF_VNET_HDR GSO/GRO offload and lock-free AsyncFd"
+                    );
+                    return Ok(Box::new(ft));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "Linux TUN IFF_VNET_HDR offload unavailable; falling back to standard TUN"
+                    );
+                }
+            }
+        }
+
         let dev = self.create_tun().await?;
 
         #[cfg(not(target_os = "freebsd"))]
@@ -890,6 +947,23 @@ impl VirtualNic {
     pub fn get_ifcfg(&self) -> IfConfiger {
         IfConfiger::default()
     }
+
+    pub fn take_extra_streams(&mut self) -> Vec<Pin<Box<dyn ZCPacketStream>>> {
+        #[cfg(all(target_os = "linux", not(mobile)))]
+        {
+            std::mem::take(&mut self.extra_vnet_fds)
+                .into_iter()
+                .map(|fd| {
+                    Box::pin(crate::instance::tun_vnet::VnetTunStream::new(fd))
+                        as Pin<Box<dyn ZCPacketStream>>
+                })
+                .collect()
+        }
+        #[cfg(not(all(target_os = "linux", not(mobile))))]
+        {
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -912,6 +986,13 @@ impl NicBackend {
         match self {
             Self::Dedicated(nic) => nic.lock().await.create_dev().await,
             Self::Shared(member) => member.create_dev().await,
+        }
+    }
+
+    pub async fn take_extra_streams(&self) -> Vec<Pin<Box<dyn ZCPacketStream>>> {
+        match self {
+            Self::Dedicated(nic) => nic.lock().await.take_extra_streams(),
+            Self::Shared(_) => Vec::new(),
         }
     }
 
@@ -1310,14 +1391,26 @@ impl NicCtx {
             let sink = sink.io_mut();
             // 在转发协程结束前持续持有接收端锁。
             let mut channel = channel.lock().await;
-            while let Some(packet) = channel.recv().await {
+            while let Some(first) = channel.recv().await {
                 tracing::trace!(
                     "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
-                    packet
+                    first
                 );
-                let ret = sink.send(packet.into_tun_packet()).await;
-                if ret.is_err() {
-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
+                if let Err(ret) = sink.feed(first.into_tun_packet()).await {
+                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink feed error");
+                    continue;
+                }
+                for _ in 1..64 {
+                    let Ok(next) = channel.try_recv() else {
+                        break;
+                    };
+                    if let Err(ret) = sink.feed(next.into_tun_packet()).await {
+                        tracing::error!(?ret, "do_forward_tunnel_to_nic sink feed error");
+                        break;
+                    }
+                }
+                if let Err(ret) = sink.flush().await {
+                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink flush error");
                 }
             }
             close_notifier.notify_one();
@@ -1644,6 +1737,9 @@ impl NicCtx {
         };
 
         self.start_tunnel_forwarding(tunnel)?;
+        for extra_stream in self.backend.take_extra_streams().await {
+            self.do_forward_nic_to_peers_task(extra_stream)?;
+        }
 
         if let Some(ipv4_addr) = ipv4_addr {
             self.assign_ipv4_to_tun_device(ipv4_addr).await?;
@@ -1765,6 +1861,9 @@ impl NicCtx {
         self.global_ctx.set_tun_device_ready(ifname);
 
         self.start_tunnel_forwarding(tunnel)?;
+        for extra_stream in self.backend.take_extra_streams().await {
+            self.do_forward_nic_to_peers_task(extra_stream)?;
+        }
 
         Ok(())
     }

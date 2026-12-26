@@ -175,6 +175,10 @@ mod tests {
         assert!(!external.supports_scheme("faketcp"));
         assert_eq!(external.supports_scheme("ws"), cfg!(feature = "websocket"));
         assert_eq!(external.supports_scheme("wss"), cfg!(feature = "websocket"));
+        assert_eq!(
+            external.supports_scheme("reality"),
+            cfg!(feature = "reality")
+        );
         assert_eq!(external.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(external.supports_scheme("quic"), cfg!(feature = "quic"));
 
@@ -222,6 +226,111 @@ mod tests {
         assert_eq!(server.supports_scheme("ws"), cfg!(feature = "websocket"));
         assert_eq!(server.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(server.supports_scheme("quic"), cfg!(feature = "quic"));
+    }
+
+    #[cfg(feature = "reality")]
+    #[rstest::rstest]
+    #[case("chrome")]
+    #[case("firefox")]
+    #[case("safari")]
+    #[tokio::test]
+    async fn runtime_reality_upgraders_roundtrip_and_fallback(#[case] fp: &str) {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vela_core::packet::ZCPacket;
+
+        let decoy_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = decoy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n > 0 {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nDECOY_OK").await;
+                    }
+                });
+            }
+        });
+
+        let kp = crate::tunnel::reality::generate_keypair();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url: url::Url = format!(
+            "reality://{addr}?dest={decoy_addr}&priv={}&sni=www.microsoft.com&sids={}",
+            kp.private_key_b64(),
+            kp.short_id_hex()
+        )
+        .parse()
+        .unwrap();
+        let client_url: url::Url = format!(
+            "reality://{addr}?sni=www.microsoft.com&pbk={}&sid={}&fp={fp}",
+            kp.public_key_b64(),
+            kp.short_id_hex()
+        )
+        .parse()
+        .unwrap();
+
+        let global_ctx = get_mock_global_ctx();
+        let server = runtime_server_protocol_upgrader(global_ctx.clone());
+        let client = runtime_client_protocol_upgrader(global_ctx);
+
+        let srv_url_clone = server_url.clone();
+        let srv_clone = server.clone();
+        let server_task = tokio::spawn(async move {
+            // Connection 1: legitimate REALITY tunnel
+            let (socket, _) = listener.accept().await.unwrap();
+            let ServerProtocolUpgrade::Tunnel(tunnel) = srv_clone
+                .upgrade_tcp(RuntimeTcpSocket::new(socket), srv_url_clone.clone())
+                .await
+                .unwrap()
+            else {
+                panic!("REALITY must upgrade directly to a tunnel");
+            };
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+
+            // Connection 2: unauthorized HTTP prober -> triggers transparent fallback to decoy
+            let (probe_sock, _) = listener.accept().await.unwrap();
+            assert!(
+                srv_clone
+                    .upgrade_tcp(RuntimeTcpSocket::new(probe_sock), srv_url_clone)
+                    .await
+                    .is_err()
+            );
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let tunnel = client
+                .upgrade_client(
+                    ConnectedTransport::Tcp(RuntimeTcpSocket::new(socket)),
+                    client_url,
+                )
+                .await
+                .unwrap();
+            let (mut recv, mut send) = tunnel.split();
+            let mut pkt = ZCPacket::new_with_payload(b"runtime reality seam");
+            pkt.fill_peer_manager_hdr(1, 2, 1);
+            send.send(pkt).await.unwrap();
+            let reply = recv.next().await.unwrap().unwrap();
+            assert_eq!(reply.payload(), b"runtime reality seam".as_slice());
+            send.close().await.unwrap();
+
+            // Verify active prober transparently receives decoy HTTP response
+            let mut prober = tokio::net::TcpStream::connect(addr).await.unwrap();
+            prober.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = prober.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("DECOY_OK"));
+
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "websocket")]

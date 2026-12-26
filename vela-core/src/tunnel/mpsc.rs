@@ -109,7 +109,13 @@ impl MpscTunnelSender {
         } else {
             None
         };
-        let enqueued_at = (slot.is_some() && can_expire(&packet)).then(Instant::now);
+        let should_track_delay = slot.is_some()
+            && self
+                .max_queue_delay_us
+                .as_ref()
+                .is_some_and(|d| d.load(Ordering::Relaxed) != 0)
+            && can_expire(&packet);
+        let enqueued_at = should_track_delay.then(Instant::now);
         Ok((
             &self.sender,
             QueuedPacket {
@@ -288,8 +294,11 @@ impl<T: Tunnel> MpscTunnel<T> {
         let (stream, mut sink) = tunnel.split();
 
         let task = tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(64);
             loop {
-                if let Err(e) = Self::forward_one_round(&mut rx, &mut sink, send_timeout).await {
+                if let Err(e) =
+                    Self::forward_one_round(&mut rx, &mut sink, send_timeout, &mut batch).await
+                {
                     tracing::error!(?e, "forward error");
                     break;
                 }
@@ -312,40 +321,125 @@ impl<T: Tunnel> MpscTunnel<T> {
         rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         send_timeout_ms: Option<Duration>,
+        batch: &mut Vec<ZCPacket>,
     ) -> Result<(), TunnelError> {
         let item = rx.recv().await.ok_or(TunnelError::Shutdown)?;
         if let Some(timeout_ms) = send_timeout_ms {
-            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms).await
+            Self::forward_one_round_with_timeout(rx, sink, item, timeout_ms, batch).await
         } else {
-            Self::forward_one_round_no_timeout(rx, sink, item).await
+            Self::forward_one_round_no_timeout(rx, sink, item, batch).await
         }
+    }
+
+    fn cleartext_pure_ack(pkt: &ZCPacket) -> Option<(u32, u32, crate::packet::vnet::PureTcpAck)> {
+        let hdr = pkt.peer_manager_header()?;
+        if hdr.packet_type != PacketType::Data as u8
+            || hdr.is_encrypted()
+            || hdr.is_compressed()
+            || pkt.payload().len() > crate::packet::vnet::MAX_PURE_TCP_ACK_BYTES
+        {
+            return None;
+        }
+        let ack = crate::packet::vnet::parse_pure_tcp_ack(pkt.payload())?;
+        Some((hdr.from_peer_id.get(), hdr.to_peer_id.get(), ack))
     }
 
     async fn forward_one_round_no_timeout(
         rx: &mut MpscTunnelReceiver,
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
+        batch: &mut Vec<ZCPacket>,
     ) -> Result<(), TunnelError> {
         let connection = rx.heartbeat.is_some();
         let heartbeat = connection && is_heartbeat(&initial_item);
-        sink.feed(initial_item).await?;
-        if heartbeat {
+        let is_data_round = initial_item
+            .peer_manager_header()
+            .is_some_and(|h| traffic_kind(h.packet_type) == TrafficKind::Data);
+        if heartbeat || !is_data_round {
+            sink.feed(initial_item).await?;
+            if heartbeat {
+                return sink.flush().await;
+            }
+            // Control/RPC batches keep limit=8 so heartbeats preempt slow links.
+            let limit = if connection { 8 } else { usize::MAX };
+            for _ in 1..limit {
+                let Some(item) = rx.try_recv() else {
+                    break;
+                };
+                let heartbeat = connection && is_heartbeat(&item);
+                if let Err(e) = sink.feed(item).await {
+                    tracing::error!(?e, "feed error");
+                    return Err(e);
+                }
+                if heartbeat {
+                    break;
+                }
+            }
             return sink.flush().await;
         }
 
-        // 限制单轮刷写包数，防止大 RPC 独占 7 秒超时窗口，并在每个分片间隙优先响应 Ping/Pong。
-        let limit = if connection { 8 } else { usize::MAX };
-        for _ in 1..limit {
+        // Data batches coalesce up to 64 packets (or 64 KiB) so kTLS packs full 16 KiB
+        // AES-GCM records per writev and drops superseded pure cumulative TCP ACKs in-batch.
+        const DATA_BATCH_LIMIT: usize = 64;
+        const DATA_FLUSH_BYTES: usize = 64 * 1024;
+        batch.clear();
+        let mut batched_bytes = initial_item.buf_len();
+        batch.push(initial_item);
+
+        for _ in 1..DATA_BATCH_LIMIT {
+            if batched_bytes >= DATA_FLUSH_BYTES {
+                break;
+            }
             let Some(item) = rx.try_recv() else {
                 break;
             };
             let heartbeat = connection && is_heartbeat(&item);
-            if let Err(e) = sink.feed(item).await {
-                tracing::error!(?e, "feed error");
-                return Err(e);
-            }
+            batched_bytes += item.buf_len();
+            batch.push(item);
             if heartbeat {
                 break;
+            }
+        }
+
+        let n = batch.len();
+        if n >= 2 {
+            let mut acks = [None; DATA_BATCH_LIMIT];
+            let mut ack_count = 0usize;
+            for (slot, pkt) in acks.iter_mut().zip(batch.iter()) {
+                if let Some(meta) = Self::cleartext_pure_ack(pkt) {
+                    *slot = Some(meta);
+                    ack_count += 1;
+                }
+            }
+            if ack_count >= 2 {
+                let mut idx = 0usize;
+                for pkt in batch.drain(..) {
+                    let drop_pkt = if let Some((from, to, meta)) = acks[idx] {
+                        acks[idx + 1..n].iter().any(|later| {
+                            later.is_some_and(|(lf, lt, lm)| {
+                                lf == from && lt == to && meta.is_superseded_by(&lm)
+                            })
+                        })
+                    } else {
+                        false
+                    };
+                    idx += 1;
+                    if drop_pkt {
+                        continue;
+                    }
+                    if let Err(e) = sink.feed(pkt).await {
+                        tracing::error!(?e, "feed error");
+                        return Err(e);
+                    }
+                }
+                return sink.flush().await;
+            }
+        }
+
+        for pkt in batch.drain(..) {
+            if let Err(e) = sink.feed(pkt).await {
+                tracing::error!(?e, "feed error");
+                return Err(e);
             }
         }
 
@@ -357,9 +451,10 @@ impl<T: Tunnel> MpscTunnel<T> {
         sink: &mut Pin<Box<dyn ZCPacketSink>>,
         initial_item: ZCPacket,
         timeout_ms: Duration,
+        batch: &mut Vec<ZCPacket>,
     ) -> Result<(), TunnelError> {
         match timeout(timeout_ms, async move {
-            Self::forward_one_round_no_timeout(rx, sink, initial_item).await
+            Self::forward_one_round_no_timeout(rx, sink, initial_item, batch).await
         })
         .await
         {
@@ -698,5 +793,64 @@ mod tests {
             sender.try_send(pong),
             Err(TunnelError::BufferFull)
         ));
+    }
+
+    #[tokio::test]
+    async fn data_batch_coalesces_superseded_pure_acks_and_preserves_dupacks_and_encrypted() {
+        use futures::StreamExt;
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        fn make_ack_pkt(ack_num: u32, encrypted: bool) -> ZCPacket {
+            let mut raw = vec![0u8; 40];
+            raw[0] = 0x45;
+            raw[2..4].copy_from_slice(&40u16.to_be_bytes());
+            raw[9] = 6;
+            raw[12..16].copy_from_slice(&[100, 89, 0, 1]);
+            raw[16..20].copy_from_slice(&[1, 1, 1, 1]);
+            raw[20..22].copy_from_slice(&40000u16.to_be_bytes());
+            raw[22..24].copy_from_slice(&443u16.to_be_bytes());
+            raw[24..28].copy_from_slice(&100u32.to_be_bytes());
+            raw[28..32].copy_from_slice(&ack_num.to_be_bytes());
+            raw[32] = 0x50;
+            raw[33] = 0x10;
+            raw[34..36].copy_from_slice(&65535u16.to_be_bytes());
+            let mut pkt = ZCPacket::new_with_payload(&raw);
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            if encrypted {
+                pkt.mut_peer_manager_header().unwrap().set_encrypted(true);
+            }
+            pkt
+        }
+
+        let (local, remote) = create_ring_socket_pair(64);
+        let (mut rx, mut tx) = (RingTunnel::new(remote, None).split().0, RingTunnel::new(local, None).split().1);
+        let (sender, mut receiver) = MpscTunnelReceiver::channel(true);
+
+        // Queue: ACK(1000) -> ACK(2400) -> ACK(3800) -> DupACK(3800) -> Encrypted ACK(5000).
+        // ACK(1000) and ACK(2400) are superseded by ACK(3800); both ACK(3800)s and encrypted ACK must survive.
+        for pkt in [
+            make_ack_pkt(1000, false),
+            make_ack_pkt(2400, false),
+            make_ack_pkt(3800, false),
+            make_ack_pkt(3800, false),
+            make_ack_pkt(5000, true),
+        ] {
+            sender.try_send(pkt).unwrap();
+        }
+
+        let mut batch = Vec::with_capacity(64);
+        MpscTunnel::<RingTunnel>::forward_one_round(&mut receiver, &mut tx, None, &mut batch)
+            .await
+            .unwrap();
+
+        let mut got = Vec::new();
+        while let Ok(Some(Ok(pkt))) =
+            tokio::time::timeout(Duration::from_millis(20), rx.next()).await
+        {
+            let ack = u32::from_be_bytes(pkt.payload()[28..32].try_into().unwrap());
+            let enc = pkt.peer_manager_header().unwrap().is_encrypted();
+            got.push((ack, enc));
+        }
+        assert_eq!(got, vec![(3800, false), (3800, false), (5000, true)]);
     }
 }

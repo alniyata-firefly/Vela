@@ -70,6 +70,43 @@ static __always_inline int is_listen_port(const struct et_xdp_config *cfg, __be1
     return 0;
 }
 
+static __always_inline int is_valid_peer_mgr_packet(
+    const struct udphdr *udph,
+    const struct et_udp_tunnel_hdr *uh,
+    const struct et_peer_mgr_hdr *pm
+) {
+    if (uh->padding != 0)
+        return 0;
+    __u32 udp_len = bpf_ntohs(udph->len);
+    __u32 expected_udp_len = sizeof(struct udphdr) + sizeof(struct et_udp_tunnel_hdr) + (__u32)uh->len;
+    if (udp_len != expected_udp_len)
+        return 0;
+    if (uh->len < sizeof(struct et_peer_mgr_hdr))
+        return 0;
+    if (pm->reserved != 0)
+        return 0;
+    if (pm->packet_type == 0 || pm->packet_type > ET_MAX_PKT_TYPE)
+        return 0;
+    if (pm->from_peer_id == 0)
+        return 0;
+    if (pm->forward_counter == 0 || pm->forward_counter > 16)
+        return 0;
+
+    __u32 inner_len = (__u32)uh->len - sizeof(struct et_peer_mgr_hdr);
+    __u32 pm_len = pm->len;
+    if (pm->flags & ET_FLAG_COMPRESSED) {
+        if (pm_len == 0 || pm_len > 65535 || inner_len == 0)
+            return 0;
+    } else if (pm->flags & ET_FLAG_ENCRYPTED) {
+        if (pm_len != inner_len && pm_len + ET_AEAD_TAIL_SIZE != inner_len)
+            return 0;
+    } else {
+        if (pm_len != inner_len)
+            return 0;
+    }
+    return 1;
+}
+
 static __always_inline int is_fastpath_data_type(const struct et_xdp_config *cfg, __u8 ptype) {
     if (ptype == ET_PKT_DATA)
         return 1;
@@ -115,8 +152,7 @@ static __always_inline void tc_learn_peer_v4(
     entry.dst_ip.v4 = iph->saddr;
 
     bpf_map_update_elem(&route_map, &from_peer_id, &entry, BPF_ANY);
-    if (st)
-        st->learned_updates++;
+    st->learned_updates++;
 }
 
 static __always_inline void tc_learn_peer_v6(
@@ -160,8 +196,7 @@ static __always_inline void tc_learn_peer_v6(
     __builtin_memcpy(entry.dst_ip.v6, saddr, 16);
 
     bpf_map_update_elem(&route_map, &from_peer_id, &entry, BPF_ANY);
-    if (st)
-        st->learned_updates++;
+    st->learned_updates++;
 }
 
 static __always_inline int tc_handle_v4(struct __sk_buff *skb,
@@ -193,19 +228,23 @@ static __always_inline int tc_handle_v4(struct __sk_buff *skb,
         return TC_ACT_OK;
 
     if (!is_listen_port(cfg, udph->dest)) {
-        if (st) st->pass_non_et++;
+        st->pass_non_et++;
         return TC_ACT_OK;
     }
 
     struct et_udp_tunnel_hdr *uh = data + et_uh_off;
     if (uh->msg_type != ET_UDP_MSG_DATA) {
-        if (st) st->pass_ctrl++;
+        st->pass_ctrl++;
         return TC_ACT_OK;
     }
 
     struct et_peer_mgr_hdr *pm = data + et_pm_off;
     if (pm->packet_type & ET_FEC_KIND_MASK) {
-        if (st) st->pass_fec++;
+        st->pass_fec++;
+        return TC_ACT_OK;
+    }
+    if (!is_valid_peer_mgr_packet(udph, uh, pm)) {
+        st->pass_ctrl++;
         return TC_ACT_OK;
     }
 
@@ -219,29 +258,29 @@ static __always_inline int tc_handle_v4(struct __sk_buff *skb,
     }
 
     if (!cfg->enabled) {
-        if (st) st->pass_disabled++;
+        st->pass_disabled++;
         return TC_ACT_OK;
     }
     if (to_peer_id == 0 || to_peer_id == cfg->my_peer_id) {
-        if (st) st->pass_local++;
+        st->pass_local++;
         return TC_ACT_OK;
     }
     if (!is_fastpath_data_type(cfg, pm->packet_type)) {
-        if (st) st->pass_ctrl++;
+        st->pass_ctrl++;
         return TC_ACT_OK;
     }
     if (pm->forward_counter > ET_MAX_FORWARD_COUNTER) {
-        if (st) st->drop_hoplimit++;
+        st->drop_hoplimit++;
         return cfg->drop_on_hoplimit ? TC_ACT_SHOT : TC_ACT_OK;
     }
 
     struct et_route_entry *rt = bpf_map_lookup_elem(&route_map, &to_peer_id);
     if (!rt || !rt->valid) {
-        if (st) st->pass_miss++;
+        st->pass_miss++;
         return TC_ACT_OK;
     }
     if (rt->family != 4) {
-        if (st) st->pass_family_mismatch++;
+        st->pass_family_mismatch++;
         return TC_ACT_OK;
     }
 
@@ -296,19 +335,16 @@ static __always_inline int tc_handle_v4(struct __sk_buff *skb,
         bpf_l4_csum_replace(skb, csum_off, old_pmw, new_pmw, l4_flags | 4);
     }
 
-    if (st) {
-        st->fwd_v4_pkts++;
-        st->fwd_v4_bytes += pkt_len;
-    }
+    st->fwd_v4_pkts++;
+    st->fwd_v4_bytes += pkt_len;
 
     int act = bpf_redirect(route.out_ifindex, 0);
-    if (act != TC_ACT_REDIRECT && st)
+    if (act != TC_ACT_REDIRECT)
         st->tx_errors++;
     return act;
 
 err_tx:
-    if (st)
-        st->tx_errors++;
+    st->tx_errors++;
     return TC_ACT_OK;
 }
 
@@ -339,19 +375,23 @@ static __always_inline int tc_handle_v6(struct __sk_buff *skb,
         return TC_ACT_OK;
 
     if (!is_listen_port(cfg, udph->dest)) {
-        if (st) st->pass_non_et++;
+        st->pass_non_et++;
         return TC_ACT_OK;
     }
 
     struct et_udp_tunnel_hdr *uh = data + et_uh_off;
     if (uh->msg_type != ET_UDP_MSG_DATA) {
-        if (st) st->pass_ctrl++;
+        st->pass_ctrl++;
         return TC_ACT_OK;
     }
 
     struct et_peer_mgr_hdr *pm = data + et_pm_off;
     if (pm->packet_type & ET_FEC_KIND_MASK) {
-        if (st) st->pass_fec++;
+        st->pass_fec++;
+        return TC_ACT_OK;
+    }
+    if (!is_valid_peer_mgr_packet(udph, uh, pm)) {
+        st->pass_ctrl++;
         return TC_ACT_OK;
     }
 
@@ -365,29 +405,29 @@ static __always_inline int tc_handle_v6(struct __sk_buff *skb,
     }
 
     if (!cfg->enabled) {
-        if (st) st->pass_disabled++;
+        st->pass_disabled++;
         return TC_ACT_OK;
     }
     if (to_peer_id == 0 || to_peer_id == cfg->my_peer_id) {
-        if (st) st->pass_local++;
+        st->pass_local++;
         return TC_ACT_OK;
     }
     if (!is_fastpath_data_type(cfg, pm->packet_type)) {
-        if (st) st->pass_ctrl++;
+        st->pass_ctrl++;
         return TC_ACT_OK;
     }
     if (pm->forward_counter > ET_MAX_FORWARD_COUNTER) {
-        if (st) st->drop_hoplimit++;
+        st->drop_hoplimit++;
         return cfg->drop_on_hoplimit ? TC_ACT_SHOT : TC_ACT_OK;
     }
 
     struct et_route_entry *rt = bpf_map_lookup_elem(&route_map, &to_peer_id);
     if (!rt || !rt->valid) {
-        if (st) st->pass_miss++;
+        st->pass_miss++;
         return TC_ACT_OK;
     }
     if (rt->family != 6) {
-        if (st) st->pass_family_mismatch++;
+        st->pass_family_mismatch++;
         return TC_ACT_OK;
     }
 
@@ -436,25 +476,24 @@ static __always_inline int tc_handle_v6(struct __sk_buff *skb,
     bpf_l4_csum_replace(skb, csum_off, old_conn, new_conn, l4_flags | 4);
     bpf_l4_csum_replace(skb, csum_off, old_pmw, new_pmw, l4_flags | 4);
 
-    if (st) {
-        st->fwd_v6_pkts++;
-        st->fwd_v6_bytes += pkt_len;
-    }
+    st->fwd_v6_pkts++;
+    st->fwd_v6_bytes += pkt_len;
 
     int act = bpf_redirect(route.out_ifindex, 0);
-    if (act != TC_ACT_REDIRECT && st)
+    if (act != TC_ACT_REDIRECT)
         st->tx_errors++;
     return act;
 
 err_tx:
-    if (st)
-        st->tx_errors++;
+    st->tx_errors++;
     return TC_ACT_OK;
 }
 
 SEC("tc")
 int vela_tc_relay(struct __sk_buff *skb) {
     struct et_xdp_stats *st = get_stats();
+    if (!st)
+        return TC_ACT_OK;
     __u32 cfg_key = 0;
     struct et_xdp_config *cfg = bpf_map_lookup_elem(&config_map, &cfg_key);
     if (!cfg)

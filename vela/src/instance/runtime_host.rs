@@ -20,6 +20,7 @@ mod implementation;
 mod magic_dns;
 #[cfg(all(target_os = "linux", not(mobile)))]
 pub(crate) mod resources;
+mod tc_nat;
 #[cfg(feature = "tun")]
 mod tun_common;
 #[cfg(not(feature = "tun"))]
@@ -37,6 +38,7 @@ use bpf_relay::BpfRelayRuntime;
 use event_journal::EventJournal;
 #[cfg(feature = "tun")]
 use magic_dns::MagicDnsRuntime;
+use tc_nat::TcNatRuntime;
 use tun_runtime::NativeTunRuntime;
 
 pub(crate) struct NativeInstanceRuntimeHost {
@@ -46,6 +48,7 @@ pub(crate) struct NativeInstanceRuntimeHost {
     event_journal: EventJournal,
     tun: NativeTunRuntime,
     bpf_relay: BpfRelayRuntime,
+    tc_nat: TcNatRuntime,
     executor: Option<Arc<NativeInstanceExecutor>>,
 }
 
@@ -77,6 +80,7 @@ impl NativeInstanceRuntimeHost {
         );
         let event_journal = EventJournal::new(&global_ctx);
         let bpf_relay = BpfRelayRuntime::new(global_ctx.clone(), cancel.clone());
+        let tc_nat = TcNatRuntime::new(global_ctx.clone(), cancel.clone());
         Arc::new(Self {
             global_ctx,
             event_journal,
@@ -84,6 +88,7 @@ impl NativeInstanceRuntimeHost {
             cancel,
             tun,
             bpf_relay,
+            tc_nat,
             executor,
         })
     }
@@ -95,6 +100,7 @@ impl NativeInstanceRuntimeHost {
         self.event_journal.start(self.cancel.clone()).await;
         self.tun.prepare(packet_plane.clone()).await?;
         self.bpf_relay.start(packet_plane.clone()).await;
+        self.tc_nat.start().await;
         Ok(Some(
             self.tun.dhcp_host(self.operation.clone(), packet_plane),
         ))
@@ -103,6 +109,7 @@ impl NativeInstanceRuntimeHost {
     async fn shutdown_runtime(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
+        self.tc_nat.shutdown().await;
         self.bpf_relay.shutdown().await;
         self.event_journal.stop().await;
         self.tun.shutdown().await;

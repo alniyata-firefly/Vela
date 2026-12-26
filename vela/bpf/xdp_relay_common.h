@@ -24,7 +24,11 @@
 #define ET_PKT_QUIC_DST 17
 
 #define ET_FEC_KIND_MASK 0xC0
+#define ET_FLAG_ENCRYPTED 0x01
 #define ET_FLAG_LATENCY_FIRST 0x02
+#define ET_FLAG_COMPRESSED 0x10
+#define ET_AEAD_TAIL_SIZE 28
+#define ET_MAX_PKT_TYPE 21
 #define ET_MAX_FORWARD_COUNTER 7
 
 struct et_xdp_config {

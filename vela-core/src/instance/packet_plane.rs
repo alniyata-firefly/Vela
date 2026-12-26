@@ -42,13 +42,18 @@ impl CorePacketPlane {
     }
 
     pub async fn send_ip_packet(&self, packet: HostPacket) -> anyhow::Result<()> {
-        let meta = parse_ip_packet(packet.payload())?;
-        let source_is_local = self.peer_manager.is_local_virtual_ip(&meta.source);
-        if matches!(meta.source, IpAddr::V6(ip) if ip.is_unicast_link_local()) && !source_is_local {
+        let (source, destination) = if packet.is_vnet_gso() {
+            crate::packet::vnet::parse_vnet_ip_addrs(packet.payload())?
+        } else {
+            let meta = parse_ip_packet(packet.payload())?;
+            (meta.source, meta.destination)
+        };
+        let source_is_local = self.peer_manager.is_local_virtual_ip(&source);
+        if matches!(source, IpAddr::V6(ip) if ip.is_unicast_link_local()) && !source_is_local {
             return Ok(());
         }
         self.peer_manager
-            .send_msg_by_ip(packet.into_core_packet(), meta.destination, source_is_local)
+            .send_msg_by_ip(packet.into_core_packet(), destination, source_is_local)
             .await
             .map_err(Into::into)
     }

@@ -21,7 +21,7 @@ use crate::config::{
 };
 
 fn parse_mapped_listener_urls(mapped_listeners: &[String]) -> Result<Vec<url::Url>, anyhow::Error> {
-    MappedListenerPolicy::new(["tcp", "udp", "wg", "quic", "ws", "wss", "faketcp"])
+    MappedListenerPolicy::new(["tcp", "udp", "wg", "quic", "ws", "wss", "reality", "faketcp"])
         .parse_urls(mapped_listeners)
 }
 
@@ -723,7 +723,7 @@ impl NetworkConfigExt for NetworkConfig {
             anyhow::ensure!(
                 matches!(
                     protocol.as_str(),
-                    "tcp" | "udp" | "wg" | "quic" | "ws" | "wss" | "faketcp"
+                    "tcp" | "udp" | "wg" | "quic" | "ws" | "wss" | "reality" | "faketcp"
                 ),
                 "invalid default_protocol"
             );

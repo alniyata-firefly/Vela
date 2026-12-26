@@ -122,6 +122,7 @@ pub struct Peer {
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     supports_header_comp: AtomicBool,
+    supports_tunnel_gso: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     connection_binding: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
@@ -144,6 +145,8 @@ impl Peer {
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
         let data_active = Arc::new(AtomicBool::new(false));
+        let supports_tunnel_gso = Arc::new(AtomicBool::new(false));
+        let supports_tunnel_gso_copy = supports_tunnel_gso.clone();
         let flow_bindings = Mutex::new(FlowBindings::default());
 
         let conns_copy = conns.clone();
@@ -178,6 +181,12 @@ impl Peer {
                                         default_conn_copy.store(None);
                                     }
                                 }
+                                let gso_ok = !conns_copy.is_empty()
+                                    && conns_copy
+                                        .iter()
+                                        .filter(|e| !e.value().is_closed())
+                                        .all(|e| e.value().supports_tunnel_gso());
+                                supports_tunnel_gso_copy.store(gso_ok, Ordering::Release);
                                 removed_conn
                             };
 
@@ -276,6 +285,7 @@ impl Peer {
             flow_bindings,
             data_active,
             supports_header_comp: AtomicBool::new(false),
+            supports_tunnel_gso,
             peer_identity_type,
             connection_binding,
             default_conn_clear_task,
@@ -325,7 +335,23 @@ impl Peer {
         {
             self.supports_header_comp.store(true, Ordering::Release);
         }
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        let conn = Arc::new(conn);
+        let conn_gso = conn.supports_tunnel_gso();
+        self.conns.insert(conn.get_conn_id(), conn);
+        let all_gso = !self.conns.is_empty()
+            && self
+                .conns
+                .iter()
+                .filter(|e| !e.value().is_closed())
+                .all(|e| e.value().supports_tunnel_gso());
+        self.supports_tunnel_gso.store(all_gso, Ordering::Release);
+        if conn_gso {
+            tracing::info!(
+                peer_id = self.peer_node_id,
+                all_conns_gso = all_gso,
+                "negotiated end-to-end 64 KiB tunnel-gso-v1 on stream connection"
+            );
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -385,6 +411,62 @@ impl Peer {
         selected
     }
 
+    /// Stripes distinct TCP/UDP flows across healthy same-tier parallel `reality://` connections
+    /// so multiple kTLS sockets scale across CPU cores without single-socket `sk_lock` contention.
+    fn select_parallel_reality_lane(&self, bucket: usize) -> Option<ArcPeerConn> {
+        let flags = self.context.flags();
+        let prefer_v6 = flags.enable_ipv6 && flags.prefer_ipv6;
+        let mut candidates: Vec<ArcPeerConn> = self
+            .conns
+            .iter()
+            .filter_map(|entry| {
+                let conn = entry.value();
+                (!conn.is_closed() && conn.tunnel_type() == Some("reality"))
+                    .then(|| conn.clone())
+            })
+            .collect();
+        if candidates.len() < 2 {
+            return None;
+        }
+
+        let best = candidates
+            .iter()
+            .min_by_key(|c| {
+                if prefer_v6 {
+                    (preferred_key(c), c.get_conn_id().as_u128())
+                } else {
+                    (conn_selection_key(c), c.get_conn_id().as_u128())
+                }
+            })?
+            .clone();
+        let best_v6 = best.uses_ipv6_underlay();
+        let best_loss = best.get_loss_rate_pct();
+        let best_cost = conn_selection_key(&best).1;
+
+        const PARALLEL_LANE_MAX_COST_DELTA_US: u64 = 50_000;
+        candidates.retain(|c| {
+            if prefer_v6 && c.uses_ipv6_underlay() != best_v6 {
+                return false;
+            }
+            if c.get_loss_rate_pct() > best_loss.saturating_add(5) {
+                return false;
+            }
+            let c_cost = conn_selection_key(c).1;
+            if best_cost > 0
+                && c_cost > 0
+                && c_cost > best_cost.saturating_add(PARALLEL_LANE_MAX_COST_DELTA_US)
+            {
+                return false;
+            }
+            true
+        });
+        if candidates.len() < 2 {
+            return None;
+        }
+        candidates.sort_unstable_by_key(|c| c.get_conn_id().as_u128());
+        Some(candidates[bucket % candidates.len()].clone())
+    }
+
     fn select_flow_conn(&self, flow_hash: FlowHash) -> Option<ArcPeerConn> {
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(flow_hash);
@@ -403,7 +485,10 @@ impl Peer {
                 return Some(conn);
             }
         }
-        let Some(conn) = self.select_conn() else {
+        let Some(conn) = self
+            .select_parallel_reality_lane(bucket)
+            .or_else(|| self.select_conn())
+        else {
             drop(flows);
             tracing::trace!(target: "vela_core::flow", ?flow_hash, peer_id = self.peer_node_id,
                 bucket, "no usable flow connection");
@@ -429,7 +514,9 @@ impl Peer {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
         }
-        if let Some(key) = msg.flow_hash {
+        if let Some(key) = msg.flow_hash
+            && self.conns.len() > 1
+        {
             let Some(conn) = self.select_flow_conn(key) else {
                 return Ok(Some(msg));
             };
@@ -459,6 +546,10 @@ impl Peer {
 
     pub(crate) fn supports_header_comp(&self) -> bool {
         self.supports_header_comp.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn supports_tunnel_gso(&self) -> bool {
+        self.supports_tunnel_gso.load(Ordering::Acquire)
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
@@ -1034,5 +1125,82 @@ mod tests {
         clean.record_latency_for_test(40_000);
 
         assert!(conn_selection_key(&clean) < conn_selection_key(&lossy));
+    }
+
+    #[tokio::test]
+    async fn parallel_reality_connections_stripe_distinct_flows_with_stickiness() {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender, context.clone());
+
+        let mut reality_ids = Vec::new();
+        for lane in 0..2 {
+            let (client_t, server_t) = create_ring_tunnel_pair();
+            let sessions = Arc::new(PeerSessionStore::new());
+            let mut client = PeerConn::new(
+                1,
+                context.clone(),
+                Box::new(AddressedTunnel {
+                    inner: client_t,
+                    info: TunnelInfo {
+                        tunnel_type: "reality".to_owned(),
+                        remote_addr: Some(
+                            format!("reality://198.51.100.1:8443/?lane={lane}")
+                                .parse::<url::Url>()
+                                .unwrap()
+                                .into(),
+                        ),
+                        ..Default::default()
+                    },
+                }),
+                sessions.clone(),
+            );
+            let mut server = PeerConn::new(2, context.clone(), server_t, sessions);
+            let (a, b) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(())),
+            );
+            a.unwrap();
+            b.unwrap();
+            client.record_latency_for_test(48_000 + lane * 1_000);
+            let id = client.get_conn_id();
+            peer.add_peer_conn(client).await.unwrap();
+            reality_ids.push((id, server));
+        }
+
+        let mut lane0_flows = 0usize;
+        let mut lane1_flows = 0usize;
+        let mut pinned = Vec::new();
+        for port in 1..=64u16 {
+            let key = flow(port);
+            let chosen = peer.select_flow_conn(key).unwrap().get_conn_id();
+            if chosen == reality_ids[0].0 {
+                lane0_flows += 1;
+            } else if chosen == reality_ids[1].0 {
+                lane1_flows += 1;
+            } else {
+                panic!("unexpected conn id");
+            }
+            pinned.push((key, chosen));
+        }
+        assert!(lane0_flows > 0 && lane1_flows > 0, "expected traffic across both lanes: {lane0_flows} vs {lane1_flows}");
+
+        // Existing flows remain strictly pinned to their bound lane.
+        for (key, expected) in pinned {
+            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), expected);
+        }
+
+        // Degrading lane 1 (high loss) stops new flows from binding to it.
+        peer.conns
+            .get(&reality_ids[1].0)
+            .unwrap()
+            .set_test_loss_rate_pct(20);
+        peer.flow_bindings.lock().buckets.clear();
+        for port in 1000..1032u16 {
+            assert_eq!(
+                peer.select_flow_conn(flow(port)).unwrap().get_conn_id(),
+                reality_ids[0].0
+            );
+        }
     }
 }

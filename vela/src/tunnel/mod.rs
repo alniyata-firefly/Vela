@@ -20,6 +20,9 @@ pub mod quic;
 #[cfg(feature = "websocket")]
 pub mod websocket;
 
+#[cfg(feature = "reality")]
+pub mod reality;
+
 pub fn build_url_from_socket_addr(addr: &String, scheme: &str) -> url::Url {
     if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
         let url_str = format!("{}://0.0.0.0", scheme);
@@ -137,6 +140,8 @@ pub enum IpScheme {
     Ws,
     #[cfg(feature = "websocket")]
     Wss,
+    #[cfg(feature = "reality")]
+    Reality,
     #[cfg(feature = "faketcp")]
     FakeTcp,
 }
@@ -152,6 +157,16 @@ impl IpScheme {
         let scheme: &'static str = self.into();
         vela_core::connectivity::protocol::protocol_default_port(scheme)
             .expect("IpScheme must have core protocol metadata")
+    }
+
+    /// Schemes that can be auto-expanded from bare port shorthands (`-l 11010`).
+    /// `reality` requires explicit `dest` and `priv` query parameters so it is never auto-expanded.
+    pub fn include_in_port_shorthand(self) -> bool {
+        #[cfg(feature = "reality")]
+        if matches!(self, Self::Reality) {
+            return false;
+        }
+        true
     }
 }
 

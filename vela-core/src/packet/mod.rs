@@ -5,6 +5,7 @@ mod hole_punch;
 pub(crate) mod ip;
 pub mod mtu;
 pub mod stun;
+pub mod vnet;
 
 pub(crate) use flow::FlowHash;
 pub use flow::FlowKey;
@@ -114,6 +115,8 @@ pub enum PacketType {
     // 内部状态标记
     DataWithKcpSrcModified = 18,
     DataWithQuicSrcModified = 19,
+    /// End-to-end 64 KiB Virtio-Net GSO/USO super-packet (`[10B VirtioNetHdr][IP packet]`).
+    DataVnet = 22,
 }
 
 /// 相对于完整节点包的最大扩展开销：14 字节独立 FEC 修复头 + 2 字节编码原始长度。
@@ -574,6 +577,8 @@ pub struct ZCPacket {
     batch: Option<Box<Vec<ZCPacket>>>,
     /// 本地选定的中继会话，实际加密推迟到连接写协程执行。
     pub(crate) peer_session: Option<std::sync::Arc<PeerSession>>,
+    /// True when payload begins with a 10-byte little-endian `VirtioNetHdr` (`PacketType::DataVnet`).
+    vnet_gso: bool,
 }
 
 impl std::fmt::Debug for ZCPacket {
@@ -664,6 +669,7 @@ impl ZCPacket {
             flow_hash: None,
             batch: None,
             peer_session: None,
+            vnet_gso: false,
         }
     }
 
@@ -674,7 +680,21 @@ impl ZCPacket {
             flow_hash: None,
             batch: None,
             peer_session: None,
+            vnet_gso: false,
         }
+    }
+
+    #[inline]
+    pub fn is_vnet_gso(&self) -> bool {
+        self.vnet_gso
+            || self
+                .peer_manager_header()
+                .is_some_and(|h| h.packet_type == PacketType::DataVnet as u8)
+    }
+
+    #[inline]
+    pub fn set_vnet_gso(&mut self, vnet_gso: bool) {
+        self.vnet_gso = vnet_gso;
     }
 
     pub fn new_with_payload(payload: &[u8]) -> Self {
@@ -909,6 +929,7 @@ impl ZCPacket {
             packet.flow_hash = self.flow_hash;
             packet.batch = self.batch.take();
             packet.peer_session = self.peer_session.take();
+            packet.vnet_gso = self.vnet_gso;
             return packet;
         }
 
@@ -939,6 +960,7 @@ impl ZCPacket {
                 // 对 FEC 帧而言，此处第 8 字节为封装判别位而非节点包头，不检查其他字段。
                 let kind = hdr.packet_type;
                 kind == PacketType::Data as u8
+                    || kind == PacketType::DataVnet as u8
                     || kind == FEC_SOURCE_KIND
                     || kind & FEC_KIND_MASK == FEC_REPAIR_KIND
             })

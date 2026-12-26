@@ -21,6 +21,10 @@ use crate::{
 };
 
 pub const TCP_MTU_BYTES: usize = 2000;
+/// Maximum stream-tunnel frame payload when end-to-end 64 KiB Tunnel-GSO (`PacketType::DataVnet`)
+/// is negotiated (`PeerManagerHeader` + `VirtioNetHdr` + 65,535 B IP GSO super-packet + AEAD tail).
+pub const TCP_GSO_MAX_PACKET_BYTES: usize = 68 * 1024;
+const FRAMED_READER_MIN_RESERVE: usize = 64 * 1024;
 
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
     if buf.capacity().saturating_sub(buf.len()) < min_size {
@@ -51,7 +55,7 @@ impl<R> FramedReader<R> {
     ) -> Self {
         Self {
             reader,
-            buf: BytesMut::with_capacity(max_packet_size),
+            buf: BytesMut::with_capacity(max_packet_size.max(FRAMED_READER_MIN_RESERVE)),
             max_packet_size,
             _associate_data: associate_data,
             error: None,
@@ -112,7 +116,8 @@ where
 
             let needed = TCP_TUNNEL_HEADER_SIZE + *this.max_packet_size;
             let spare_min = needed.saturating_sub(this.buf.len()).max(1);
-            reserve_buf(this.buf, spare_min, needed * 2);
+            let target_reserve = (needed * 2).max(FRAMED_READER_MIN_RESERVE);
+            reserve_buf(this.buf, spare_min, target_reserve);
 
             let mut buf = ReadBuf::uninit(this.buf.spare_capacity_mut());
 

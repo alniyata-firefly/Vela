@@ -563,6 +563,7 @@ impl Cli {
     fn gen_listeners(addr: SocketAddr) -> anyhow::Result<Vec<String>> {
         IpScheme::VARIANTS
             .iter()
+            .filter(|proto| proto.include_in_port_shorthand())
             .map(|proto| {
                 let mut addr = addr;
                 if addr.port() != 0 {
@@ -2113,14 +2114,23 @@ mod tests {
         for (input, output) in cases {
             assert_eq!(
                 Cli::parse_listeners(false, vec![input.to_string()]).unwrap(),
-                IpScheme::VARIANTS.iter().map(output).collect::<Vec<_>>()
+                IpScheme::VARIANTS
+                    .iter()
+                    .filter(|s| s.include_in_port_shorthand())
+                    .map(output)
+                    .collect::<Vec<_>>()
             );
         }
 
         let input = cases.iter().map(|(i, _)| i.to_string()).collect::<Vec<_>>();
         let output = cases
             .iter()
-            .flat_map(|(_, o)| IpScheme::VARIANTS.iter().map(o))
+            .flat_map(|(_, o)| {
+                IpScheme::VARIANTS
+                    .iter()
+                    .filter(|s| s.include_in_port_shorthand())
+                    .map(o)
+            })
             .collect::<Vec<_>>();
         assert_eq!(Cli::parse_listeners(false, input).unwrap(), output);
 

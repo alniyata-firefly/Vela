@@ -12,7 +12,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use cidr::{Inet, Ipv4Inet, Ipv6Inet};
-use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn, task::noop_waker_ref};
+use futures::{Sink, SinkExt, Stream, future::poll_fn, task::noop_waker_ref};
+#[cfg(test)]
+use futures::StreamExt;
 use smoltcp::wire::{
     Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet, IpAddress, IpProtocol, Ipv4Packet,
     Ipv6Packet, TcpPacket, UdpPacket,
@@ -514,18 +516,39 @@ pub(super) struct SharedVirtualNicDispatcher {
 }
 
 impl SharedVirtualNicDispatcher {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn start(
         tunnel: Box<dyn Tunnel>,
         member_tunnel_table: SharedVirtualNicMemberTunnelTable,
         valid: Arc<AtomicBool>,
         ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
     ) -> Self {
+        Self::start_with_extra_streams(
+            tunnel,
+            Vec::new(),
+            member_tunnel_table,
+            valid,
+            ipv4_addresses,
+        )
+    }
+
+    pub(super) fn start_with_extra_streams(
+        tunnel: Box<dyn Tunnel>,
+        extra_tun_streams: Vec<Pin<Box<dyn ZCPacketStream>>>,
+        member_tunnel_table: SharedVirtualNicMemberTunnelTable,
+        valid: Arc<AtomicBool>,
+        ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
+    ) -> Self {
         let (tun_stream, tun_sink) = tunnel.split();
+        let mut tun_streams = Vec::with_capacity(1 + extra_tun_streams.len());
+        tun_streams.push(tun_stream);
+        tun_streams.extend(extra_tun_streams);
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
         member_tunnel_table.attach_dispatcher(control_sender.clone());
 
         let task = SharedVirtualNicDispatcherTask {
-            tun_stream: Some(tun_stream),
+            tun_streams,
+            last_polled_tun_stream: 0,
             tun_sink: Some(tun_sink),
             #[cfg(any(mobile, all(test, unix)))]
             mobile: None,
@@ -556,7 +579,8 @@ impl SharedVirtualNicDispatcher {
         member_tunnel_table.attach_dispatcher(control_sender.clone());
 
         let task = SharedVirtualNicDispatcherTask {
-            tun_stream: None,
+            tun_streams: Vec::new(),
+            last_polled_tun_stream: 0,
             tun_sink: None,
             mobile: Some(SharedVirtualNicMobileTun { nic, tun_fd }),
             control_receiver,
@@ -659,7 +683,8 @@ impl SharedVirtualNicDispatcher {
 }
 
 struct SharedVirtualNicDispatcherTask {
-    tun_stream: Option<Pin<Box<dyn ZCPacketStream>>>,
+    tun_streams: Vec<Pin<Box<dyn ZCPacketStream>>>,
+    last_polled_tun_stream: usize,
     tun_sink: Option<Pin<Box<dyn ZCPacketSink>>>,
     #[cfg(any(mobile, all(test, unix)))]
     mobile: Option<SharedVirtualNicMobileTun>,
@@ -677,8 +702,31 @@ struct SharedVirtualNicMobileTun {
 }
 
 impl SharedVirtualNicDispatcherTask {
+    async fn next_tun_packet(
+        tun_streams: &mut [Pin<Box<dyn ZCPacketStream>>],
+        last_polled: &mut usize,
+    ) -> Option<Result<ZCPacket, vela_core::tunnel::TunnelError>> {
+        if tun_streams.is_empty() {
+            return std::future::pending().await;
+        }
+        poll_fn(|cx| {
+            let n = tun_streams.len();
+            let start = (*last_polled + 1) % n;
+            for offset in 0..n {
+                let idx = (start + offset) % n;
+                if let Poll::Ready(item) = tun_streams[idx].as_mut().poll_next(cx) {
+                    *last_polled = idx;
+                    return Poll::Ready(item);
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
     async fn run(mut self) {
-        loop {
+        let mut write_batch = Vec::with_capacity(64);
+        'dispatch: loop {
             // Ring polling is synchronous, including packets dropped before TUN I/O.
             tokio::task::consume_budget().await;
             tokio::select! {
@@ -696,7 +744,7 @@ impl SharedVirtualNicDispatcherTask {
                             }
                         }
                         Some(control) => self.state.handle_control(control),
-                        None => break,
+                        None => break 'dispatch,
                     }
                 }
                 (member_id, packet) = self.state.next_member_packet() => {
@@ -704,33 +752,50 @@ impl SharedVirtualNicDispatcherTask {
                         self.state.close_member(member_id);
                         continue;
                     };
-                    let Some(packet) = self.state.prepare_member_packet_to_tun(member_id, packet) else {
+                    let Some(first_pkt) = self.state.prepare_member_packet_to_tun(member_id, packet) else {
                         continue;
                     };
+                    write_batch.clear();
+                    write_batch.push(first_pkt);
+                    // Batch up to 64 ready packets per flush so VnetTunSink can coalesce
+                    // cumulative pure TCP ACKs and TCP GRO segments in a single syscall burst.
+                    for _ in 1..64 {
+                        let Some((next_member_id, next_pkt)) = self.state.try_next_member_packet() else {
+                            break;
+                        };
+                        let Some(next_pkt) = next_pkt else {
+                            self.state.close_member(next_member_id);
+                            continue;
+                        };
+                        let Some(pkt) = self.state.prepare_member_packet_to_tun(next_member_id, next_pkt) else {
+                            break;
+                        };
+                        write_batch.push(pkt);
+                    }
                     let Some(sink) = self.tun_sink.as_mut() else {
-                        break;
+                        break 'dispatch;
                     };
                     if let Err(err) = async {
-                        tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, sink.send(packet)).await??;
+                        tokio::time::timeout(DISPATCHER_TUN_WRITE_TIMEOUT, async {
+                            for pkt in write_batch.drain(..) {
+                                sink.feed(pkt).await?;
+                            }
+                            sink.flush().await
+                        }).await??;
                         Ok::<(), Error>(())
                     }.await {
                         tracing::error!(?err, "shared virtual nic write to tun failed");
-                        break;
+                        break 'dispatch;
                     }
                 }
-                packet = async {
-                    match self.tun_stream.as_mut() {
-                        Some(stream) => stream.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                packet = Self::next_tun_packet(&mut self.tun_streams, &mut self.last_polled_tun_stream) => {
                     match packet {
                         Some(Ok(packet)) => self.state.forward_tun_packet_to_member(packet),
                         Some(Err(err)) => {
                             tracing::error!(?err, "shared virtual nic read from tun failed");
-                            break;
+                            break 'dispatch;
                         }
-                        None => break,
+                        None => break 'dispatch,
                     }
                 }
 
@@ -768,7 +833,9 @@ impl SharedVirtualNicDispatcherTask {
             .create_dev_for_mobile(tun_fd)
             .await?;
         let (tun_stream, tun_sink) = tunnel.split();
-        self.tun_stream = Some(tun_stream);
+        self.tun_streams.clear();
+        self.tun_streams.push(tun_stream);
+        self.last_polled_tun_stream = 0;
         self.tun_sink = Some(tun_sink);
         tracing::info!(fd = tun_fd, "opened shared virtual nic mobile tun");
         Ok(())
@@ -784,7 +851,7 @@ impl SharedVirtualNicDispatcherTask {
             return true;
         };
         mobile.tun_fd = update.tun_fd;
-        self.tun_stream.take();
+        self.tun_streams.clear();
         self.tun_sink.take();
         match self.open_tun().await {
             Ok(()) => {
@@ -801,7 +868,7 @@ impl SharedVirtualNicDispatcherTask {
     }
 
     fn cleanup(&mut self, invalidate: bool) {
-        self.tun_stream.take();
+        self.tun_streams.clear();
         self.tun_sink.take();
         if invalidate {
             self.valid.store(false, Ordering::Release);
@@ -922,6 +989,24 @@ impl SharedVirtualNicDispatcherState {
             Poll::Pending
         })
         .await
+    }
+
+    fn try_next_member_packet(&mut self) -> Option<(SharedVirtualNicMemberId, Option<ZCPacket>)> {
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let last = self.last_polled_member;
+        for (member_id, entry) in self.members.range_mut((Excluded(last), Unbounded)) {
+            if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(&mut cx) {
+                self.last_polled_member = *member_id;
+                return Some((*member_id, packet.and_then(Result::ok)));
+            }
+        }
+        for (member_id, entry) in self.members.range_mut((Unbounded, Included(last))) {
+            if let Poll::Ready(packet) = Pin::new(&mut entry.stream).poll_next(&mut cx) {
+                self.last_polled_member = *member_id;
+                return Some((*member_id, packet.and_then(Result::ok)));
+            }
+        }
+        None
     }
 
     fn close_all(&mut self) {
@@ -1962,7 +2047,8 @@ mod tests {
         let (tun_stream, tun_sink) = tunnel.split();
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
         let task = SharedVirtualNicDispatcherTask {
-            tun_stream: Some(tun_stream),
+            tun_streams: vec![tun_stream],
+            last_polled_tun_stream: 0,
             tun_sink: Some(tun_sink),
             #[cfg(any(mobile, all(test, unix)))]
             mobile: None,
@@ -2022,7 +2108,8 @@ mod tests {
                 )))),
                 tun_fd: -1,
             }),
-            tun_stream: Some(tun_stream),
+            tun_streams: vec![tun_stream],
+            last_polled_tun_stream: 0,
             tun_sink: Some(tun_sink),
             control_receiver,
             member_tunnel_table,

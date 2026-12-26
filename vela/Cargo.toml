@@ -37,6 +37,7 @@ harness = false
 [dependencies]
 vela-core.workspace = true
 vela-proto = { workspace = true, features = ["api", "core"] }
+vela-reality = { workspace = true, optional = true }
 git-version = "0.3.9"
 
 tracing.workspace = true
@@ -329,6 +330,7 @@ default = [
     "cli",
     "wireguard",
     "websocket",
+    "reality",
     "smoltcp",
     "tun",
     "socks5",
@@ -349,6 +351,7 @@ default = [
 full = [
     "cli",
     "websocket",
+    "reality",
     "wireguard",
     "aes-gcm",
     "openssl-crypto",
@@ -388,6 +391,7 @@ websocket = [
     "dep:rustls",
     "vela-proto/websocket",
 ]
+reality = ["dep:vela-reality"]
 smoltcp = ["vela-core/proxy-smoltcp-stack"]
 icmp-proxy = ["vela-core/proxy-packet"]
 socks5 = ["smoltcp"]

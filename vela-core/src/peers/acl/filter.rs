@@ -186,7 +186,12 @@ impl AclFilter {
         is_in: bool,
         route: &(dyn crate::peers::route::Route + Send + Sync + 'static),
     ) -> Option<(PacketInfo, bool)> {
-        let payload = packet.payload();
+        let raw = packet.payload();
+        let payload = if packet.is_vnet_gso() {
+            raw.get(crate::packet::vnet::VIRTIO_NET_HDR_LEN..)?
+        } else {
+            raw
+        };
 
         let parsed = parse_ip_packet(payload)?;
         let (src_port, dst_port) = if parsed.is_non_initial_fragment {
@@ -313,7 +318,8 @@ impl AclFilter {
             return true;
         }
 
-        if packet.peer_manager_header().unwrap().packet_type != PacketType::Data as u8 {
+        let pkt_type = packet.peer_manager_header().unwrap().packet_type;
+        if pkt_type != PacketType::Data as u8 && pkt_type != PacketType::DataVnet as u8 {
             return true;
         }
 

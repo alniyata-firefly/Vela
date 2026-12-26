@@ -292,16 +292,17 @@ pub(crate) fn parse_gateway_listener_url(value: &str) -> Result<url::Url, String
     let url = url::Url::parse(trimmed).map_err(|_| format!("invalid listener URL: {trimmed}"))?;
     if !matches!(
         url.scheme(),
-        "udp" | "tcp" | "quic" | "ws" | "wss" | "wg" | "faketcp"
+        "udp" | "tcp" | "quic" | "ws" | "wss" | "reality" | "wg" | "faketcp"
     ) {
         return Err(format!(
             "unsupported gateway listener protocol '{}': {trimmed}",
             url.scheme()
         ));
     }
+    let query_allowed = url.scheme() == "reality";
     if !url.username().is_empty()
         || url.password().is_some()
-        || url.query().is_some()
+        || (!query_allowed && url.query().is_some())
         || url.fragment().is_some()
         || (!url.path().is_empty() && url.path() != "/")
     {

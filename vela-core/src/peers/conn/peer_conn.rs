@@ -532,11 +532,28 @@ impl PeerConn {
         }
     }
 
+    fn tunnel_supports_gso(info: Option<&TunnelInfo>) -> bool {
+        cfg!(target_os = "linux")
+            && info.is_some_and(|i| i.tunnel_type == "reality" || i.tunnel_type == "tcp")
+    }
+
+    pub(crate) fn supports_tunnel_gso(&self) -> bool {
+        Self::tunnel_supports_gso(self.tunnel_info.as_ref())
+            && self.info.as_ref().is_some_and(|info| {
+                info.features
+                    .iter()
+                    .any(|f| f == crate::packet::vnet::TUNNEL_GSO_FEATURE)
+            })
+    }
+
     fn local_features(&self) -> Vec<String> {
         let mut features = vec![
             LIVENESS_ECHO_FEATURE.to_owned(),
             crate::packet::header_comp::HEADER_COMP_FEATURE.to_owned(),
         ];
+        if Self::tunnel_supports_gso(self.tunnel_info.as_ref()) {
+            features.push(crate::packet::vnet::TUNNEL_GSO_FEATURE.to_owned());
+        }
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
         }
@@ -2014,6 +2031,10 @@ impl PeerConn {
 
     pub fn get_my_peer_id(&self) -> PeerId {
         self.my_peer_id
+    }
+
+    pub(crate) fn tunnel_type(&self) -> Option<&str> {
+        self.tunnel_info.as_ref().map(|t| t.tunnel_type.as_str())
     }
 }
 

@@ -160,8 +160,38 @@ enum SubCommand {
     Logger(LoggerArgs),
     #[command(about = "manage temporary credentials")]
     Credential(CredentialArgs),
+    #[cfg(feature = "reality")]
+    #[command(about = "REALITY anti-censorship transport utilities (keygen)")]
+    Reality(RealityArgs),
     #[command(about = t!("core_clap.generate_completions").to_string())]
     GenAutocomplete { shell: ShellType },
+}
+
+#[cfg(feature = "reality")]
+#[derive(Args, Debug)]
+struct RealityArgs {
+    #[command(subcommand)]
+    sub_command: RealitySubCommand,
+}
+
+#[cfg(feature = "reality")]
+#[derive(Subcommand, Debug)]
+enum RealitySubCommand {
+    /// Generate an X25519 REALITY keypair, short_id, and ready-to-use listener/peer URLs
+    Keygen {
+        /// Target SNI / decoy server (e.g. www.microsoft.com)
+        #[arg(long, default_value = "www.microsoft.com")]
+        sni: String,
+        /// Server public host/IP used for example client URL
+        #[arg(long, default_value = "<SERVER_IP>")]
+        server: String,
+        /// Listening port
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        /// Client uTLS fingerprint (chrome|firefox|safari|random)
+        #[arg(long, default_value = "chrome")]
+        fp: String,
+    },
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, PartialEq)]
@@ -4308,6 +4338,44 @@ async fn main() -> Result<(), Error> {
             }
             CredentialSubCommand::Peers => {
                 handler.handle_credential_peers().await?;
+            }
+        },
+        #[cfg(feature = "reality")]
+        SubCommand::Reality(args) => match args.sub_command {
+            RealitySubCommand::Keygen {
+                sni,
+                server,
+                port,
+                fp,
+            } => {
+                let kp = vela::tunnel::reality::generate_keypair();
+                let priv_b64 = kp.private_key_b64();
+                let pub_b64 = kp.public_key_b64();
+                let sid_hex = kp.short_id_hex();
+                let server_url = format!(
+                    "reality://0.0.0.0:{port}?dest={sni}:443&priv={priv_b64}&sni={sni}&sids={sid_hex}"
+                );
+                let client_url = format!(
+                    "reality://{server}:{port}?sni={sni}&pbk={pub_b64}&sid={sid_hex}&fp={fp}"
+                );
+                if matches!(cli.output_format, OutputFormat::Json) {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "private_key": priv_b64,
+                            "public_key": pub_b64,
+                            "short_id": sid_hex,
+                            "server_listener_url": server_url,
+                            "client_peer_url": client_url,
+                        }))?
+                    );
+                } else {
+                    println!("Private Key : {priv_b64}");
+                    println!("Public Key  : {pub_b64}");
+                    println!("Short ID    : {sid_hex}");
+                    println!("Server URL  : {server_url}");
+                    println!("Client URL  : {client_url}");
+                }
             }
         },
         SubCommand::GenAutocomplete { shell } => {

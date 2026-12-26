@@ -39,10 +39,14 @@ impl HostPacketReceiver {
     pub async fn recv(&mut self) -> Option<HostPacket> {
         self.receiver.recv().await
     }
+
+    pub fn try_recv(&mut self) -> Result<HostPacket, mpsc::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
 }
 
 pub(crate) fn host_packet_channel() -> (HostPacketSender, HostPacketReceiver) {
-    let (sender, receiver) = mpsc::channel(256);
+    let (sender, receiver) = mpsc::channel(512);
     (sender, HostPacketReceiver::new(receiver))
 }
 
@@ -74,14 +78,21 @@ impl HostPacket {
         self.inner.payload().is_empty()
     }
 
+    #[inline]
+    pub fn is_vnet_gso(&self) -> bool {
+        self.inner.is_vnet_gso()
+    }
+
     /// Moves a packet into a native TUN adapter without copying its payload.
     ///
     /// Core-private headers are cleared before the backing allocation crosses
     /// the seam. The returned packet retains its original payload offset so the
     /// native writer can reuse the existing headroom for packet-info framing.
     pub fn into_tun_packet(mut self) -> ZCPacket {
+        let is_vnet = self.inner.is_vnet_gso();
         let payload_offset = self.inner.payload_offset();
         self.inner.mut_inner()[..payload_offset].fill(0);
+        self.inner.set_vnet_gso(is_vnet);
         self.inner
     }
 

@@ -262,13 +262,46 @@ impl UdpProxyEngine {
             SocketAddr::new(origin_dst_ip.into(), udp_packet.dst_port()),
         );
         let deny_dst = SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port());
+        let from_peer_id = hdr.from_peer_id.get();
+        let to_peer_id = hdr.to_peer_id.get();
         let nat_entry = match self.nat_table.entry(nat_key) {
-            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Occupied(mut entry) => {
+                if entry.get().src_peer_id == from_peer_id {
+                    entry.get().clone()
+                } else {
+                    // Peer restarted with a new peer_id and reused the same virtual IP:port;
+                    // retire the stale NAT entry immediately instead of blackholing replies.
+                    let old = entry.get().clone();
+                    old.stop();
+                    self.nat_ids.remove(&old.id());
+                    runtime.close_udp_socket(old.id());
+
+                    let denied = runtime.should_deny_udp_proxy(deny_dst);
+                    let fresh = Arc::new(UdpNatEntry::new(
+                        from_peer_id,
+                        to_peer_id,
+                        nat_key.src_socket,
+                        real_dst_ip,
+                        origin_dst_ip,
+                        virtual_ipv4,
+                        denied,
+                    ));
+                    self.nat_ids.insert(fresh.id(), nat_key);
+                    tracing::info!(
+                        old_peer_id = old.src_peer_id,
+                        new_peer_id = from_peer_id,
+                        ?nat_key,
+                        "udp nat table entry replaced after peer restart"
+                    );
+                    entry.insert(fresh.clone());
+                    fresh
+                }
+            }
             Entry::Vacant(entry) => {
                 let denied = runtime.should_deny_udp_proxy(deny_dst);
                 let nat_entry = Arc::new(UdpNatEntry::new(
-                    hdr.from_peer_id.get(),
-                    hdr.to_peer_id.get(),
+                    from_peer_id,
+                    to_peer_id,
                     nat_key.src_socket,
                     real_dst_ip,
                     origin_dst_ip,

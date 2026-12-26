@@ -72,6 +72,12 @@ impl PeerMap {
             .is_some_and(|peer| peer.supports_header_comp())
     }
 
+    pub(crate) fn peer_supports_tunnel_gso(&self, peer_id: PeerId) -> bool {
+        self.peer_map
+            .get(&peer_id)
+            .is_some_and(|peer| peer.supports_tunnel_gso())
+    }
+
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
         if let Some(slots) = self.context.send_queue_slots() {
             peer_conn.set_network_queue_slots(slots);

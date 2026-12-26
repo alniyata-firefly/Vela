@@ -626,6 +626,47 @@ impl TomlConfig {
                 credential.credential_secret = REDACTED.to_owned();
             }
         }
+        let redact_url = |url: &mut url::Url| {
+            if url.password().is_some() {
+                let _ = url.set_password(Some(REDACTED));
+            }
+            if url.query().is_some() {
+                let pairs: Vec<(String, String)> = url
+                    .query_pairs()
+                    .map(|(k, v)| {
+                        let lk = k.to_ascii_lowercase();
+                        if matches!(
+                            lk.as_str(),
+                            "priv" | "private_key" | "secret" | "token" | "password" | "key"
+                        ) {
+                            (k.into_owned(), REDACTED.to_owned())
+                        } else {
+                            (k.into_owned(), v.into_owned())
+                        }
+                    })
+                    .collect();
+                let mut qp = url.query_pairs_mut();
+                qp.clear();
+                for (k, v) in pairs {
+                    qp.append_pair(&k, &v);
+                }
+            }
+        };
+        if let Some(listeners) = config.listeners.as_mut() {
+            for listener in listeners {
+                redact_url(listener);
+            }
+        }
+        if let Some(mapped) = config.mapped_listeners.as_mut() {
+            for listener in mapped {
+                redact_url(listener);
+            }
+        }
+        if let Some(peers) = config.peer.as_mut() {
+            for peer in peers {
+                redact_url(&mut peer.uri);
+            }
+        }
     }
 
     pub fn new_from_str(config_str: &str) -> Result<Self, anyhow::Error> {

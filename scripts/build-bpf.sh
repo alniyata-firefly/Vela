@@ -22,4 +22,8 @@ fi
     -c "${BPF_DIR}/vela_tc_relay.bpf.c" \
     -o "${BPF_DIR}/vela_tc_relay.bpfel.o"
 
+"${CLANG}" -O2 -target bpfel -mcpu=v2 "${EXTRA_INC[@]}" \
+    -c "${BPF_DIR}/vela_tc_nat.bpf.c" \
+    -o "${BPF_DIR}/vela_tc_nat.bpfel.o"
+
 ls -lh "${BPF_DIR}"/*.bpfel.o

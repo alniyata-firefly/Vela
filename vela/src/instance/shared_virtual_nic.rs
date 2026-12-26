@@ -384,9 +384,15 @@ impl SharedVirtualNic {
 
         // AsyncDevice registers with the current I/O driver when it is created,
         // so moving only the dispatcher would still tie it to the first member.
-        let tunnel = self.nic.lock().await.create_dev().await?;
-        let dispatcher = SharedVirtualNicDispatcher::start(
+        let (tunnel, extra_streams) = {
+            let mut nic = self.nic.lock().await;
+            let tunnel = nic.create_dev().await?;
+            let extra_streams = nic.take_extra_streams();
+            (tunnel, extra_streams)
+        };
+        let dispatcher = SharedVirtualNicDispatcher::start_with_extra_streams(
             tunnel,
+            extra_streams,
             self.member_tunnel_table.clone(),
             self.valid.clone(),
             self.ipv4_addresses.clone(),

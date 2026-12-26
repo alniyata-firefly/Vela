@@ -46,9 +46,15 @@ pub(crate) fn parse_flow_hash(packet: &ZCPacket) -> Option<FlowHash> {
 }
 
 fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
-    let parsed = parse_ip_packet(packet.payload())?;
-    // 跳过所有分片报文（含携带端口的首片）。
-    if parsed.is_fragment || !parsed.has_valid_length {
+    let raw = packet.payload();
+    let ip_bytes = if packet.is_vnet_gso() {
+        raw.get(super::vnet::VIRTIO_NET_HDR_LEN..)?
+    } else {
+        raw
+    };
+    let parsed = parse_ip_packet(ip_bytes)?;
+    // 跳过所有分片报文（含携带端口的首片）；GSO 大包允许总长字段为 0（IPv6 jumbogram）。
+    if parsed.is_fragment || (!parsed.has_valid_length && !packet.is_vnet_gso()) {
         return None;
     }
     let (src_port, dst_port) = parse_transport_ports(parsed.protocol, parsed.transport_payload)?;

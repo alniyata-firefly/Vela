@@ -10,9 +10,9 @@
 //!   policy (`disable_relay_data`, `instance_recv_bps_limit`).
 
 #[cfg(all(target_os = "linux", not(mobile), target_endian = "little"))]
-mod loader;
+pub(super) mod loader;
 #[cfg(all(target_os = "linux", not(mobile), target_endian = "little"))]
-mod netlink;
+pub(super) mod netlink;
 
 #[cfg(not(all(target_os = "linux", not(mobile), target_endian = "little")))]
 use std::sync::Arc;
@@ -227,12 +227,17 @@ mod linux_impl {
         }
     }
 
-    fn collect_udp_listen_ports(
+    pub(super) fn collect_udp_listen_ports(
         global_ctx: &ArcGlobalCtx,
         extra_ports: &BTreeSet<u16>,
     ) -> Vec<u16> {
         let mut ports = extra_ports.clone();
-        for url in global_ctx.config.get_listener_uris() {
+        for url in global_ctx
+            .config
+            .get_listener_uris()
+            .into_iter()
+            .chain(global_ctx.config.get_mapped_listeners())
+        {
             if url.scheme().eq_ignore_ascii_case("udp")
                 && let Some(port) = url.port()
                 && port > 0
@@ -514,7 +519,34 @@ mod linux_impl {
         }
 
         let ifaces = resolve_target_interfaces(&global_ctx).await;
-        let udp_ports = collect_udp_listen_ports(&global_ctx, &dynamic_udp_ports);
+        let mut udp_ports = collect_udp_listen_ports(&global_ctx, &dynamic_udp_ports);
+        // If configured with ephemeral port-0 UDP listeners, wait briefly for ListenerAdded.
+        if !ifaces.is_empty() && udp_ports.is_empty() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while udp_ports.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(remaining) => break,
+                    ev = events.recv() => {
+                        match ev {
+                            Ok(GlobalCtxEvent::ListenerAdded(url))
+                                if url.scheme().eq_ignore_ascii_case("udp")
+                                    && url.port().is_some_and(|p| p > 0) =>
+                            {
+                                dynamic_udp_ports.insert(url.port().unwrap());
+                                udp_ports = collect_udp_listen_ports(&global_ctx, &dynamic_udp_ports);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         if ifaces.is_empty() || udp_ports.is_empty() {
             tracing::info!(
                 ifaces = ifaces.len(),
@@ -551,7 +583,7 @@ mod linux_impl {
             );
             inner.lock().await.attached = Some(attached);
         } else {
-            tracing::info!(
+            tracing::warn!(
                 accel_tier = ActiveTier::Userspace.as_str(),
                 fallback_reason = fallback_reason.as_deref().unwrap_or("unknown"),
                 ifaces = ?iface_names,
@@ -733,5 +765,24 @@ mod tests {
         assert_eq!(BpfRelayMode::parse("off"), BpfRelayMode::Off);
         assert_eq!(BpfRelayMode::parse("userspace"), BpfRelayMode::Off);
         assert_eq!(BpfRelayMode::parse("unknown_value"), BpfRelayMode::Auto);
+    }
+
+    #[cfg(all(target_os = "linux", not(mobile), target_endian = "little"))]
+    #[test]
+    fn collects_shared_gateway_mapped_udp_ports() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use crate::common::config::{ConfigLoader, TomlConfigLoader};
+
+        let cfg = TomlConfigLoader::default();
+        cfg.set_listeners(Vec::new());
+        cfg.set_mapped_listeners(Some(vec![
+            "udp://198.51.100.1:22020".parse().unwrap(),
+            "udp://[2001:db8::1]:22020".parse().unwrap(),
+            "tcp://198.51.100.1:22020".parse().unwrap(),
+        ]));
+        let ctx = Arc::new(crate::common::global_ctx::GlobalCtx::new(cfg));
+        let ports = super::linux_impl::collect_udp_listen_ports(&ctx, &BTreeSet::new());
+        assert_eq!(ports, vec![22020]);
     }
 }

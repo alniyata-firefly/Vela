@@ -494,7 +494,9 @@ struct NicPacketProcessor {
 impl PeerPacketFilter for NicPacketProcessor {
     async fn try_process_packet_from_peer(&self, mut packet: ZCPacket) -> PeerPacketFilterResult {
         let hdr = packet.peer_manager_header().unwrap();
-        if hdr.packet_type == PacketType::Data as u8 && !hdr.is_not_send_to_tun() {
+        let is_data = hdr.packet_type == PacketType::Data as u8;
+        let is_data_vnet = hdr.packet_type == PacketType::DataVnet as u8;
+        if (is_data || is_data_vnet) && !hdr.is_not_send_to_tun() {
             if hdr.is_encrypted() || hdr.is_compressed() {
                 tracing::warn!(
                     from_peer_id = hdr.from_peer_id.get(),
@@ -505,12 +507,14 @@ impl PeerPacketFilter for NicPacketProcessor {
                 );
                 return PeerPacketFilterResult::Consumed;
             }
-            // 对远端入站的 TCP SYN/SYN-ACK 同步执行 MSS 钳制，兼容尚未升级的旧节点。
-            let from_peer_id = hdr.from_peer_id.get();
-            if let Some(resolver) = self.path_mtu_resolver.as_ref()
-                && let Some(path_mtu) = resolver.resolve_for_peer(from_peer_id).await
-            {
-                crate::packet::mtu::clamp_tcp_mss(packet.mut_payload(), path_mtu);
+            if is_data {
+                // 对远端入站的 TCP SYN/SYN-ACK 同步执行 MSS 钳制，兼容尚未升级的旧节点。
+                let from_peer_id = hdr.from_peer_id.get();
+                if let Some(resolver) = self.path_mtu_resolver.as_ref()
+                    && let Some(path_mtu) = resolver.resolve_for_peer(from_peer_id).await
+                {
+                    crate::packet::mtu::clamp_tcp_mss(packet.mut_payload(), path_mtu);
+                }
             }
             tracing::trace!(?packet, "send packet to nic channel");
             if let Err(error) = self
@@ -2795,76 +2799,204 @@ impl PeerOutboundPacketRouter {
             .collect()
     }
 
-    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
-        let mut is_exit_node = false;
-        let mut dst_peers = vec![];
-        if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
-            dst_peers.extend(Self::select_ipv4_broadcast_peers(
-                &self.peers.list_route_infos().await,
-                self.my_peer_id,
-            ));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
-            dst_peers.push(peer_id);
-        } else if !self
-            .context
-            .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
-        {
-            for exit_node in self.exit_nodes.read().await.iter() {
-                let IpAddr::V4(exit_node) = exit_node else {
-                    continue;
-                };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
+    async fn resolve_msg_dst_peer(&self, ip_addr: IpAddr) -> DstPeerLookup {
+        match ip_addr {
+            IpAddr::V4(ipv4_addr) => {
+                if self.is_all_peers_broadcast_ipv4(&ipv4_addr) {
+                    let peers = Self::select_ipv4_broadcast_peers(
+                        &self.peers.list_route_infos().await,
+                        self.my_peer_id,
+                    );
+                    if peers.is_empty() {
+                        return DstPeerLookup::None;
+                    }
+                    return DstPeerLookup::Broadcast {
+                        peers,
+                        is_exit_node: false,
+                    };
                 }
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(&ipv4_addr).await {
+                    return DstPeerLookup::Unicast {
+                        peer_id,
+                        is_exit_node: false,
+                    };
+                }
+                if !self.context.is_ip_in_same_network(&ip_addr) {
+                    for exit_node in self.exit_nodes.read().await.iter() {
+                        let IpAddr::V4(exit_node) = exit_node else {
+                            continue;
+                        };
+                        if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
+                            return DstPeerLookup::Unicast {
+                                peer_id,
+                                is_exit_node: true,
+                            };
+                        }
+                    }
+                    if self.host_routing.local_exit_node_fallback {
+                        tracing::trace!(
+                            %ipv4_addr,
+                            "no peer route for external IPv4; use local exit-node fallback"
+                        );
+                        return DstPeerLookup::Unicast {
+                            peer_id: self.my_peer_id,
+                            is_exit_node: true,
+                        };
+                    }
+                }
+                DstPeerLookup::None
+            }
+            IpAddr::V6(ipv6_addr) => {
+                if self.is_all_peers_broadcast_ipv6(&ipv6_addr) {
+                    let peers: Vec<PeerId> = self
+                        .peers
+                        .list_routes()
+                        .await
+                        .iter()
+                        .map(|x| *x.key())
+                        .collect();
+                    if peers.is_empty() {
+                        return DstPeerLookup::None;
+                    }
+                    return DstPeerLookup::Broadcast {
+                        peers,
+                        is_exit_node: false,
+                    };
+                }
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(&ipv6_addr).await {
+                    return DstPeerLookup::Unicast {
+                        peer_id,
+                        is_exit_node: false,
+                    };
+                }
+                if !ipv6_addr.is_unicast_link_local() {
+                    if let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await {
+                        return DstPeerLookup::Unicast {
+                            peer_id,
+                            is_exit_node: false,
+                        };
+                    }
+                    // 绝不将链路本地地址路由至出口节点。
+                    for exit_node in self.exit_nodes.read().await.iter() {
+                        let IpAddr::V6(exit_node) = exit_node else {
+                            continue;
+                        };
+                        if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
+                            return DstPeerLookup::Unicast {
+                                peer_id,
+                                is_exit_node: true,
+                            };
+                        }
+                    }
+                }
+                DstPeerLookup::None
             }
         }
-        if self.host_routing.local_exit_node_fallback
-            && dst_peers.is_empty()
-            && !self
-                .context
-                .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
-        {
-            tracing::trace!(
-                %ipv4_addr,
-                "no peer route for external IPv4; use local exit-node fallback"
-            );
-            dst_peers.push(self.my_peer_id);
-            is_exit_node = true;
-        }
-        (dst_peers, is_exit_node)
+    }
+
+    pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+        self.resolve_msg_dst_peer(IpAddr::V4(*ipv4_addr))
+            .await
+            .into_vec()
     }
 
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
-        let mut is_exit_node = false;
-        let mut dst_peers = vec![];
-        if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
-            dst_peers.extend(self.peers.list_routes().await.iter().map(|x| *x.key()));
-        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(ipv6_addr).await {
-            dst_peers.push(peer_id);
-        } else if !ipv6_addr.is_unicast_link_local()
-            && let Some(peer_id) = self.route.get_public_ipv6_gateway_peer_id().await
-        {
-            dst_peers.push(peer_id);
-        } else if !ipv6_addr.is_unicast_link_local() {
-            // 绝不将链路本地地址路由至出口节点。
-            for exit_node in self.exit_nodes.read().await.iter() {
-                let IpAddr::V6(exit_node) = exit_node else {
-                    continue;
-                };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
-                }
-            }
-        }
-
-        (dst_peers, is_exit_node)
+        self.resolve_msg_dst_peer(IpAddr::V6(*ipv6_addr))
+            .await
+            .into_vec()
     }
 
     pub async fn send_msg_by_ip(
+        &self,
+        mut msg: ZCPacket,
+        ip_addr: IpAddr,
+        not_send_to_self: bool,
+    ) -> Result<(), Error> {
+        if msg.is_vnet_gso() {
+            let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
+            let lookup = self.resolve_msg_dst_peer(ip_addr).await;
+            if matches!(lookup, DstPeerLookup::None) {
+                tracing::trace!("no peer id for vnet ip: {}", ip_addr);
+                return Ok(());
+            }
+
+            // End-to-end 64 KiB Tunnel-GSO fast path: zero alloc, zero split, zero copy.
+            if let DstPeerLookup::Unicast {
+                peer_id: dst_peer_id,
+                is_exit_node,
+            } = lookup
+                && dst_peer_id != self.my_peer_id
+                && !filters_registered
+                && !self.acl_filter.is_enabled()
+                && self.data_compress_algo == CompressorAlgo::None
+                && self.peers.peer_supports_tunnel_gso(dst_peer_id)
+            {
+                let packet_policy = self.context.packet_policy();
+                self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+                self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+                msg.fill_peer_manager_hdr(
+                    self.my_peer_id,
+                    dst_peer_id,
+                    PacketType::DataVnet as u8,
+                );
+                msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+
+                self.counters
+                    .compress_tx_bytes_before
+                    .add(msg.buf_len() as u64);
+                if !self.is_secure_mode_enabled {
+                    self.encryptor
+                        .encrypt(&mut msg)
+                        .with_context(|| "encrypt failed")?;
+                }
+                self.counters
+                    .compress_tx_bytes_after
+                    .add(msg.buf_len() as u64);
+
+                msg.mut_peer_manager_header()
+                    .unwrap()
+                    .set_latency_first(packet_policy.latency_first)
+                    .set_exit_node(is_exit_node);
+
+                self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+                self.counters.self_tx_packets.inc();
+
+                return send_msg_internal(
+                    self.peers.as_ref(),
+                    &self.foreign_network_client,
+                    &self.relay_peer_map,
+                    Some(&self.traffic_metrics),
+                    msg,
+                    dst_peer_id,
+                    packet_policy.p2p_only,
+                )
+                .await;
+            }
+
+            // Transparent fallback for non-GSO/UDP/old/ACL/compressed peers: segment into MTU Data packets.
+            let mut segments = std::collections::VecDeque::new();
+            crate::packet::vnet::split_vnet_packet(msg.payload(), &mut segments);
+            let mut last_err = None;
+            for seg in segments {
+                if let Err(err) = self
+                    .send_single_msg_by_ip(seg, ip_addr, not_send_to_self)
+                    .await
+                {
+                    last_err = Some(err);
+                }
+            }
+            return match last_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        }
+
+        self.send_single_msg_by_ip(msg, ip_addr, not_send_to_self)
+            .await
+    }
+
+    async fn send_single_msg_by_ip(
         &self,
         mut msg: ZCPacket,
         mut ip_addr: IpAddr,
@@ -2912,142 +3044,256 @@ impl PeerOutboundPacketRouter {
             .await;
         }
 
-        let (dst_peers, is_exit_node) = match ip_addr {
-            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(&ipv4_addr).await,
-            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(&ipv6_addr).await,
-        };
-
-        if dst_peers.is_empty() {
-            tracing::info!("no peer id for ip: {}", ip_addr);
-            return Ok(());
-        }
-
-        // 单播流向远端节点前执行路径 MTU 适配：对 TCP SYN/SYN-ACK 钳制 MSS，
-        // 对超过路径 MTU 的 IPv4(DF=1) 或 IPv6 报文主动向本地 TUN 回发 ICMP Too Big。
-        if dst_peers.len() == 1
-            && let Some(path_mtu) = resolve_peer_path_mtu(
-                self.my_peer_id,
-                self.peers.as_ref(),
-                self.context.as_ref(),
-                dst_peers[0],
-            )
-            .await
-        {
-            crate::packet::mtu::clamp_tcp_mss(msg.mut_payload(), path_mtu);
-
-            if let Some(icmp_too_big) =
-                crate::packet::mtu::build_icmp_too_big(msg.payload(), path_mtu)
-            {
-                tracing::debug!(
-                    dst_peer_id = dst_peers[0],
-                    packet_len = msg.payload_len(),
-                    path_mtu,
-                    "sending ICMP Packet Too Big for oversized outbound packet"
-                );
-                if let Err(error) = self
-                    .nic_channel
-                    .try_send(HostPacket::copy_from_payload(&icmp_too_big))
+        let lookup = self.resolve_msg_dst_peer(ip_addr).await;
+        match lookup {
+            DstPeerLookup::None => {
+                tracing::info!("no peer id for ip: {}", ip_addr);
+                Ok(())
+            }
+            DstPeerLookup::Unicast {
+                peer_id,
+                is_exit_node,
+            } => {
+                // 单播流向远端节点前执行路径 MTU 适配：对 TCP SYN/SYN-ACK 钳制 MSS，
+                // 对超过路径 MTU 的 IPv4(DF=1) 或 IPv6 报文主动向本地 TUN 回发 ICMP Too Big。
+                if let Some(path_mtu) = resolve_peer_path_mtu(
+                    self.my_peer_id,
+                    self.peers.as_ref(),
+                    self.context.as_ref(),
+                    peer_id,
+                )
+                .await
                 {
-                    tracing::trace!(
-                        ?error,
-                        "dropping synthesized ICMP Packet Too Big because nic channel is full"
-                    );
+                    crate::packet::mtu::clamp_tcp_mss(msg.mut_payload(), path_mtu);
+
+                    if let Some(icmp_too_big) =
+                        crate::packet::mtu::build_icmp_too_big(msg.payload(), path_mtu)
+                    {
+                        tracing::debug!(
+                            dst_peer_id = peer_id,
+                            packet_len = msg.payload_len(),
+                            path_mtu,
+                            "sending ICMP Packet Too Big for oversized outbound packet"
+                        );
+                        if let Err(error) = self
+                            .nic_channel
+                            .try_send(HostPacket::copy_from_payload(&icmp_too_big))
+                        {
+                            tracing::trace!(
+                                ?error,
+                                "dropping synthesized ICMP Packet Too Big because nic channel is full"
+                            );
+                        }
+                        return Ok(());
+                    }
                 }
-                return Ok(());
+
+                self.counters
+                    .compress_tx_bytes_before
+                    .add(msg.buf_len() as u64);
+
+                let header_comp_peer = self
+                    .peers
+                    .peer_supports_header_comp(peer_id)
+                    .then_some(peer_id);
+
+                try_compress_and_encrypt(
+                    self.data_compress_algo,
+                    &self.encryptor,
+                    &mut msg,
+                    self.is_secure_mode_enabled,
+                    header_comp_peer,
+                )
+                .await?;
+
+                self.counters
+                    .compress_tx_bytes_after
+                    .add(msg.buf_len() as u64);
+
+                self.mark_recent_traffic_with_policy(peer_id, packet_policy);
+                self.check_p2p_only_before_send(peer_id, packet_policy)?;
+
+                let hdr = msg.mut_peer_manager_header().unwrap();
+                hdr.set_latency_first(packet_policy.latency_first)
+                    .set_exit_node(is_exit_node);
+                hdr.to_peer_id.set(peer_id);
+
+                if !self.host_routing.local_exit_node_fallback
+                    && not_send_to_self
+                    && peer_id == self.my_peer_id
+                    && !self.context.is_ip_local_virtual_ip(&ip_addr)
+                {
+                    // 代理触发的自投递若目标非本节点虚拟 IP，需保留防环路标记避免再次写回 TUN 或重复代理。
+                    hdr.set_not_send_to_tun(true);
+                    hdr.set_no_proxy(true);
+                }
+
+                self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+                self.counters.self_tx_packets.inc();
+
+                send_msg_internal(
+                    self.peers.as_ref(),
+                    &self.foreign_network_client,
+                    &self.relay_peer_map,
+                    Some(&self.traffic_metrics),
+                    msg,
+                    peer_id,
+                    packet_policy.p2p_only,
+                )
+                .await
+            }
+            DstPeerLookup::Broadcast {
+                peers: dst_peers,
+                is_exit_node,
+            } => {
+                if dst_peers.len() == 1
+                    && let Some(path_mtu) = resolve_peer_path_mtu(
+                        self.my_peer_id,
+                        self.peers.as_ref(),
+                        self.context.as_ref(),
+                        dst_peers[0],
+                    )
+                    .await
+                {
+                    crate::packet::mtu::clamp_tcp_mss(msg.mut_payload(), path_mtu);
+
+                    if let Some(icmp_too_big) =
+                        crate::packet::mtu::build_icmp_too_big(msg.payload(), path_mtu)
+                    {
+                        tracing::debug!(
+                            dst_peer_id = dst_peers[0],
+                            packet_len = msg.payload_len(),
+                            path_mtu,
+                            "sending ICMP Packet Too Big for oversized outbound packet"
+                        );
+                        if let Err(error) = self
+                            .nic_channel
+                            .try_send(HostPacket::copy_from_payload(&icmp_too_big))
+                        {
+                            tracing::trace!(
+                                ?error,
+                                "dropping synthesized ICMP Packet Too Big because nic channel is full"
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+
+                self.counters
+                    .compress_tx_bytes_before
+                    .add(msg.buf_len() as u64);
+
+                let header_comp_peer = (dst_peers.len() == 1
+                    && self.peers.peer_supports_header_comp(dst_peers[0]))
+                .then_some(dst_peers[0]);
+
+                try_compress_and_encrypt(
+                    self.data_compress_algo,
+                    &self.encryptor,
+                    &mut msg,
+                    self.is_secure_mode_enabled,
+                    header_comp_peer,
+                )
+                .await?;
+
+                self.counters
+                    .compress_tx_bytes_after
+                    .add(msg.buf_len() as u64);
+
+                msg.mut_peer_manager_header()
+                    .unwrap()
+                    .set_latency_first(packet_policy.latency_first)
+                    .set_exit_node(is_exit_node);
+
+                let mut errs: Vec<Error> = vec![];
+                let mut msg = Some(msg);
+                let total_dst_peers = dst_peers.len();
+                let should_mark_recent_traffic =
+                    should_mark_recent_traffic_for_fanout(total_dst_peers);
+                for (i, peer_id) in dst_peers.iter().enumerate() {
+                    if should_mark_recent_traffic {
+                        self.mark_recent_traffic_with_policy(*peer_id, packet_policy);
+                    }
+                    if let Err(e) = self.check_p2p_only_before_send(*peer_id, packet_policy) {
+                        errs.push(e);
+                        continue;
+                    }
+
+                    let mut msg = if i == total_dst_peers - 1 {
+                        msg.take().unwrap()
+                    } else {
+                        msg.clone().unwrap()
+                    };
+
+                    let hdr = msg.mut_peer_manager_header().unwrap();
+                    hdr.to_peer_id.set(*peer_id);
+
+                    if !self.host_routing.local_exit_node_fallback
+                        && not_send_to_self
+                        && *peer_id == self.my_peer_id
+                        && !self.context.is_ip_local_virtual_ip(&ip_addr)
+                    {
+                        hdr.set_not_send_to_tun(true);
+                        hdr.set_no_proxy(true);
+                    }
+
+                    self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+                    self.counters.self_tx_packets.inc();
+
+                    if let Err(e) = send_msg_internal(
+                        self.peers.as_ref(),
+                        &self.foreign_network_client,
+                        &self.relay_peer_map,
+                        Some(&self.traffic_metrics),
+                        msg,
+                        *peer_id,
+                        packet_policy.p2p_only,
+                    )
+                    .await
+                    {
+                        errs.push(e);
+                    }
+                }
+
+                tracing::trace!(?dst_peers, "do send_msg in peer manager done");
+
+                if errs.is_empty() {
+                    Ok(())
+                } else {
+                    tracing::error!(?errs, "send_msg has error");
+                    if errs
+                        .iter()
+                        .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
+                    {
+                        // 保持队列拥塞错误与致命发送失败可区分（含广播扇出命中多个满队列的场景）。
+                        Err(TunnelError::BufferFull.into())
+                    } else {
+                        Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
+                    }
+                }
             }
         }
+    }
+}
 
-        self.counters
-            .compress_tx_bytes_before
-            .add(msg.buf_len() as u64);
+enum DstPeerLookup {
+    None,
+    Unicast { peer_id: PeerId, is_exit_node: bool },
+    Broadcast { peers: Vec<PeerId>, is_exit_node: bool },
+}
 
-        let header_comp_peer = (dst_peers.len() == 1
-            && self.peers.peer_supports_header_comp(dst_peers[0]))
-        .then_some(dst_peers[0]);
-
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-            header_comp_peer,
-        )
-        .await?;
-
-        self.counters
-            .compress_tx_bytes_after
-            .add(msg.buf_len() as u64);
-
-        msg.mut_peer_manager_header()
-            .unwrap()
-            .set_latency_first(packet_policy.latency_first)
-            .set_exit_node(is_exit_node);
-
-        let mut errs: Vec<Error> = vec![];
-        let mut msg = Some(msg);
-        let total_dst_peers = dst_peers.len();
-        let should_mark_recent_traffic = should_mark_recent_traffic_for_fanout(total_dst_peers);
-        for (i, peer_id) in dst_peers.iter().enumerate() {
-            if should_mark_recent_traffic {
-                self.mark_recent_traffic_with_policy(*peer_id, packet_policy);
-            }
-            if let Err(e) = self.check_p2p_only_before_send(*peer_id, packet_policy) {
-                errs.push(e);
-                continue;
-            }
-
-            let mut msg = if i == total_dst_peers - 1 {
-                msg.take().unwrap()
-            } else {
-                msg.clone().unwrap()
-            };
-
-            let hdr = msg.mut_peer_manager_header().unwrap();
-            hdr.to_peer_id.set(*peer_id);
-
-            if !self.host_routing.local_exit_node_fallback
-                && not_send_to_self
-                && *peer_id == self.my_peer_id
-                && !self.context.is_ip_local_virtual_ip(&ip_addr)
-            {
-                // 代理触发的自投递若目标非本节点虚拟 IP，需保留防环路标记避免再次写回 TUN 或重复代理。
-                hdr.set_not_send_to_tun(true);
-                hdr.set_no_proxy(true);
-            }
-
-            self.counters.self_tx_bytes.add(msg.buf_len() as u64);
-            self.counters.self_tx_packets.inc();
-
-            if let Err(e) = send_msg_internal(
-                self.peers.as_ref(),
-                &self.foreign_network_client,
-                &self.relay_peer_map,
-                Some(&self.traffic_metrics),
-                msg,
-                *peer_id,
-                packet_policy.p2p_only,
-            )
-            .await
-            {
-                errs.push(e);
-            }
-        }
-
-        tracing::trace!(?dst_peers, "do send_msg in peer manager done");
-
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            tracing::error!(?errs, "send_msg has error");
-            if errs
-                .iter()
-                .all(|error| matches!(error, Error::Tunnel(TunnelError::BufferFull)))
-            {
-                // 保持队列拥塞错误与致命发送失败可区分（含广播扇出命中多个满队列的场景）。
-                Err(TunnelError::BufferFull.into())
-            } else {
-                Err(anyhow::anyhow!("send_msg has error: {:?}", errs).into())
-            }
+impl DstPeerLookup {
+    fn into_vec(self) -> (Vec<PeerId>, bool) {
+        match self {
+            Self::None => (Vec::new(), false),
+            Self::Unicast {
+                peer_id,
+                is_exit_node,
+            } => (vec![peer_id], is_exit_node),
+            Self::Broadcast {
+                peers,
+                is_exit_node,
+            } => (peers, is_exit_node),
         }
     }
 }

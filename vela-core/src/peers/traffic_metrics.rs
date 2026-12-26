@@ -195,6 +195,7 @@ pub enum TrafficKind {
 
 pub fn traffic_kind(packet_type: u8) -> TrafficKind {
     if packet_type == PacketType::Data as u8
+        || packet_type == PacketType::DataVnet as u8
         || packet_type == PacketType::KcpSrc as u8
         || packet_type == PacketType::KcpDst as u8
         || packet_type == PacketType::QuicSrc as u8

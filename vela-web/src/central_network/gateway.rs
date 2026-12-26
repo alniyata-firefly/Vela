@@ -53,7 +53,7 @@ enum ListenerTransportFamily {
 fn listener_transport_family(scheme: &str) -> Option<ListenerTransportFamily> {
     match scheme {
         "udp" | "quic" | "wg" => Some(ListenerTransportFamily::Udp),
-        "tcp" | "ws" | "wss" | "faketcp" => Some(ListenerTransportFamily::Tcp),
+        "tcp" | "ws" | "wss" | "reality" | "faketcp" => Some(ListenerTransportFamily::Tcp),
         _ => None,
     }
 }

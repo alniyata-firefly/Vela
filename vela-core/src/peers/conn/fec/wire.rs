@@ -243,7 +243,8 @@ mod tests {
             | PacketType::RelayHandshake
             | PacketType::RelayHandshakeAck
             | PacketType::DataWithKcpSrcModified
-            | PacketType::DataWithQuicSrcModified => assert!((kind as u8) < SOURCE),
+            | PacketType::DataWithQuicSrcModified
+            | PacketType::DataVnet => assert!((kind as u8) < SOURCE),
         };
         for kind in [
             PacketType::Invalid,
@@ -268,6 +269,7 @@ mod tests {
             PacketType::RelayHandshakeAck,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataVnet,
         ] {
             check(kind);
         }
@@ -334,6 +336,7 @@ mod tests {
             PacketType::Ping,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::DataVnet,
         ] {
             control.mut_peer_manager_header().unwrap().packet_type = kind as u8;
             assert!(parse_source(&wrap_source(0, &control), 1400).is_none());

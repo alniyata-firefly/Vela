@@ -118,7 +118,8 @@ impl CoreEventSink for GlobalCtx {
                 format!("error: {error}, retry listen later..."),
             ),
             CoreEvent::ListenerAcceptedSocketHandleFailed { url, error } => {
-                tracing::error!(%url, %error, "accepted socket handler failed");
+                let safe_url = vela_core::connectivity::manual::redacted_endpoint_url(&url);
+                tracing::error!(url = %safe_url, %error, "accepted socket handler failed");
                 return;
             }
             CoreEvent::TunnelAccepted {

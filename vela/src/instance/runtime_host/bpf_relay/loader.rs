@@ -30,15 +30,16 @@ const BPF_PROG_LOAD: libc::c_long = 5;
 
 /* Linux UAPI bpf_map_type */
 const BPF_MAP_TYPE_HASH: u32 = 1;
-const BPF_MAP_TYPE_ARRAY: u32 = 2;
-const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_ARRAY: u32 = 2;
+pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_MAP_TYPE_DEVMAP: u32 = 14;
 
 /* Linux UAPI bpf_prog_type */
-pub(crate) const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+pub(in crate::instance::runtime_host) const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
 pub(crate) const BPF_PROG_TYPE_XDP: u32 = 6;
 
-const BPF_PSEUDO_MAP_FD: u8 = 1;
+pub(in crate::instance::runtime_host) const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_ANY: u64 = 0;
 
 /* ELF64 constants */
@@ -168,7 +169,7 @@ fn sys_bpf(cmd: libc::c_long, attr: &BpfAttrBuf, size: usize) -> io::Result<libc
     }
 }
 
-fn bpf_map_create(
+pub(in crate::instance::runtime_host) fn bpf_map_create(
     map_type: u32,
     key_size: u32,
     value_size: u32,
@@ -230,11 +231,29 @@ pub(crate) fn bpf_map_lookup_percpu_stats(
     Ok(total)
 }
 
-fn bpf_prog_load(prog_type: u32, insns: &[u8], prog_name: &str) -> Result<OwnedFd> {
+pub(in crate::instance::runtime_host) fn bpf_map_lookup_percpu_elem<T: Clone + Default>(
+    map_fd: &OwnedFd,
+    possible_cpus: usize,
+) -> io::Result<Vec<T>> {
+    let mut percpu = vec![T::default(); possible_cpus.max(1)];
+    let key: u32 = 0;
+    let mut attr = BpfAttrBuf::zeroed();
+    attr.put_u32(0, map_fd.as_raw_fd() as u32);
+    attr.put_u64(8, (&key as *const u32) as usize as u64);
+    attr.put_u64(16, percpu.as_mut_ptr() as usize as u64);
+    sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, 24)?;
+    Ok(percpu)
+}
+
+pub(in crate::instance::runtime_host) fn bpf_prog_load_with_license(
+    prog_type: u32,
+    insns: &[u8],
+    prog_name: &str,
+    license: &[u8],
+) -> Result<OwnedFd> {
     if insns.is_empty() || insns.len() % 8 != 0 {
         bail!("invalid eBPF instruction buffer length: {}", insns.len());
     }
-    let license = b"Apache-2.0\0";
     let insn_cnt = (insns.len() / 8) as u32;
 
     let mut attr = BpfAttrBuf::zeroed();
@@ -285,6 +304,10 @@ fn bpf_prog_load(prog_type: u32, insns: &[u8], prog_name: &str) -> Result<OwnedF
             }
         }
     }
+}
+
+fn bpf_prog_load(prog_type: u32, insns: &[u8], prog_name: &str) -> Result<OwnedFd> {
+    bpf_prog_load_with_license(prog_type, insns, prog_name, b"Apache-2.0\0")
 }
 
 /// Loaded BPF relay program and its kernel map FDs (automatically closed on `Drop`).

@@ -23,6 +23,9 @@ pub(crate) mod public_ipv6_provider;
 #[cfg(feature = "tun")]
 pub mod shared_virtual_nic;
 
+#[cfg(all(target_os = "linux", not(mobile), feature = "tun"))]
+pub(crate) mod tun_vnet;
+
 #[cfg(feature = "tun")]
 pub mod virtual_nic;
 
