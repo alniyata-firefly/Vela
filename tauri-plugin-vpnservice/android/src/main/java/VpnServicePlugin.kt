@@ -31,6 +31,7 @@ class StartVpnArgs {
     var ipv4Addr: String? = null
     var ipv4Addrs: Array<String> = emptyArray()
     var routes: Array<String> = emptyArray()
+    var excludedRoutes: Array<String> = emptyArray()
     var dns: String? = null
     var disallowedApplications: Array<String> = emptyArray()
     var mtu: Int? = null
@@ -153,6 +154,7 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 intent.putExtra(TauriVpnService.IPV4_ADDR, args.ipv4Addr)
                 intent.putExtra(TauriVpnService.IPV4_ADDRS, args.ipv4Addrs)
                 intent.putExtra(TauriVpnService.ROUTES, args.routes)
+                intent.putExtra(TauriVpnService.EXCLUDED_ROUTES, args.excludedRoutes)
                 intent.putExtra(TauriVpnService.DNS, args.dns)
                 intent.putExtra(TauriVpnService.DISALLOWED_APPLICATIONS, args.disallowedApplications)
                 intent.putExtra(TauriVpnService.MTU, args.mtu)

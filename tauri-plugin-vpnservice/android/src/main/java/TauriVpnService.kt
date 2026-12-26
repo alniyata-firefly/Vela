@@ -33,6 +33,7 @@ class TauriVpnService : VpnService() {
         const val IPV4_ADDR = "IPV4_ADDR"
         const val IPV4_ADDRS = "IPV4_ADDRS"
         const val ROUTES = "ROUTES"
+        const val EXCLUDED_ROUTES = "EXCLUDED_ROUTES"
         const val DNS = "DNS"
         const val DISALLOWED_APPLICATIONS = "DISALLOWED_APPLICATIONS"
         const val MTU = "MTU"
@@ -343,6 +344,7 @@ class TauriVpnService : VpnService() {
         val ipv4Addrs = getIpv4Addrs(args)
         val dns: String? = args?.getString(DNS)
         val routes = args?.getStringArray(ROUTES) ?: emptyArray()
+        val excludedRoutes = args?.getStringArray(EXCLUDED_ROUTES) ?: emptyArray()
         val disallowedApplications = args?.getStringArray(DISALLOWED_APPLICATIONS) ?: emptyArray()
 
         println("vpn create vpn interface. mtu: $mtu, ipv4Addrs: ${java.util.Arrays.toString(ipv4Addrs)}, dns:" +
@@ -363,6 +365,18 @@ class TauriVpnService : VpnService() {
             val ipParts = route.split("/")
             if (ipParts.size != 2) throw IllegalArgumentException("Invalid route cidr string")
             builder.addRoute(ipParts[0], ipParts[1].toInt())
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            for (excluded in excludedRoutes) {
+                val ipParts = excluded.split("/")
+                if (ipParts.size != 2) continue
+                try {
+                    val addr = InetAddress.getByName(ipParts[0])
+                    builder.excludeRoute(android.net.IpPrefix(addr, ipParts[1].toInt()))
+                } catch (_: Exception) {
+                    android.util.Log.w("EasyTierVpn", "Skipping invalid excluded route: $excluded")
+                }
+            }
         }
         
         // 实际安装的 applicationId 可能与 Kotlin 命名空间不同（如独立签名包），始终按运行时 packageName 绕过自身隧道流量。

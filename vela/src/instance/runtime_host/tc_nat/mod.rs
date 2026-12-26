@@ -34,8 +34,9 @@ mod linux_impl {
         },
         instance::runtime_host::bpf_relay::{
             loader::{
-                BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY,
-                BPF_PROG_TYPE_SCHED_CLS, BPF_PSEUDO_MAP_FD, bpf_map_create,
+                BPF_F_NO_PREALLOC, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE,
+                BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY, BPF_PROG_TYPE_SCHED_CLS,
+                BPF_PSEUDO_MAP_FD, bpf_map_create, bpf_map_create_with_flags,
                 bpf_map_lookup_percpu_elem, bpf_map_update_elem, bpf_prog_load_with_license,
                 num_possible_cpus, parse_bpf_elf,
             },
@@ -49,6 +50,7 @@ mod linux_impl {
     const TC_NAT_PRIO: u16 = 49140;
     const TC_NAT_HANDLE: u32 = 1;
     const NAT_MAX_ENTRIES: u32 = 65536;
+    const BYPASS_MAX_ENTRIES: u32 = 16384;
     const NAT_PORT_MIN: u16 = 10000;
     const NAT_PORT_RANGE: u16 = 20000;
     const TC_NAT_MODE_EXIT: u8 = 1;
@@ -166,6 +168,20 @@ mod linux_impl {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LpmKeyV4 {
+        prefixlen: u32,
+        addr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LpmKeyV6 {
+        prefixlen: u32,
+        addr: [u32; 4],
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
     pub(crate) struct TcNatStats {
         pub egress_v4_pkts: u64,
@@ -180,6 +196,7 @@ mod linux_impl {
         pub alloc_fail_pkts: u64,
         pub icmp_err_pkts: u64,
         pub mss_clamped_pkts: u64,
+        pub direct_bypass_pkts: u64,
     }
 
     impl TcNatStats {
@@ -196,6 +213,7 @@ mod linux_impl {
             self.alloc_fail_pkts += other.alloc_fail_pkts;
             self.icmp_err_pkts += other.icmp_err_pkts;
             self.mss_clamped_pkts += other.mss_clamped_pkts;
+            self.direct_bypass_pkts += other.direct_bypass_pkts;
         }
     }
 
@@ -208,6 +226,8 @@ mod linux_impl {
         _nat4_ingress_fd: OwnedFd,
         _nat6_egress_fd: OwnedFd,
         _nat6_ingress_fd: OwnedFd,
+        direct_bypass_v4_fd: OwnedFd,
+        direct_bypass_v6_fd: OwnedFd,
         stats_map_fd: OwnedFd,
         possible_cpus: usize,
         tun_ifindex: i32,
@@ -215,6 +235,29 @@ mod linux_impl {
     }
 
     impl LoadedTcNat {
+        fn upsert_bypass_cidrs(&self, cidrs: &[String]) {
+            let one: u8 = 1;
+            for raw in cidrs {
+                match raw.trim().parse::<cidr::IpCidr>() {
+                    Ok(cidr::IpCidr::V4(c)) => {
+                        let key = LpmKeyV4 {
+                            prefixlen: u32::from(c.network_length()),
+                            addr: u32::from_ne_bytes(c.first_address().octets()),
+                        };
+                        let _ = bpf_map_update_elem(&self.direct_bypass_v4_fd, &key, &one);
+                    }
+                    Ok(cidr::IpCidr::V6(c)) => {
+                        let key = LpmKeyV6 {
+                            prefixlen: u32::from(c.network_length()),
+                            addr: ipv6_to_words(c.first_address()),
+                        };
+                        let _ = bpf_map_update_elem(&self.direct_bypass_v6_fd, &key, &one);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
         fn load_and_attach(mode: TcNatMode, cfg: TcNatCfg) -> Result<Self> {
             let cfg_map_fd = bpf_map_create(
                 BPF_MAP_TYPE_ARRAY,
@@ -270,6 +313,26 @@ mod linux_impl {
             )
             .context("create nat_stats_map")?;
 
+            let direct_bypass_v4_fd = bpf_map_create_with_flags(
+                BPF_MAP_TYPE_LPM_TRIE,
+                size_of::<LpmKeyV4>() as u32,
+                size_of::<u8>() as u32,
+                BYPASS_MAX_ENTRIES,
+                BPF_F_NO_PREALLOC,
+                "vela_byp_v4",
+            )
+            .context("create direct_bypass_v4")?;
+
+            let direct_bypass_v6_fd = bpf_map_create_with_flags(
+                BPF_MAP_TYPE_LPM_TRIE,
+                size_of::<LpmKeyV6>() as u32,
+                size_of::<u8>() as u32,
+                BYPASS_MAX_ENTRIES,
+                BPF_F_NO_PREALLOC,
+                "vela_byp_v6",
+            )
+            .context("create direct_bypass_v6")?;
+
             let mut map_fds: HashMap<&str, i32> = HashMap::new();
             map_fds.insert("nat_cfg_map", cfg_map_fd.as_raw_fd());
             map_fds.insert("nat4_egress_map", nat4_egress_fd.as_raw_fd());
@@ -277,6 +340,8 @@ mod linux_impl {
             map_fds.insert("nat6_egress_map", nat6_egress_fd.as_raw_fd());
             map_fds.insert("nat6_ingress_map", nat6_ingress_fd.as_raw_fd());
             map_fds.insert("nat_stats_map", stats_map_fd.as_raw_fd());
+            map_fds.insert("direct_bypass_v4", direct_bypass_v4_fd.as_raw_fd());
+            map_fds.insert("direct_bypass_v6", direct_bypass_v6_fd.as_raw_fd());
 
             let load_prog = |sec: &str, func: &str| -> Result<OwnedFd> {
                 let mut parsed = parse_bpf_elf(TC_NAT_BPF_ELF, sec, func)?;
@@ -343,6 +408,8 @@ mod linux_impl {
                 _nat4_ingress_fd: nat4_ingress_fd,
                 _nat6_egress_fd: nat6_egress_fd,
                 _nat6_ingress_fd: nat6_ingress_fd,
+                direct_bypass_v4_fd,
+                direct_bypass_v6_fd,
                 stats_map_fd,
                 possible_cpus: num_possible_cpus(),
                 tun_ifindex,
@@ -662,6 +729,7 @@ mod linux_impl {
     struct Inner {
         loaded: Option<LoadedTcNat>,
         task: Option<JoinHandle<()>>,
+        pending_bypass_cidrs: Vec<String>,
     }
 
     pub(crate) struct TcNatRuntime {
@@ -678,8 +746,17 @@ mod linux_impl {
                 inner: Arc::new(Mutex::new(Inner {
                     loaded: None,
                     task: None,
+                    pending_bypass_cidrs: Vec::new(),
                 })),
             }
+        }
+
+        pub(crate) async fn update_direct_bypass_cidrs(&self, cidrs: Vec<String>) {
+            let mut guard = self.inner.lock().await;
+            if let Some(loaded) = guard.loaded.as_ref() {
+                loaded.upsert_bypass_cidrs(&cidrs);
+            }
+            guard.pending_bypass_cidrs = cidrs;
         }
 
         pub(crate) async fn start(&self) {
@@ -787,7 +864,11 @@ mod linux_impl {
                             port_range = format!("{}..{}", cfg.port_min, cfg.port_min + cfg.port_range - 1),
                             "TC-BPF Full-Cone NAT attached (bypassing Netfilter/nf_conntrack)"
                         );
-                        inner.lock().await.loaded = Some(loaded);
+                        let mut guard = inner.lock().await;
+                        if !guard.pending_bypass_cidrs.is_empty() {
+                            loaded.upsert_bypass_cidrs(&guard.pending_bypass_cidrs);
+                        }
+                        guard.loaded = Some(loaded);
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -842,6 +923,7 @@ mod linux_impl {
                     ingress_v6_pkts = st.ingress_v6_pkts,
                     icmp_err_pkts = st.icmp_err_pkts,
                     mss_clamped_pkts = st.mss_clamped_pkts,
+                    direct_bypass_pkts = st.direct_bypass_pkts,
                     alloc_fail_pkts = st.alloc_fail_pkts,
                     "TC-BPF NAT detached cleanly"
                 );
@@ -862,6 +944,7 @@ mod stub_impl {
             Self
         }
         pub(crate) async fn start(&self) {}
+        pub(crate) async fn update_direct_bypass_cidrs(&self, _cidrs: Vec<String>) {}
         pub(crate) async fn shutdown(&self) {}
     }
 }

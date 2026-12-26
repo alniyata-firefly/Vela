@@ -19,6 +19,7 @@ export interface StartVpnRequest {
   ipv4Addr?: string;
   ipv4Addrs?: string[];
   routes?: string[];
+  excludedRoutes?: string[];
   dns?: string;
   disallowedApplications?: string[];
   mtu?: number;
@@ -36,6 +37,7 @@ export interface VpnStatusResponse {
   ipv4Addr?: string;
   ipv4Addrs?: string[];
   routes?: string[];
+  excludedRoutes?: string[];
   dns?: string;
 }
 

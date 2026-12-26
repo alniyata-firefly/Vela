@@ -93,6 +93,18 @@ struct vela_nat6_ingress_val {
     __u64 last_seen_ns;
 };
 
+#define VELA_TC_NAT_BYPASS_MAX_ENTRIES 16384
+
+struct vela_lpm_key_v4 {
+    __u32 prefixlen;
+    __be32 addr;
+};
+
+struct vela_lpm_key_v6 {
+    __u32 prefixlen;
+    __u32 addr[4];
+};
+
 struct vela_tc_nat_stats {
     __u64 egress_v4_pkts;
     __u64 egress_v4_bytes;
@@ -106,6 +118,7 @@ struct vela_tc_nat_stats {
     __u64 alloc_fail_pkts;
     __u64 icmp_err_pkts;
     __u64 mss_clamped_pkts;
+    __u64 direct_bypass_pkts;
 };
 
 #endif // VELA_TC_NAT_COMMON_H

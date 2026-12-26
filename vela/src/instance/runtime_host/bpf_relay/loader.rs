@@ -33,7 +33,9 @@ const BPF_MAP_TYPE_HASH: u32 = 1;
 pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+pub(in crate::instance::runtime_host) const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 const BPF_MAP_TYPE_DEVMAP: u32 = 14;
+pub(in crate::instance::runtime_host) const BPF_F_NO_PREALLOC: u32 = 1;
 
 /* Linux UAPI bpf_prog_type */
 pub(in crate::instance::runtime_host) const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
@@ -176,12 +178,23 @@ pub(in crate::instance::runtime_host) fn bpf_map_create(
     max_entries: u32,
     name: &str,
 ) -> io::Result<OwnedFd> {
+    bpf_map_create_with_flags(map_type, key_size, value_size, max_entries, 0, name)
+}
+
+pub(in crate::instance::runtime_host) fn bpf_map_create_with_flags(
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+    name: &str,
+) -> io::Result<OwnedFd> {
     let mut attr = BpfAttrBuf::zeroed();
     attr.put_u32(0, map_type);
     attr.put_u32(4, key_size);
     attr.put_u32(8, value_size);
     attr.put_u32(12, max_entries);
-    attr.put_u32(16, 0); // map_flags
+    attr.put_u32(16, map_flags);
     attr.put_name(28, name);
 
     // Retry without map_name if an ancient kernel (< 4.15) rejects non-zero name bytes.

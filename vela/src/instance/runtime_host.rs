@@ -20,6 +20,7 @@ mod implementation;
 mod magic_dns;
 #[cfg(all(target_os = "linux", not(mobile)))]
 pub(crate) mod resources;
+mod proxy_plane;
 mod tc_nat;
 #[cfg(feature = "tun")]
 mod tun_common;
@@ -38,6 +39,7 @@ use bpf_relay::BpfRelayRuntime;
 use event_journal::EventJournal;
 #[cfg(feature = "tun")]
 use magic_dns::MagicDnsRuntime;
+use proxy_plane::ProxyPlaneRuntime;
 use tc_nat::TcNatRuntime;
 use tun_runtime::NativeTunRuntime;
 
@@ -48,7 +50,8 @@ pub(crate) struct NativeInstanceRuntimeHost {
     event_journal: EventJournal,
     tun: NativeTunRuntime,
     bpf_relay: BpfRelayRuntime,
-    tc_nat: TcNatRuntime,
+    tc_nat: Arc<TcNatRuntime>,
+    proxy_plane: ProxyPlaneRuntime,
     executor: Option<Arc<NativeInstanceExecutor>>,
 }
 
@@ -80,7 +83,8 @@ impl NativeInstanceRuntimeHost {
         );
         let event_journal = EventJournal::new(&global_ctx);
         let bpf_relay = BpfRelayRuntime::new(global_ctx.clone(), cancel.clone());
-        let tc_nat = TcNatRuntime::new(global_ctx.clone(), cancel.clone());
+        let tc_nat = Arc::new(TcNatRuntime::new(global_ctx.clone(), cancel.clone()));
+        let proxy_plane = ProxyPlaneRuntime::new(global_ctx.clone(), cancel.clone(), tc_nat.clone());
         Arc::new(Self {
             global_ctx,
             event_journal,
@@ -89,6 +93,7 @@ impl NativeInstanceRuntimeHost {
             tun,
             bpf_relay,
             tc_nat,
+            proxy_plane,
             executor,
         })
     }
@@ -101,6 +106,7 @@ impl NativeInstanceRuntimeHost {
         self.tun.prepare(packet_plane.clone()).await?;
         self.bpf_relay.start(packet_plane.clone()).await;
         self.tc_nat.start().await;
+        self.proxy_plane.start(packet_plane.clone()).await;
         Ok(Some(
             self.tun.dhcp_host(self.operation.clone(), packet_plane),
         ))
@@ -109,6 +115,7 @@ impl NativeInstanceRuntimeHost {
     async fn shutdown_runtime(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
+        self.proxy_plane.shutdown().await;
         self.tc_nat.shutdown().await;
         self.bpf_relay.shutdown().await;
         self.event_journal.stop().await;

@@ -15,6 +15,8 @@ pub struct MobileTunConfig {
     pub instance_ids: Vec<uuid::Uuid>,
     pub addresses: Vec<String>,
     pub routes: Vec<String>,
+    pub excluded_routes: Vec<String>,
+    pub disallowed_applications: Vec<String>,
     pub dns: Option<String>,
     pub rejected: Vec<MobileTunMemberError>,
 }

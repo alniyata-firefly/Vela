@@ -38,6 +38,8 @@ harness = false
 vela-core.workspace = true
 vela-proto = { workspace = true, features = ["api", "core"] }
 vela-reality = { workspace = true, optional = true }
+vela-routing.workspace = true
+vela-proxy-compat = { workspace = true, optional = true, features = ["stack"] }
 git-version = "0.3.9"
 
 tracing.workspace = true
@@ -347,6 +349,7 @@ default = [
     "extended-services",
     "linux-netlink",
     "tcp-hole-punch",
+    "proxy-compat",
 ]
 full = [
     "cli",
@@ -370,7 +373,9 @@ full = [
     "endpoint-discovery",
     "extended-services",
     "tcp-hole-punch",
+    "proxy-compat",
 ]
+proxy-compat = ["dep:vela-proxy-compat"]
 cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
 wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "vela-proto/wireguard"]
 quic = ["wrapped-transport", "vela-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "vela-proto/quic"]

@@ -93,6 +93,22 @@ struct {
     __type(value, struct vela_tc_nat_stats);
 } nat_stats_map SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, VELA_TC_NAT_BYPASS_MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct vela_lpm_key_v4);
+    __type(value, __u8);
+} direct_bypass_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, VELA_TC_NAT_BYPASS_MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct vela_lpm_key_v6);
+    __type(value, __u8);
+} direct_bypass_v6 SEC(".maps");
+
 static __always_inline struct vela_tc_nat_stats *get_nat_stats(void) {
     __u32 k = 0;
     return bpf_map_lookup_elem(&nat_stats_map, &k);
@@ -739,6 +755,12 @@ static __always_inline int do_snat_v4(
             return TC_ACT_OK;
         if (cfg->wan_mask_v4 != 0 && (dst_ip & cfg->wan_mask_v4) == cfg->wan_net_v4)
             return TC_ACT_OK;
+        struct vela_lpm_key_v4 bkey = { .prefixlen = 32, .addr = dst_ip };
+        if (bpf_map_lookup_elem(&direct_bypass_v4, &bkey)) {
+            struct vela_tc_nat_stats *st = get_nat_stats();
+            if (st) st->direct_bypass_pkts++;
+            return TC_ACT_OK;
+        }
     } else {
         if (dst_ip == cfg->tun_ipv4 || dst_ip == cfg->wan_ipv4 || v4_is_special(dst_ip))
             return TC_ACT_OK;
@@ -834,6 +856,13 @@ static __always_inline int do_snat_v6(
         if (v6_eq(dst_ip, cfg->wan_ipv6) || v6_eq(dst_ip, cfg->tun_ipv6) ||
             v6_is_private_or_special(dst_ip) || v6_is_on_link(cfg, dst_ip))
             return TC_ACT_OK;
+        struct vela_lpm_key_v6 bkey6 = { .prefixlen = 128 };
+        __builtin_memcpy(bkey6.addr, dst_ip, 16);
+        if (bpf_map_lookup_elem(&direct_bypass_v6, &bkey6)) {
+            struct vela_tc_nat_stats *st = get_nat_stats();
+            if (st) st->direct_bypass_pkts++;
+            return TC_ACT_OK;
+        }
     } else {
         if (v6_eq(dst_ip, cfg->tun_ipv6) || v6_eq(dst_ip, cfg->wan_ipv6) || v6_is_special(dst_ip))
             return TC_ACT_OK;
