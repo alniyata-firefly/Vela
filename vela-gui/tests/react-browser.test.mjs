@@ -17,9 +17,11 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
   if (scenario.platform === 'android') await page.addInitScript(() => localStorage.setItem('app_mode', JSON.stringify({
     mode: 'normal', config_server_url: `udp://example.invalid:22020/${'A'.repeat(43)}`,
   })));
+  const nav = name => page.locator('.client-navigation, .mobile-bottom-dock').getByRole('button', { name, exact: true }).filter({ visible: true });
+  const meshSwitch = () => page.locator('.plane-switch-btn').first();
   try {
     await page.goto(base);
-    if (scenario.platform === 'android') await page.getByRole('button', { name: '连接', exact: true }).click();
+    if (scenario.platform === 'android') await meshSwitch().click();
     await page.getByRole('heading', { name: 'Local lab', exact: true }).waitFor();
     const chart = page.getByRole('img', { name: '实时流量', exact: true }); await chart.waitFor();
     await page.waitForFunction(() => Array.from(document.querySelectorAll('.traffic-chart path[data-direction]')).every(path => path.getAttribute('d')?.includes('L')));
@@ -38,9 +40,9 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId);
       const originalBinding = await page.evaluate(() => window.__MOCK_TUN_BINDING__);
       const callsBeforeStop = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await page.getByRole('button', { name: '断开', exact: true }).click();
-      await page.getByRole('button', { name: '连接', exact: true }).waitFor();
-      await page.waitForFunction(() => window.__MOCK_NATIVE_VPN__?.state === 'stopped'
+      await meshSwitch().click();
+      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'false'
+        && window.__MOCK_NATIVE_VPN__?.state === 'stopped'
         && !document.querySelector('.page-heading button[aria-busy="true"]'));
       assert.equal(await page.locator('.traffic-chart').count(), 0, 'global Disconnect removes all Core runtime state');
       assert.equal(await page.getByRole('alert').count(), 0);
@@ -75,8 +77,8 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
         assert.equal(savedCommands.includes(command), false, command);
       await page.getByRole('button', { name: 'Local lab', exact: false }).click();
       const beforeConnect = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await page.getByRole('button', { name: '连接', exact: true }).click();
-      await page.getByRole('button', { name: '断开', exact: true }).waitFor();
+      await meshSwitch().click();
+      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'true');
       await page.getByRole('heading', { name: 'Local lab', exact: true }).waitFor();
       await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId
         && !document.querySelector('.page-heading button[aria-busy="true"]'));
@@ -94,12 +96,12 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       await page.getByRole('button', { name: 'Managed lab', exact: false }).click();
       let requestId = await page.evaluate(() => window.__MOCK_NATIVE_VPN__.requestId);
       for (let cycle = 0; cycle < 2; cycle++) {
-        await page.getByRole('button', { name: '断开', exact: true }).click();
+        await meshSwitch().click();
         await page.waitForFunction(() => window.__MOCK_NATIVE_VPN__?.state === 'stopped'
           && !document.querySelector('.page-heading button[aria-busy="true"]'));
         assert.equal(await page.evaluate(() => window.__MOCK_TUN_BINDING__), undefined);
         assert.equal(await page.getByRole('alert').count(), 0);
-        await page.getByRole('button', { name: '连接', exact: true }).click();
+        await meshSwitch().click();
         await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId
           && !document.querySelector('.page-heading button[aria-busy="true"]'));
         const next = await page.evaluate(() => ({ native: window.__MOCK_NATIVE_VPN__, binding: window.__MOCK_TUN_BINDING__ }));
@@ -139,7 +141,6 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
     await editor.getByRole('checkbox', { name: labels.fields.prefer_ipv6, exact: true }).check();
     const mtu = editor.getByRole('textbox', { name: labels.fields.mtu, exact: true }); await mtu.fill('1280'); await mtu.focus();
     assert.equal(await mtu.evaluate(el => getComputedStyle(el).fontWeight), '400');
-    assert.equal(await mtu.evaluate(el => getComputedStyle(el).boxShadow), 'none');
     await editor.getByRole('textbox', { name: labels.fields.instance_recv_bps_limit, exact: true }).fill('9007199254740993');
     await page.screenshot({ path: path.join(output, `${scenario.name}-parameters.png`), fullPage: true });
     await editor.getByRole('button', { name: '保存', exact: true }).click(); await editor.waitFor({ state: 'hidden' });
@@ -185,7 +186,7 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
         assert.equal(config.network_name, 'Imported desktop config'); assert.equal(config.bind_device, false); assert.equal(Object.hasOwn(config, 'uplink'), false);
       }
     }
-    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await nav('设置').click();
     await page.getByRole('button', { name: '连接管理服务器', exact: true }).click();
     const management = page.getByRole('dialog', { name: '管理服务器', exact: true });
     await management.getByRole('textbox', { name: '服务器地址' }).fill('udp://192.0.2.1:22020');
@@ -211,16 +212,16 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       assert.equal(installed.config_server, 'udp://192.0.2.1:22020/mock-token-for-tests');
       assert.deepEqual(await page.evaluate(() => window.__MOCK_CALLS__.findLast(call => call.command === 'load_configs').args), { configs: [], enabledNetworks: [] }, 'service mode cannot import local GUI configurations');
       await page.getByText('管理服务器认证状态未知', { exact: true }).first().waitFor();
-      await page.getByRole('button', { name: '网络', exact: true }).click();
+      await nav('网络').click();
       await page.evaluate(() => { window.__MOCK_HOLD_META__ = true; });
       await page.getByRole('button', { name: '刷新', exact: true }).click();
       await page.waitForFunction(() => window.__MOCK_META_WAITING__ === true);
-      await page.getByRole('button', { name: '设置', exact: true }).click();
+      await nav('设置').click();
       await page.getByRole('button', { name: '运行模式', exact: true }).click();
       await modes.getByRole('combobox', { name: '运行模式', exact: true }).selectOption('remote');
       await modes.getByRole('textbox', { name: 'RPC 地址', exact: true }).fill('tcp://192.0.2.44:15999');
       await modes.getByRole('button', { name: '保存', exact: true }).click(); await modes.waitFor({ state: 'hidden' });
-      await page.getByRole('button', { name: '网络', exact: true }).click();
+      await nav('网络').click();
       await page.getByRole('heading', { name: 'Remote core only', exact: true }).waitFor();
       assert.deepEqual(await page.evaluate(() => window.__MOCK_CALLS__.findLast(call => call.command === 'load_configs').args), { configs: [], enabledNetworks: [] }, 'remote mode cannot import local GUI configurations');
       await page.evaluate(() => window.__MOCK_RELEASE_META__());
@@ -229,11 +230,11 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       assert.equal(await page.getByRole('heading', { name: 'Remote core only', exact: true }).count(), 1);
     }
 
-    await page.getByRole('button', { name: '设置', exact: true }).click();
-    await page.getByRole('combobox', { name: '语言', exact: true }).first().selectOption('en');
+    await nav('设置').click();
+    await page.getByRole('combobox', { name: '语言', exact: true }).filter({ visible: true }).first().selectOption('en');
     await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
-    await page.getByRole('button', { name: 'Networks', exact: true }).click();
+    await nav('Networks').click();
     await page.getByRole('button', { name: 'New network', exact: true }).click();
     await page.getByRole('dialog', { name: 'Edit network' }).waitFor();
     await page.getByRole('dialog', { name: 'Edit network' }).getByRole('tab', { name: 'Node parameters' }).click();

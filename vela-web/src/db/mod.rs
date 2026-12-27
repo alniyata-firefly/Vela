@@ -9,7 +9,6 @@ mod management_connection_events;
 mod proxy_policy;
 
 pub(crate) use central_intent::{CentralIntentError, CentralOwnedRuntimeConfig};
-pub use proxy_policy::ExternalProxyProviderRecord;
 pub(crate) use device_access_tokens::token_hash as device_access_token_hash;
 pub(crate) use device_access_tokens::{
     DeviceAccessTokenInfo, DeviceTokenIdentity, IssuedDeviceAccessToken,
@@ -20,6 +19,9 @@ pub(crate) use device_rebind_requests::{
 pub use devices::DeviceHeartbeatRecord;
 pub(crate) use management_connection_events::{
     ManagementConnectionEventKind, ManagementConnectionEventPage, ManagementFailureReason,
+};
+pub use proxy_policy::{
+    ExternalProxyProviderRecord, ProxyClientRecord, ProxyExitRecord, ProxyPlaneConfigRecord,
 };
 
 use entity::user_running_network_configs;

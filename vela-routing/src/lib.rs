@@ -13,11 +13,12 @@ pub use dns::{DnsRouter, DnsUpstreamResolver, FakeIpPool, MagicDnsUpstream};
 pub use fakeip_l3_nat::{FakeIpL3Nat, L3RewriteAction};
 pub use model::*;
 pub use policy_router::{
-    ConnectionRecord, EndpointHealth, EndpointRuntimeSnapshot, GroupRuntimeSnapshot,
-    PolicyDecision, PolicyRouter, ProxyRuntimeSnapshot,
+    ConnectionGuard, ConnectionRecord, EndpointHealth, EndpointRuntimeSnapshot, FastPolicyDecision,
+    GroupRuntimeSnapshot, PolicyDecision, PolicyRouter, ProxyRuntimeSnapshot, TrafficCounters,
 };
 pub use probe::{EndpointProber, ProbeResult, ProbeScheduler};
 pub use rules::{
-    BuiltinBypassContext, CompiledRuleEngine, RuleMatchResult, RuleSetData, verify_sha256,
+    BuiltinBypassContext, CompiledRuleEngine, CompiledRuleSet, RuleMatchResult, RuleSetData,
+    verify_sha256,
 };
 pub use sniffer::{SniffResult, SniffedProtocol, sniff_ip_packet};

@@ -10696,7 +10696,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vela"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -10809,6 +10809,7 @@ dependencies = [
  "vela-proxy-compat",
  "vela-reality",
  "vela-routing",
+ "webpki-roots",
  "winapi",
  "windivert",
  "windows 0.62.2",
@@ -10835,7 +10836,7 @@ dependencies = [
 
 [[package]]
 name = "vela-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -10925,13 +10926,16 @@ dependencies = [
 
 [[package]]
 name = "vela-gui"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "dashmap",
  "libc",
+ "mimalloc",
  "once_cell",
+ "reqwest",
+ "rustls",
  "security-framework-sys",
  "serde",
  "serde_json",
@@ -10949,6 +10953,8 @@ dependencies = [
  "uuid",
  "vela",
  "vela-core",
+ "vela-proxy-compat",
+ "webpki-roots",
  "winapi",
  "windows 0.62.2",
 ]
@@ -11004,7 +11010,7 @@ dependencies = [
 
 [[package]]
 name = "vela-proto"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11043,7 +11049,7 @@ dependencies = [
 
 [[package]]
 name = "vela-proxy-compat"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -11055,10 +11061,12 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "md-5",
+ "once_cell",
  "parking_lot 0.12.5",
  "percent-encoding",
  "rand 0.8.8",
  "regex",
+ "ring",
  "rustls",
  "serde",
  "serde-saphyr",
@@ -11079,7 +11087,7 @@ dependencies = [
 
 [[package]]
 name = "vela-reality"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -11102,7 +11110,7 @@ dependencies = [
 
 [[package]]
 name = "vela-routing"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -11157,7 +11165,7 @@ dependencies = [
 
 [[package]]
 name = "vela-web"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "ab_glyph",
  "anyhow",

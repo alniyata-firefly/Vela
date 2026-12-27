@@ -1,6 +1,9 @@
 // Windows Release 模式下禁止弹出额外控制台窗口，切勿删除。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(target_os = "android")]
 mod android_management;
 #[cfg(target_os = "android")]
@@ -28,8 +31,9 @@ use vela::proto::api::instance::{
 use vela::proto::api::manage::{
     CollectNetworkInfoResponse, GetNetworkInterfacesResponse, ProxyEndpointRuntime, ProxyPolicyRpc,
     ProxyPolicyRpcClientFactory, QueryProxyRuntimeRequest, QueryProxyRuntimeResponse,
-    SelectProxyGroupTargetRequest, SelectProxyGroupTargetResponse, TriggerProxyProbeRequest,
-    ValidateConfigResponse, VpnPortalClientConfig,
+    SelectProxyGroupTargetRequest, SelectProxyGroupTargetResponse, SyncProxyPolicyRequest,
+    SyncProxyPolicyResponse, TriggerProxyProbeRequest, ValidateConfigResponse,
+    VpnPortalClientConfig,
 };
 use vela::proto::rpc_types::controller::BaseController;
 use vela::web_client::{self, WebClient};
@@ -234,6 +238,33 @@ async fn get_local_vpn_status(
     validated_local_vpn_status(app).await
 }
 
+#[tauri::command]
+async fn list_installed_apps(
+    app: AppHandle,
+) -> Result<Vec<tauri_plugin_vpnservice::InstalledAppInfo>, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_vpnservice::VpnserviceExt;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                app.vpnservice()
+                    .list_installed_apps(tauri_plugin_vpnservice::VoidRequest {})
+            }),
+        )
+        .await
+        .map_err(|_| "installed apps query timed out".to_owned())?
+        .map_err(|_| "installed apps query task failed".to_owned())?
+        .map(|resp| resp.apps)
+        .map_err(|e| format!("failed to list installed apps: {e}"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(Vec::new())
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 static GUI_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -412,7 +443,10 @@ async fn get_vpn_portal_info(instance_id: String) -> Result<Option<VpnPortalInfo
 }
 
 #[tauri::command]
-async fn query_proxy_runtime(instance_id: String) -> Result<QueryProxyRuntimeResponse, String> {
+async fn query_proxy_runtime(
+    instance_id: String,
+    include_connections: Option<bool>,
+) -> Result<QueryProxyRuntimeResponse, String> {
     let instance_id = instance_id
         .parse::<uuid::Uuid>()
         .map_err(|e| e.to_string())?;
@@ -426,11 +460,122 @@ async fn query_proxy_runtime(instance_id: String) -> Result<QueryProxyRuntimeRes
             BaseController::default(),
             QueryProxyRuntimeRequest {
                 inst_id: Some(instance_id.into()),
-                include_connections: false,
+                include_connections: include_connections.unwrap_or(false),
             },
         )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sync_local_proxy_policy(
+    instance_id: String,
+    policy_bundle_json: String,
+    policy_revision_sha256: Option<String>,
+) -> Result<SyncProxyPolicyResponse, String> {
+    let instance_id = instance_id
+        .parse::<uuid::Uuid>()
+        .map_err(|e| e.to_string())?;
+    let client_manager = get_client_manager!()?;
+    let client = client_manager
+        .rpc_manager
+        .rpc_client()
+        .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string());
+    let resp = client
+        .sync_proxy_policy(
+            BaseController::default(),
+            SyncProxyPolicyRequest {
+                inst_id: Some(instance_id.into()),
+                policy_revision_sha256: policy_revision_sha256.unwrap_or_default(),
+                policy_bundle_json: policy_bundle_json.into_bytes(),
+                rule_sets: Vec::new(),
+                check_only: false,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.accepted {
+        return Err(resp
+            .error_msg
+            .unwrap_or_else(|| "local proxy policy rejected".to_owned()));
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn stop_local_mesh_instances(keep_instance_id: Option<String>) -> Result<(), String> {
+    let keep_uuid = keep_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<Uuid>)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let Some(manager) = INSTANCE_MANAGER.read().await.clone() else {
+        return Ok(());
+    };
+    let _mutation = manager.mutation_lock().lock_owned().await;
+    let keep: Vec<Uuid> = keep_uuid
+        .into_iter()
+        .filter(|id| manager.instance(*id).is_some())
+        .collect();
+    manager
+        .retain_network_instances(&keep)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_local_proxy_subscription(
+    input: String,
+    include_regex: Option<String>,
+    exclude_regex: Option<String>,
+) -> Result<vela_proxy_compat::subscription::SubscriptionParseResult, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("subscription input is empty".to_owned());
+    }
+    let raw_content = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol init failed: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config)
+            .timeout(std::time::Duration::from_secs(20))
+            .user_agent("clash.meta/1.19 Vela/3.0")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = http
+            .get(trimmed)
+            .send()
+            .await
+            .map_err(|e| format!("fetch subscription failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("subscription HTTP {}", resp.status().as_u16()));
+        }
+        resp.text()
+            .await
+            .map_err(|e| format!("read subscription body failed: {e}"))?
+    } else {
+        trimmed.to_owned()
+    };
+
+    vela_proxy_compat::subscription::parse_subscription(
+        &raw_content,
+        &vela_proxy_compat::subscription::SubscriptionParseOptions {
+            include_regex,
+            exclude_regex,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("parse subscription failed: {e}"))
 }
 
 #[tauri::command]
@@ -473,6 +618,7 @@ async fn trigger_proxy_probe(
     instance_id: String,
     group_name: Option<String>,
 ) -> Result<Vec<ProxyEndpointRuntime>, String> {
+    use vela::proto::rpc_types::controller::Controller as _;
     let instance_id = instance_id
         .parse::<uuid::Uuid>()
         .map_err(|e| e.to_string())?;
@@ -481,9 +627,11 @@ async fn trigger_proxy_probe(
         .rpc_manager
         .rpc_client()
         .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string());
+    let mut ctrl = BaseController::default();
+    ctrl.set_timeout_ms(20_000);
     let resp = client
         .trigger_proxy_probe(
-            BaseController::default(),
+            ctrl,
             TriggerProxyProbeRequest {
                 inst_id: Some(instance_id.into()),
                 group_name,
@@ -841,6 +989,20 @@ async fn set_tun_fd(
             .attach_tun_fd(target, fd)
             .map_err(|error| error.to_string())
     }
+}
+
+#[tauri::command]
+fn on_network_changed(
+    flush_caches: Option<bool>,
+    physical_mtu: Option<u32>,
+    dns_servers: Option<Vec<String>>,
+) {
+    vela::on_network_changed(flush_caches.unwrap_or(true), physical_mtu, dns_servers);
+}
+
+#[tauri::command]
+fn set_compat_tun_mtu(mtu: Option<u32>) {
+    vela::set_compat_tun_mtu(mtu);
 }
 
 #[tauri::command]
@@ -1209,7 +1371,7 @@ async fn init_rpc_connection(
         .map_err(|_| "Failed to acquire write lock for instance manager")?;
     #[cfg(target_os = "linux")]
     if GUI_EXITING.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("EasyTier is shutting down".to_string());
+        return Err("Vela is shutting down".to_string());
     }
     let mut rpc_server_guard = RPC_SERVER
         .try_lock()
@@ -1696,8 +1858,8 @@ mod service {
             work_directory: std::env::current_dir()?,
             environment: service_environment(),
             disable_autostart: false,
-            description: Some("EasyTier Gui Service".to_string()),
-            display_name: Some("EasyTier Gui Service".to_string()),
+            description: Some("Vela Service".to_string()),
+            display_name: Some("Vela Service".to_string()),
             disable_restart_on_failure: false,
         };
         service
@@ -1913,12 +2075,17 @@ pub fn run_gui() -> std::process::ExitCode {
             get_vpn_portal_info,
             patch_vpn_portal_clients,
             query_proxy_runtime,
+            sync_local_proxy_policy,
+            stop_local_mesh_instances,
+            import_local_proxy_subscription,
             select_proxy_group_target,
             trigger_proxy_probe,
             set_logging_level,
             set_tun_fd,
             clear_tun_fd,
             get_mobile_tun_config,
+            on_network_changed,
+            set_compat_tun_mtu,
             easytier_version,
             set_dock_visibility,
             list_network_instance_ids,
@@ -1929,6 +2096,7 @@ pub fn run_gui() -> std::process::ExitCode {
             is_local_client_enabled,
             is_local_vpn_connected,
             get_local_vpn_status,
+            list_installed_apps,
             save_network_config,
             save_remote_network_config,
             get_saved_remote_config,
@@ -1979,7 +2147,7 @@ pub fn run_gui() -> std::process::ExitCode {
                 let code = match stop_local_instances().await {
                     Ok(()) => code.unwrap_or(0),
                     Err(error) => {
-                        eprintln!("Failed to stop EasyTier networks: {error:#}");
+                        eprintln!("Failed to stop Vela networks: {error:#}");
                         1
                     }
                 };
@@ -1999,7 +2167,7 @@ pub fn run_cli() -> std::process::ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("Failed to create EasyTier runtime: {error}");
+            eprintln!("Failed to create Vela runtime: {error}");
             return std::process::ExitCode::FAILURE;
         }
     };

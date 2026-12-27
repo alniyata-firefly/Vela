@@ -5,6 +5,7 @@
 //! - Inbound (`DataVnet -> TUN`): rewrites `src_ip: real_ip -> fake_ip` using the per-flow reverse table.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -17,16 +18,16 @@ struct ReverseKey {
     local_port: u16,
 }
 
-#[derive(Clone, Debug)]
 struct ReverseEntry {
     fake_remote: IpAddr,
-    last_seen: Instant,
+    last_seen_secs: AtomicU64,
 }
 
 #[derive(Clone, Debug)]
 struct ResolvedEntry {
+    endpoint_id: String,
     real_ip: IpAddr,
-    expires_at: Instant,
+    expires_at_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,8 +41,9 @@ pub enum L3RewriteAction {
 }
 
 pub struct FakeIpL3Nat {
-    /// (fake_ip, endpoint_id) -> cached resolved real IP
-    resolved: DashMap<(IpAddr, String), ResolvedEntry>,
+    epoch: Instant,
+    /// fake_ip -> resolved real IP entries per endpoint (typically 1 element; zero-alloc lookup by IpAddr)
+    resolved: DashMap<IpAddr, Vec<ResolvedEntry>>,
     /// reverse lookup for inbound return packets from `proxy_exit`
     reverse: DashMap<ReverseKey, ReverseEntry>,
 }
@@ -55,9 +57,15 @@ impl Default for FakeIpL3Nat {
 impl FakeIpL3Nat {
     pub fn new() -> Self {
         Self {
+            epoch: Instant::now(),
             resolved: DashMap::new(),
             reverse: DashMap::new(),
         }
+    }
+
+    #[inline]
+    fn now_secs(&self) -> u64 {
+        self.epoch.elapsed().as_secs()
     }
 
     pub fn insert_resolved(
@@ -67,20 +75,28 @@ impl FakeIpL3Nat {
         real_ip: IpAddr,
         ttl: Duration,
     ) {
-        self.resolved.insert(
-            (fake_ip, endpoint_id.to_owned()),
-            ResolvedEntry {
+        let expires_at_secs = self.now_secs().saturating_add(ttl.as_secs().max(10));
+        let mut entry = self.resolved.entry(fake_ip).or_default();
+        if let Some(existing) = entry.iter_mut().find(|e| e.endpoint_id == endpoint_id) {
+            existing.real_ip = real_ip;
+            existing.expires_at_secs = expires_at_secs;
+        } else {
+            entry.push(ResolvedEntry {
+                endpoint_id: endpoint_id.to_owned(),
                 real_ip,
-                expires_at: Instant::now() + ttl.max(Duration::from_secs(10)),
-            },
-        );
+                expires_at_secs,
+            });
+        }
     }
 
+    #[inline]
     pub fn lookup_resolved(&self, fake_ip: IpAddr, endpoint_id: &str) -> Option<IpAddr> {
-        let now = Instant::now();
-        self.resolved
-            .get(&(fake_ip, endpoint_id.to_owned()))
-            .and_then(|e| (e.expires_at > now).then_some(e.real_ip))
+        let now = self.now_secs();
+        let guard = self.resolved.get(&fake_ip)?;
+        guard
+            .iter()
+            .find(|e| e.endpoint_id == endpoint_id && e.expires_at_secs > now)
+            .map(|e| e.real_ip)
     }
 
     /// Rewrite outbound L3 packet `dst_ip: fake_ip -> real_ip` in-place and record reverse mapping.
@@ -94,19 +110,30 @@ impl FakeIpL3Nat {
         if !rewrite_ip_addr_in_place(packet, false, dst_ip, real_ip) {
             return L3RewriteAction::NotFakeIp;
         }
+        let key = ReverseKey {
+            proto,
+            real_remote: real_ip,
+            remote_port: dst_port,
+            local_port: src_port,
+        };
+        let now = self.now_secs();
+        // Fast path: read-only DashMap lookup for established flows (zero shard write-lock contention).
+        if let Some(existing) = self.reverse.get(&key) {
+            if existing.fake_remote == dst_ip {
+                if existing.last_seen_secs.load(Ordering::Relaxed) != now {
+                    existing.last_seen_secs.store(now, Ordering::Relaxed);
+                }
+                return L3RewriteAction::Rewritten { real_ip };
+            }
+        }
         if self.reverse.len() >= 32_768 {
             self.gc_expired(Duration::from_secs(180));
         }
         self.reverse.insert(
-            ReverseKey {
-                proto,
-                real_remote: real_ip,
-                remote_port: dst_port,
-                local_port: src_port,
-            },
+            key,
             ReverseEntry {
                 fake_remote: dst_ip,
-                last_seen: Instant::now(),
+                last_seen_secs: AtomicU64::new(now),
             },
         );
         L3RewriteAction::Rewritten { real_ip }
@@ -123,20 +150,28 @@ impl FakeIpL3Nat {
             remote_port: src_port,
             local_port: dst_port,
         };
-        let Some(mut entry) = self.reverse.get_mut(&key) else {
+        let Some(entry) = self.reverse.get(&key) else {
             return false;
         };
         let fake_ip = entry.fake_remote;
-        entry.last_seen = Instant::now();
+        let now = self.now_secs();
+        if entry.last_seen_secs.load(Ordering::Relaxed) != now {
+            entry.last_seen_secs.store(now, Ordering::Relaxed);
+        }
         drop(entry);
         rewrite_ip_addr_in_place(packet, true, src_ip, fake_ip)
     }
 
     pub fn gc_expired(&self, idle_timeout: Duration) {
-        let now = Instant::now();
-        self.reverse
-            .retain(|_, v| now.saturating_duration_since(v.last_seen) < idle_timeout);
-        self.resolved.retain(|_, v| v.expires_at > now);
+        let now = self.now_secs();
+        let idle_secs = idle_timeout.as_secs();
+        self.reverse.retain(|_, v| {
+            now.saturating_sub(v.last_seen_secs.load(Ordering::Relaxed)) < idle_secs
+        });
+        self.resolved.retain(|_, list| {
+            list.retain(|e| e.expires_at_secs > now);
+            !list.is_empty()
+        });
     }
 }
 
@@ -169,7 +204,13 @@ fn parse_l3_l4_tuple(pkt: &[u8]) -> Option<(u8, IpAddr, IpAddr, u16, u16)> {
             s.copy_from_slice(&pkt[8..24]);
             d.copy_from_slice(&pkt[24..40]);
             let (sp, dp) = parse_ports(proto, &pkt[40..]);
-            Some((proto, IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d)), sp, dp))
+            Some((
+                proto,
+                IpAddr::V6(Ipv6Addr::from(s)),
+                IpAddr::V6(Ipv6Addr::from(d)),
+                sp,
+                dp,
+            ))
         }
         _ => None,
     }

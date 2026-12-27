@@ -163,6 +163,35 @@ pub struct ExternalOutboundConfig {
     pub udp: bool,
 }
 
+/// Direct pure-L3 REALITY outbound configuration for a standalone Vela native proxy exit.
+/// Runs as a first-class L3 outbound without creating a second mesh instance or virtual subnet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeL3OutboundConfig {
+    pub public_endpoints: Vec<String>,
+    pub reality_public_key: String,
+    pub reality_short_id: String,
+    #[serde(default = "default_native_sni")]
+    pub reality_sni: String,
+    #[serde(default = "default_native_port")]
+    pub reality_listen_port: u16,
+    #[serde(default = "default_native_lanes")]
+    pub parallel_lanes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+fn default_native_sni() -> String {
+    "www.microsoft.com".to_owned()
+}
+
+fn default_native_port() -> u16 {
+    443
+}
+
+fn default_native_lanes() -> u32 {
+    2
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundEndpointSpec {
     pub id: String,
@@ -172,11 +201,14 @@ pub struct OutboundEndpointSpec {
     pub region: String,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// For `VelaNative`: target peer virtual IPv4/IPv6 or peer identifier hint.
+    /// Legacy/optional mesh peer IP hint for in-mesh exit nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_peer_ip: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_member_id: Option<String>,
+    /// Standalone direct REALITY-L3 outbound config (zero mesh coupling, zero second TUN IP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_l3: Option<NativeL3OutboundConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalOutboundConfig>,
     #[serde(default = "default_weight")]
@@ -450,10 +482,21 @@ pub struct DnsRuleSpec {
     pub expect_response_rule_sets: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsMode {
+    /// Native DNS resolution returning real IPs (Clash `redir-host` / sing-box real-IP + reverse_mapping).
+    #[default]
+    RealIp,
+    /// Synthetic FakeIP allocation for rules targeting `fake_ip` servers (Clash `fake-ip` / sing-box fakeip).
+    FakeIp,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsConfigSpec {
     pub enabled: bool,
+    pub mode: DnsMode,
     pub hijack_port_53: bool,
     pub reverse_mapping: bool,
     pub store_fakeip: bool,
@@ -468,6 +511,7 @@ impl Default for DnsConfigSpec {
     fn default() -> Self {
         Self {
             enabled: true,
+            mode: DnsMode::RealIp,
             hijack_port_53: true,
             reverse_mapping: true,
             store_fakeip: true,
@@ -545,6 +589,35 @@ impl Default for DnsConfigSpec {
     }
 }
 
+/// Local mixed HTTP CONNECT + SOCKS5 (TCP/UDP) inbound proxy configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalInboundConfig {
+    pub mixed_enabled: bool,
+    #[serde(default = "default_mixed_port")]
+    pub mixed_port: u16,
+    /// When false, binds loopback (`127.0.0.1` / `[::1]`); when true, binds LAN (`0.0.0.0` / `[::]`).
+    pub allow_lan: bool,
+    pub auth_username: String,
+    pub auth_password: String,
+}
+
+fn default_mixed_port() -> u16 {
+    7890
+}
+
+impl Default for LocalInboundConfig {
+    fn default() -> Self {
+        Self {
+            mixed_enabled: false,
+            mixed_port: default_mixed_port(),
+            allow_lan: false,
+            auth_username: String::new(),
+            auth_password: String::new(),
+        }
+    }
+}
+
 /// Complete hot-reloadable routing & proxy policy bundle synchronized from controller.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -564,6 +637,12 @@ pub struct ProxyPolicyBundle {
     /// Enable first-packet TLS SNI / HTTP Host / QUIC Initial sniffing.
     #[serde(default = "default_true")]
     pub sniffer_enabled: bool,
+    /// Optional local TUN MTU hint so user-space compat stack matches the active TUN MTU dynamically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_mtu: Option<u32>,
+    /// Optional local mixed HTTP + SOCKS5 inbound listener (for LAN/local proxy sharing).
+    #[serde(default)]
+    pub local_inbound: LocalInboundConfig,
 }
 
 impl ProxyPolicyBundle {

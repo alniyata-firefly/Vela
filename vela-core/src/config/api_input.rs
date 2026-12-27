@@ -21,8 +21,10 @@ use crate::config::{
 };
 
 fn parse_mapped_listener_urls(mapped_listeners: &[String]) -> Result<Vec<url::Url>, anyhow::Error> {
-    MappedListenerPolicy::new(["tcp", "udp", "wg", "quic", "ws", "wss", "reality", "faketcp"])
-        .parse_urls(mapped_listeners)
+    MappedListenerPolicy::new([
+        "tcp", "udp", "wg", "quic", "ws", "wss", "reality", "faketcp",
+    ])
+    .parse_urls(mapped_listeners)
 }
 
 pub fn add_proxy_network_to_config(

@@ -46,6 +46,8 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
   const stopsManagement = call => call.command === 'plugin:vpnservice|set_client_enabled' && call.args.enabled === false;
   const waitIdle = page => page.waitForFunction(() => document.querySelector('.client-topbar .desktop-version')?.textContent
     && !document.querySelector('.page-heading button[aria-busy="true"]'));
+  const nav = (page, name) => page.locator('.client-navigation, .mobile-bottom-dock').getByRole('button', { name, exact: true }).filter({ visible: true });
+  const meshSwitch = page => page.locator('.plane-switch-btn').first();
   await context.test('Android automatically connects management while VPN requires explicit connection and stays stopped after reopen', async () => {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     page.setDefaultTimeout(10000);
@@ -73,7 +75,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       assert.equal(await page.evaluate(() => window.__MOCK_RPC_READY__), true);
       const rememberedEnabled = await page.evaluate(() => JSON.parse(localStorage.getItem('enabled_networks')));
       assert.ok(rememberedEnabled.length > 0, 'fixture must include saved enabled networks');
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       const settings = page.locator('.client-settings-grid .status');
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor({ timeout: 6000 });
       assert.equal(await header.textContent(), 'VPN 未连接', 'management authentication cannot imply VPN connection');
@@ -92,11 +94,11 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       assert.ok(calls.some(call => call.command === 'init_web_client' && call.args.url?.startsWith('udp://settings.invalid:22020/')), 'saved settings connect management');
       assert.deepEqual(calls.filter(startsVpn), [], 'saving management settings and polling cannot start the VPN');
       assert.equal(await header.textContent(), 'VPN 未连接');
-      await page.locator('.client-navigation').getByRole('button', { name: '网络', exact: true }).click();
+      await nav(page, '网络').click();
       const runningBeforeVpn = await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids);
       assert.deepEqual(runningBeforeVpn, [], 'cold Android management must not restore local or managed data-plane instances');
       const beforeConnect = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await meshSwitch(page).click();
       await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId
         && !document.querySelector('.page-heading button[aria-busy="true"]'));
       await header.getByText('VPN 已连接', { exact: true }).waitFor();
@@ -110,7 +112,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       const beforeRemount = await page.evaluate(() => window.__MOCK_CALLS__.length);
       await page.evaluate(() => window.__remountApp());
       await waitIdle(page);
-      await page.getByRole('button', { name: '断开', exact: true }).waitFor();
+      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'true');
       await header.getByText('VPN 已连接', { exact: true }).waitFor();
       const remountCalls = await page.evaluate(offset => window.__MOCK_CALLS__.slice(offset), beforeRemount);
       assert.ok(remountCalls.some(call => call.command === 'is_local_client_enabled'));
@@ -119,7 +121,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
         || ['stop_local_client', 'plugin:vpnservice|stop_vpn', 'clear_tun_fd'].includes(call.command)), [], 'same-process remount must adopt the existing Core, management session and TUN');
       assert.deepEqual(await page.evaluate(() => window.__MOCK_TUN_BINDING__), existingBinding);
       const beforeStop = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await page.getByRole('button', { name: '断开', exact: true }).click();
+      await meshSwitch(page).click();
       await waitIdle(page);
       await header.getByText('VPN 未连接', { exact: true }).waitFor();
       assert.equal(await page.evaluate(() => window.__MOCK_NATIVE_ENABLED__), false);
@@ -132,7 +134,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       calls = await page.evaluate(offset => window.__MOCK_CALLS__.slice(offset), beforeStop);
       assert.deepEqual(calls.filter(call => reconnectsManagement(call) || stopsManagement(call)
         || ['remove_network_instance', 'update_network_config_state'].includes(call.command)), [], 'global Disconnect preserves management and saved configuration without per-instance GUI mutations');
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor();
       const afterStop = await page.evaluate(() => window.__MOCK_CALLS__.length);
       await page.evaluate(() => {
@@ -157,7 +159,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       calls = await page.evaluate(() => window.__MOCK_CALLS__);
       assert.deepEqual(calls.filter(startsVpn), [], 'fresh process after stop must not reconnect VPN');
       assert.ok(calls.some(call => call.command === 'init_web_client'), 'fresh process still reconnects management automatically');
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor({ timeout: 6000 });
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
@@ -181,7 +183,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       await page.evaluate(() => window.__MOCK_CONTROLLER_REFRESH__({ rename: false }));
       assert.deepEqual(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids), [], 'a paused heartbeat cannot start managed Core');
       const beforeConnect = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await meshSwitch(page).click();
       await header.getByText('VPN 连接中', { exact: true }).waitFor();
       await waitIdle(page);
       assert.equal(await page.evaluate(() => window.__MOCK_NATIVE_ENABLED__), true);
@@ -197,14 +199,14 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       assert.equal(await page.evaluate(() => window.__MOCK_CALLS__.findLast(call => call.command === 'plugin:vpnservice|start_vpn').args.ipv4Addr), '10.101.8.2/24', 'the tunnel must use the fresh controller configuration');
       assert.equal(await page.evaluate(id => window.__MOCK_CALLS__.some(call => ['run_network_instance', 'update_network_config_state'].includes(call.command)
         && (call.args.instanceId || call.args.cfg?.instance_id) === id), managedId), false);
-      await page.getByRole('button', { name: '断开', exact: true }).click();
+      await meshSwitch(page).click();
       await header.getByText('VPN 未连接', { exact: true }).waitFor();
       await page.evaluate(() => window.__MOCK_CONTROLLER_REFRESH__({ rename: false }));
       await page.waitForTimeout(100);
       assert.deepEqual(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids), []);
       assert.equal(await page.evaluate(() => window.__MOCK_RPC_READY__ && window.__MOCK_MANAGEMENT_CONNECTED__), true);
       assert.ok(await page.evaluate(id => (window.__MOCK_ANDROID_SNAPSHOT__?.configs ?? []).some(entry => entry.source === 'web' && entry.config.instance_id === id), managedId));
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       await page.locator('.client-settings-grid .status').getByText('管理服务器认证通过', { exact: true }).waitFor({ timeout: 6000 });
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
@@ -220,7 +222,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       await waitIdle(page);
       const header = page.locator('.client-topbar .status');
       await header.getByText('VPN 已连接', { exact: true }).waitFor();
-      await page.getByRole('button', { name: '断开', exact: true }).waitFor();
+      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'true');
       await page.getByRole('img', { name: '实时流量', exact: true }).waitFor();
       let calls = await page.evaluate(() => window.__MOCK_CALLS__);
       assert.ok(calls.some(call => call.command === 'is_local_client_enabled'));
@@ -264,35 +266,35 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       });
       await page.goto(address); await waitIdle(page);
       const header = page.locator('.client-topbar .status');
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       const settings = page.locator('.client-settings-grid .status');
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor({ timeout: 6000 });
       const offset = await page.evaluate(() => window.__MOCK_CALLS__.length);
       const running = await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids);
-      await page.locator('.client-navigation').getByRole('button', { name: '网络', exact: true }).click();
-      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await nav(page, '网络').click();
+      await meshSwitch(page).click();
       await header.getByText('VPN 连接中', { exact: true }).waitFor();
       await page.waitForFunction(() => typeof window.__MOCK_RELEASE_START__ === 'function');
       assert.equal(await header.getByText('VPN 已连接', { exact: true }).count(), 0, 'native receipt without committed Core fd cannot imply connected');
       await page.evaluate(() => window.__MOCK_RELEASE_START__());
       await header.getByText('VPN 已连接', { exact: true }).waitFor();
       await page.evaluate(() => { window.__MOCK_FAIL_CORE_STOP__ = true; });
-      await page.getByRole('button', { name: '断开', exact: true }).click();
+      await meshSwitch(page).click();
       await header.getByText('VPN 尚未完全断开', { exact: true }).waitFor();
       const retry = page.getByRole('button', { name: '重试断开', exact: true });
       await retry.waitFor(); assert.equal(await retry.isEnabled(), true);
-      assert.equal(await page.getByRole('button', { name: '连接', exact: true }).count(), 0, 'cleanup failure must offer retry disconnect instead of reconnect');
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      assert.equal(await meshSwitch(page).isEnabled(), false, 'cleanup failure must offer retry disconnect instead of reconnect');
+      await nav(page, '设置').click();
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor();
       await page.evaluate(() => { window.__MOCK_FAIL_CORE_STOP__ = false; });
-      await page.locator('.client-navigation').getByRole('button', { name: '网络', exact: true }).click();
+      await nav(page, '网络').click();
       await retry.click();
       await header.getByText('VPN 未连接', { exact: true }).waitFor();
       await page.evaluate(() => { window.__MOCK_FAIL_START_VPN__ = true; });
-      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await meshSwitch(page).click();
       await page.getByRole('alert').getByText('VPN 连接失败，请检查后重试。', { exact: true }).waitFor();
       await header.getByText('VPN 未连接', { exact: true }).waitFor();
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       await settings.getByText('管理服务器认证通过', { exact: true }).waitFor();
       assert.deepEqual(running, [], 'cold management fixture has no running Core');
       assert.deepEqual(await page.evaluate(async () => (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids), [], 'failed start rolls back every data-plane instance');
@@ -316,8 +318,8 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       await page.goto(address); await waitIdle(page);
       await page.locator('.client-topbar .status').getByText('VPN 未连接', { exact: true }).waitFor();
       await page.getByRole('alert').getByText('VPN 权限已被系统撤销，请重新连接并授权。管理连接已保留。', { exact: true }).waitFor();
-      assert.equal(await page.getByRole('button', { name: '连接', exact: true }).isEnabled(), true);
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      assert.equal(await meshSwitch(page).isEnabled(), true);
+      await nav(page, '设置').click();
       await page.locator('.client-settings-grid .status').getByText('管理服务器认证通过', { exact: true }).waitFor();
       assert.equal(await page.evaluate(() => window.__MOCK_NATIVE_ENABLED__), false);
       const calls = await page.evaluate(() => window.__MOCK_CALLS__);
@@ -344,13 +346,15 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
         const bounds = await page.evaluate(() => {
           const bar = document.querySelector('.client-topbar'), actions = document.querySelector('.client-topbar-actions'), status = actions.querySelector('.status');
           const viewport = window.innerWidth;
+          const langEl = actions.querySelector('.language-switcher');
+          const langRect = langEl && getComputedStyle(langEl).display !== 'none' ? langEl.getBoundingClientRect() : null;
           return { viewport, pageWidth: document.documentElement.scrollWidth,
             barWidth: bar.scrollWidth, barClientWidth: bar.clientWidth,
             actionsRight: actions.getBoundingClientRect().right, statusRight: status.getBoundingClientRect().right,
             statusLeft: status.getBoundingClientRect().left, brandRight: document.querySelector('.client-brand').getBoundingClientRect().right,
             statusTop: status.getBoundingClientRect().top, statusBottom: status.getBoundingClientRect().bottom,
             barTop: bar.getBoundingClientRect().top, barBottom: bar.getBoundingClientRect().bottom,
-            languageLeft: actions.querySelector('.language-switcher').getBoundingClientRect().left };
+            languageLeft: langRect ? langRect.left : viewport };
         });
         assert.ok(bounds.pageWidth <= bounds.viewport + 1, `${platform} ${label} page overflow: ${JSON.stringify(bounds)}`);
         assert.ok(bounds.barWidth <= bounds.barClientWidth + 1, `${platform} ${label} topbar overflow: ${JSON.stringify(bounds)}`);
@@ -361,7 +365,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       };
       await assertHeaderFits(vpnLabel);
       assert.equal(await page.getByRole('button', { name: '新建网络', exact: true }).isEnabled(), true);
-      await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+      await nav(page, '设置').click();
       const settings = page.locator('.client-settings-grid .status');
       await settings.getByText('正在验证设备身份', { exact: true }).waitFor({ timeout: 6000 });
       await page.locator('.management-device-id code').getByText(managementDeviceId, { exact: true }).waitFor();
@@ -378,20 +382,20 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
         await assertHeaderFits(label);
       }
       await page.evaluate(() => { window.__MOCK_MANAGEMENT_STATUS__ = 'unknown'; });
-      await page.locator('.language-switcher select').selectOption('en');
+      await page.getByRole('combobox', { name: /语言|Language/ }).filter({ visible: true }).first().selectOption('en');
       await settings.getByText('Management authorization status unknown', { exact: true }).waitFor({ timeout: 6000 });
       await assertHeaderFits('Management authorization status unknown');
-      await page.locator('.language-switcher select').selectOption('zh-CN');
+      await page.getByRole('combobox', { name: /语言|Language/ }).filter({ visible: true }).first().selectOption('zh-CN');
       await settings.getByText('管理服务器认证状态未知', { exact: true }).waitFor();
       if (platform === 'android') {
-        await page.locator('.client-navigation').getByRole('button', { name: '网络', exact: true }).click();
-        await page.getByRole('button', { name: '连接', exact: true }).click();
+        await nav(page, '网络').click();
+        await meshSwitch(page).click();
         await header.getByText('VPN 已连接', { exact: true }).waitFor();
-        await page.getByRole('button', { name: '断开', exact: true }).click();
+        await meshSwitch(page).click();
         await header.getByText('VPN 未连接', { exact: true }).waitFor();
         assert.equal(await page.getByRole('button', { name: '新建网络', exact: true }).isEnabled(), true);
         assert.equal(await page.getByRole('button', { name: '导入配置', exact: true }).isEnabled(), true);
-        await page.locator('.client-navigation').getByRole('button', { name: '设置', exact: true }).click();
+        await nav(page, '设置').click();
         await settings.getByText('管理服务器认证状态未知', { exact: true }).waitFor();
         await page.locator('.management-device-id code').getByText(managementDeviceId, { exact: true }).waitFor();
         await page.getByRole('button', { name: '复制设备 ID', exact: true }).click();

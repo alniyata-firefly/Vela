@@ -63,13 +63,16 @@ impl SharedIfConfigClaims {
             )
     }
 
-    fn ipv6_destinations(&self) -> impl Iterator<Item = Ipv6Cidr> + '_ {
-        self.ipv6_addresses.iter().map(Ipv6Inet::network).chain(
-            self.ipv6_routes
-                .iter()
-                .filter_map(|route| Ipv6Inet::new(route.address, route.prefix).ok())
-                .map(|route| route.network()),
-        )
+    fn ipv6_destinations(&self) -> impl Iterator<Item = (Ipv6Cidr, bool)> + '_ {
+        self.ipv6_addresses
+            .iter()
+            .map(|ip| (ip.network(), false))
+            .chain(
+                self.ipv6_routes
+                    .iter()
+                    .filter_map(|route| Ipv6Inet::new(route.address, route.prefix).ok())
+                    .map(|route| (route.network(), true)),
+            )
     }
 }
 
@@ -129,11 +132,23 @@ impl SharedIfConfig {
                     other
                         .ipv4_destinations()
                         .find(|(existing, existing_is_route)| {
-                            !(requested_is_route
+                            if requested_is_route
                                 && *existing_is_route
                                 && requested == magic_dns
-                                && *existing == magic_dns)
-                                && ipv4_cidrs_overlap(requested, *existing)
+                                && *existing == magic_dns
+                            {
+                                return false;
+                            }
+                            // Allow catch-all proxy routes (/0 or /1) to coexist with more-specific
+                            // mesh subnets/routes (/2..=/32); dispatcher resolves via LPM.
+                            let requested_catch_all =
+                                requested_is_route && requested.network_length() <= 1;
+                            let existing_catch_all =
+                                *existing_is_route && existing.network_length() <= 1;
+                            if requested_catch_all != existing_catch_all {
+                                return false;
+                            }
+                            ipv4_cidrs_overlap(requested, *existing)
                         })
                 {
                     return Err(SharedIfConfigConflict {
@@ -144,10 +159,20 @@ impl SharedIfConfig {
                     .into());
                 }
             }
-            for requested in claims.ipv6_destinations() {
-                if let Some(existing) = other
-                    .ipv6_destinations()
-                    .find(|existing| ipv6_cidrs_overlap(requested, *existing))
+            for (requested, requested_is_route) in claims.ipv6_destinations() {
+                if let Some((existing, _)) =
+                    other
+                        .ipv6_destinations()
+                        .find(|(existing, existing_is_route)| {
+                            let requested_catch_all =
+                                requested_is_route && requested.network_length() <= 1;
+                            let existing_catch_all =
+                                *existing_is_route && existing.network_length() <= 1;
+                            if requested_catch_all != existing_catch_all {
+                                return false;
+                            }
+                            ipv6_cidrs_overlap(requested, *existing)
+                        })
                 {
                     return Err(SharedIfConfigConflict {
                         requested: requested.to_string(),

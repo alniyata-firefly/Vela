@@ -440,8 +440,7 @@ impl Peer {
             .iter()
             .filter_map(|entry| {
                 let conn = entry.value();
-                (!conn.is_closed() && conn.tunnel_type() == Some("reality"))
-                    .then(|| conn.clone())
+                (!conn.is_closed() && conn.tunnel_type() == Some("reality")).then(|| conn.clone())
             })
             .collect();
         if candidates.len() < 2 {
@@ -1206,7 +1205,10 @@ mod tests {
             }
             pinned.push((key, chosen));
         }
-        assert!(lane0_flows > 0 && lane1_flows > 0, "expected traffic across both lanes: {lane0_flows} vs {lane1_flows}");
+        assert!(
+            lane0_flows > 0 && lane1_flows > 0,
+            "expected traffic across both lanes: {lane0_flows} vs {lane1_flows}"
+        );
 
         // Existing flows remain strictly pinned to their bound lane.
         for (key, expected) in pinned {

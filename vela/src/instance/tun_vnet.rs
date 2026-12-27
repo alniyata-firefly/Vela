@@ -95,7 +95,8 @@ fn open_tun_fd_with_ifr(ifr: &mut IfReq) -> io::Result<OwnedFd> {
     }
 
     // Enable full TSO4/TSO6/USO4/USO6 offload; fall back to TSO4/TSO6 on kernels < 6.2.
-    let full_offload = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN | TUN_F_USO4 | TUN_F_USO6;
+    let full_offload =
+        TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN | TUN_F_USO4 | TUN_F_USO6;
     let basic_offload = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
     let rc_off = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, full_offload) };
     if rc_off < 0 {
@@ -166,7 +167,10 @@ pub(crate) fn open_linux_vnet_tun_multi(
     let first_fd = match open_tun_fd_with_ifr(&mut ifr) {
         Ok(fd) => fd,
         Err(err) => {
-            tracing::debug!(?err, "IFF_MULTI_QUEUE unavailable; falling back to single-queue TUN");
+            tracing::debug!(
+                ?err,
+                "IFF_MULTI_QUEUE unavailable; falling back to single-queue TUN"
+            );
             let (fd, ifname) = open_linux_vnet_tun(dev_name)?;
             return Ok((vec![fd], ifname));
         }
@@ -272,7 +276,10 @@ fn parse_gro_candidate(pkt: &[u8]) -> Option<GroTcpMeta> {
         return None;
     }
     let flags = pkt[ip_hdr_len + 13];
-    if (flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST | TCP_FLAG_URG | TCP_FLAG_ECE | TCP_FLAG_CWR)) != 0 {
+    if (flags
+        & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST | TCP_FLAG_URG | TCP_FLAG_ECE | TCP_FLAG_CWR))
+        != 0
+    {
         return None;
     }
     let payload_len = pkt.len() - ip_hdr_len - tcp_hdr_len;
@@ -372,7 +379,14 @@ pub(crate) fn try_coalesce_tcp_gro(
         return false;
     };
     let mut expected_seq = meta.seq.wrapping_add(meta.payload_len as u32);
-    if !gro_can_append(first_pkt, &meta, second_pkt, &second_meta, expected_seq, first_pkt.len()) {
+    if !gro_can_append(
+        first_pkt,
+        &meta,
+        second_pkt,
+        &second_meta,
+        expected_seq,
+        first_pkt.len(),
+    ) {
         return false;
     }
 
@@ -403,7 +417,14 @@ pub(crate) fn try_coalesce_tcp_gro(
             break;
         };
         let cur_ip_len = out.len() - VIRTIO_NET_HDR_LEN;
-        if !gro_can_append(first_pkt, &meta, next_pkt, &next_meta, expected_seq, cur_ip_len) {
+        if !gro_can_append(
+            first_pkt,
+            &meta,
+            next_pkt,
+            &next_meta,
+            expected_seq,
+            cur_ip_len,
+        ) {
             break;
         }
         let next_pkt_owned = queue.pop_front().unwrap();
@@ -515,10 +536,7 @@ impl Stream for VnetTunStream {
             // Plain single packet (ICMP/DNS/SYN/ACK): strip 10-byte zero VirtioNetHdr in-place.
             pkt_buf.copy_within(offset + VIRTIO_NET_HDR_LEN..offset + n, offset);
             pkt_buf.truncate(offset + n - VIRTIO_NET_HDR_LEN);
-            return Poll::Ready(Some(Ok(ZCPacket::new_from_buf(
-                pkt_buf,
-                ZCPacketType::NIC,
-            ))));
+            return Poll::Ready(Some(Ok(ZCPacket::new_from_buf(pkt_buf, ZCPacketType::NIC))));
         }
     }
 }
@@ -731,7 +749,9 @@ mod tests {
         pkt[6] = IPPROTO_TCP;
         pkt[7] = 64;
         pkt[8..24].copy_from_slice(&[0xfd, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        pkt[24..40].copy_from_slice(&[0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11]);
+        pkt[24..40].copy_from_slice(&[
+            0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ]);
 
         pkt[40..42].copy_from_slice(&45001u16.to_be_bytes());
         pkt[42..44].copy_from_slice(&443u16.to_be_bytes());
@@ -776,7 +796,10 @@ mod tests {
             let l4_len = (b.len() - 20) as u16;
             let pseudo = ipv4_pseudo_sum(b, IPPROTO_TCP, l4_len);
             assert_eq!(checksum_fold(checksum_add_slice(pseudo, &b[20..])), 0xFFFF);
-            assert_eq!(u32::from_be_bytes(b[24..28].try_into().unwrap()), 1000 + (i as u32) * 1400);
+            assert_eq!(
+                u32::from_be_bytes(b[24..28].try_into().unwrap()),
+                1000 + (i as u32) * 1400
+            );
             assert_eq!((b[33] & TCP_FLAG_PSH) != 0, i == 3);
         }
         let first4 = q4.pop_front().unwrap();
@@ -801,7 +824,10 @@ mod tests {
             let l4_len = (b.len() - 40) as u32;
             let pseudo = ipv6_pseudo_sum(b, IPPROTO_TCP, l4_len);
             assert_eq!(checksum_fold(checksum_add_slice(pseudo, &b[40..])), 0xFFFF);
-            assert_eq!(u32::from_be_bytes(b[44..48].try_into().unwrap()), 2000 + (i as u32) * 1380);
+            assert_eq!(
+                u32::from_be_bytes(b[44..48].try_into().unwrap()),
+                2000 + (i as u32) * 1380
+            );
             assert_eq!((b[53] & TCP_FLAG_PSH) != 0, i == 3);
         }
         let first6 = q6.pop_front().unwrap();

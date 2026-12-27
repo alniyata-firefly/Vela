@@ -13,6 +13,7 @@ describe('management connection labels', () => {
   it('does not report management authorization or RPC readiness as a connected VPN', () => {
     const local = { ...snapshot, mode: { mode: 'normal' as const } };
     expect(clientConnectionStatus(local)).toEqual({ state: 'connecting', label: 'clientStarted' });
+    expect(clientConnectionStatus(local, 'stopped')).toEqual({ state: 'offline', label: 'clientPaused' });
     expect(clientConnectionStatus({ ...local, vpnConnected: true })).toEqual({ state: 'online', label: 'vpnConnected' });
     expect(clientConnectionStatus({ ...local, clientPaused: true })).toEqual({ state: 'offline', label: 'clientPaused' });
     expect(clientConnectionStatus({ ...local, platform: 'windows' }, 'stopped')).toEqual({ state: 'offline', label: 'clientPaused' });

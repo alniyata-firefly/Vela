@@ -2,8 +2,7 @@
 //! (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`).
 
 const IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 
 const MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
@@ -84,7 +83,10 @@ fn compress(
 }
 
 fn hash_single_chunk(key_words: &[u32; 8], input: &[u8], base_flags: u32) -> [u32; 8] {
-    assert!(input.len() <= 1024, "single-chunk helper supports <= 1024 bytes");
+    assert!(
+        input.len() <= 1024,
+        "single-chunk helper supports <= 1024 bytes"
+    );
     let mut cv = *key_words;
     let total_blocks = (input.len().max(1) + 63) / 64;
     for idx in 0..total_blocks {

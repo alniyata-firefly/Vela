@@ -16,16 +16,34 @@ import {
 } from '../../native/bridge';
 import { managementStatus } from '../lib/management-status';
 import { isThemeMode, useTheme } from '../lib/theme';
-import { Alert, Button, Dialog, Field, Panel, Status, useNotice } from './ui';
+import type { LocalProxyConfig } from '../../native/local_proxy';
+import { ProxySettingsSection } from './ProxySettingsSection';
+import { Alert, Button, Dialog, Field, Panel, Status, Tabs, useNotice } from './ui';
 
 const LOG_LEVELS = ['off', 'warn', 'info', 'debug', 'trace'] as const;
 
-export function SettingsPanel({ session, snapshot }: { session: NativeSession; snapshot: SessionSnapshot }) {
+export function SettingsPanel({
+  session,
+  snapshot,
+  localProxyConfig,
+  proxyBusy,
+  onProxyConfigChange,
+  initialSection = 'general',
+}: {
+  session: NativeSession;
+  snapshot: SessionSnapshot;
+  localProxyConfig: LocalProxyConfig;
+  proxyBusy: boolean;
+  onProxyConfigChange: (next: LocalProxyConfig) => Promise<void>;
+  initialSection?: 'general' | 'proxy';
+}) {
   const { t, i18n } = useTranslation('client');
   const notice = useNotice();
+  const [section, setSection] = useState<'general' | 'proxy'>(initialSection);
   const [modeOpen, setModeOpen] = useState(false);
   const [managementOpen, setManagementOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [draft, setDraft] = useState<Mode>(() => structuredClone(snapshot.mode));
   const [address, setAddress] = useState('');
   const [token, setToken] = useState('');
@@ -152,13 +170,34 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
     }
   }
 
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
   return (
     <div className="form-stack">
       <div className="page-heading">
         <h1>{t('settings')}</h1>
       </div>
 
-      <div className="client-settings-grid">
+      <Tabs
+        items={[
+          { id: 'general', label: '通用与管理' },
+          { id: 'proxy', label: '代理设置' },
+        ]}
+        value={section}
+        onChange={next => setSection(next as 'general' | 'proxy')}
+      />
+
+      {section === 'proxy' ? (
+        <ProxySettingsSection
+          config={localProxyConfig}
+          busy={proxyBusy}
+          onConfigChange={onProxyConfigChange}
+        />
+      ) : (
+        <>
+          <div className="client-settings-grid">
         <Panel
           title={t('management')}
           action={
@@ -200,7 +239,7 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
           <Panel
             title={t('mode')}
             action={
-              <Button icon="settings" disabled={controlsBusy} onClick={() => void openMode()}>
+              <Button icon="settings" tone="ghost" disabled={controlsBusy} onClick={() => void openMode()}>
                 {t('mode')}
               </Button>
             }
@@ -212,7 +251,7 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
               <dd>{t(snapshot.serviceStatus)}</dd>
             </dl>
             <div className="actions setting-actions">
-              <Button icon="clock" disabled={controlsBusy} onClick={() => void openMode(true)}>
+              <Button icon="clock" tone="ghost" disabled={controlsBusy} onClick={() => void openMode(true)}>
                 {t('boot')}
               </Button>
             </div>
@@ -262,12 +301,13 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
           </Field>
           <div className="actions setting-actions">
             {snapshot.platform !== 'android' && (
-              <Button icon="server" onClick={() => void runOperation(openLogDirectory)}>
+              <Button icon="server" tone="ghost" onClick={() => void runOperation(openLogDirectory)}>
                 {t('openLog')}
               </Button>
             )}
             <Button
               icon="copy"
+              tone="ghost"
               onClick={() =>
                 void getLogDirPath()
                   .then(copyText)
@@ -281,18 +321,44 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
         </Panel>
       </div>
 
-      <div className="actions">
-        <Button icon="info" onClick={() => setAboutOpen(true)}>
+      <div className="actions settings-footer-actions">
+        <Button icon="info" tone="ghost" onClick={() => setAboutOpen(true)}>
           {t('about')}
         </Button>
         <Button
           icon="logout"
           tone="danger"
-          onClick={() => void exitApplication().catch(() => notice(t('nativeError'), 'error'))}
+          onClick={() => setExitConfirmOpen(true)}
         >
           {t('exit')}
         </Button>
       </div>
+
+      <Dialog
+        open={exitConfirmOpen}
+        title={t('exit')}
+        onClose={() => setExitConfirmOpen(false)}
+        footer={
+          <>
+            <Button tone="ghost" onClick={() => setExitConfirmOpen(false)}>
+              {t('cancel')}
+            </Button>
+            <Button
+              tone="danger"
+              onClick={() => {
+                setExitConfirmOpen(false);
+                void exitApplication().catch(() => notice(t('nativeError'), 'error'));
+              }}
+            >
+              {t('exit')}
+            </Button>
+          </>
+        }
+      >
+        <p className="entity-secondary">退出应用将断开当前网络与本地代理连接。</p>
+      </Dialog>
+        </>
+      )}
 
       <Dialog
         open={modeOpen}
@@ -535,7 +601,7 @@ export function SettingsPanel({ session, snapshot }: { session: NativeSession; s
 
       <Dialog open={aboutOpen} title={t('about')} onClose={() => setAboutOpen(false)}>
         <dl className="detail-list">
-          <dt>EasyTier GUI</dt>
+          <dt>Vela</dt>
           <dd>{guiVersion}</dd>
           <dt>Core</dt>
           <dd>{snapshot.version || '—'}</dd>

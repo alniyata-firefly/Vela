@@ -73,7 +73,12 @@ mod linux {
         rec_seq: [u8; 8],
     }
 
-    fn setsockopt_raw<T>(fd: RawFd, level: libc::c_int, optname: libc::c_int, val: &T) -> io::Result<()> {
+    fn setsockopt_raw<T>(
+        fd: RawFd,
+        level: libc::c_int,
+        optname: libc::c_int,
+        val: &T,
+    ) -> io::Result<()> {
         let rc = unsafe {
             libc::setsockopt(
                 fd,
@@ -99,7 +104,10 @@ mod linux {
             Tls13CipherSuite::Aes128GcmSha256 => {
                 let mut key = [0u8; 16];
                 if mat.key.len() != 16 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad aes128 key len"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "bad aes128 key len",
+                    ));
                 }
                 key.copy_from_slice(&mat.key);
                 let mut salt = [0u8; 4];
@@ -121,7 +129,10 @@ mod linux {
             Tls13CipherSuite::Aes256GcmSha384 => {
                 let mut key = [0u8; 32];
                 if mat.key.len() != 32 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad aes256 key len"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "bad aes256 key len",
+                    ));
                 }
                 key.copy_from_slice(&mat.key);
                 let mut salt = [0u8; 4];
@@ -143,7 +154,10 @@ mod linux {
             Tls13CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut key = [0u8; 32];
                 if mat.key.len() != 32 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad chacha20 key len"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "bad chacha20 key len",
+                    ));
                 }
                 key.copy_from_slice(&mat.key);
                 let cfg = Tls12CryptoInfoChaCha20Poly1305 {
@@ -192,13 +206,17 @@ mod linux {
         if let Some(mat) = tx_mat {
             match install_direction(fd, TLS_TX, mat) {
                 Ok(()) => act.tx = true,
-                Err(err) => tracing::debug!(%err, suite = ?mat.suite, "Linux kTLS TLS_TX setup declined"),
+                Err(err) => {
+                    tracing::debug!(%err, suite = ?mat.suite, "Linux kTLS TLS_TX setup declined")
+                }
             }
         }
         if let Some(mat) = rx_mat {
             match install_direction(fd, TLS_RX, mat) {
                 Ok(()) => act.rx = true,
-                Err(err) => tracing::debug!(%err, suite = ?mat.suite, "Linux kTLS TLS_RX setup declined"),
+                Err(err) => {
+                    tracing::debug!(%err, suite = ?mat.suite, "Linux kTLS TLS_RX setup declined")
+                }
             }
         }
         act

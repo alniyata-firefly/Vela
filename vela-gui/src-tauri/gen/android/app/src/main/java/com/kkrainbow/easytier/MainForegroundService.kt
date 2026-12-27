@@ -23,8 +23,8 @@ class MainForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("EasyTier is running")
-            .setContentText("EasyTier background service is active")
+            .setContentTitle("Vela is running")
+            .setContentText("Vela background service is active")
             .setSmallIcon(com.plugin.vpnservice.R.drawable.vpn_tile_icon)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -55,7 +55,7 @@ class MainForegroundService : Service() {
             try {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "easytier notice",
+                    "Vela",
                     NotificationManager.IMPORTANCE_LOW
                 )
                 val manager = getSystemService(NotificationManager::class.java)

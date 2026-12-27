@@ -114,6 +114,12 @@ impl CorePacketPlane {
         self.peer_manager.try_send_to_nic(packet);
     }
 
+    /// Deliver an inbound packet to the host NIC with async backpressure so local
+    /// TCP stacks (e.g. `CompatNetStack`) never trigger silent drops and RTO stalls.
+    pub async fn send_inbound_to_nic(&self, packet: HostPacket) -> bool {
+        self.peer_manager.send_to_nic(packet).await
+    }
+
     pub async fn send_ip_packet_to_peer(
         &self,
         packet: HostPacket,

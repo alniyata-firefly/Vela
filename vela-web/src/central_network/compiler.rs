@@ -96,14 +96,14 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
     let synthesized_acl = build_effective_acl_policy(intent, &members);
     let acl = compile_acl(synthesized_acl.as_ref(), &members, &intent.network_secret);
     let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
-    let proxy_exit_connectors = build_proxy_exit_peer_urls(&members);
     let managed_credentials: Vec<ManagedCredentialConfig> = credentials
         .iter()
         .map(|credential| compile_managed_credential(credential))
         .collect();
 
     let compiled_members = members
-        .into_iter()
+        .iter()
+        .copied()
         .map(|member| {
             let credential = member
                 .credential_id
@@ -127,6 +127,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
             let mut disable_inner_encryption_on_tls = None;
             let mut parallel_reality_lanes = None;
 
+            let mut member_networking_method = networking_method;
             match member.role {
                 MemberRole::ProxyExit => {
                     if let Some(exit) = &member.proxy_exit {
@@ -157,15 +158,25 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 }
                 MemberRole::Gateway => {
                     proxy_forward_by_system = Some(true);
-                    if !proxy_exit_connectors.is_empty() {
-                        member_peer_urls.extend(proxy_exit_connectors.iter().cloned());
+                    let allowed_exits =
+                        build_proxy_exit_peer_urls_for_member(&members, &member.device_id);
+                    if !allowed_exits.is_empty() {
+                        member_peer_urls.extend(allowed_exits);
                         disable_inner_encryption_on_tls = Some(true);
+                        if member_networking_method == NetworkingMethod::Standalone {
+                            member_networking_method = NetworkingMethod::Manual;
+                        }
                     }
                 }
                 MemberRole::Mesh => {
-                    if !proxy_exit_connectors.is_empty() {
-                        member_peer_urls.extend(proxy_exit_connectors.iter().cloned());
+                    let allowed_exits =
+                        build_proxy_exit_peer_urls_for_member(&members, &member.device_id);
+                    if !allowed_exits.is_empty() {
+                        member_peer_urls.extend(allowed_exits);
                         disable_inner_encryption_on_tls = Some(true);
+                        if member_networking_method == NetworkingMethod::Standalone {
+                            member_networking_method = NetworkingMethod::Manual;
+                        }
                     }
                 }
             }
@@ -179,7 +190,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 hostname: member.hostname.clone(),
                 network_name: Some(intent.network_name.clone()),
                 network_secret: (!temporary).then(|| intent.network_secret.clone()),
-                networking_method: Some(networking_method as i32),
+                networking_method: Some(member_networking_method as i32),
                 public_server_url: public_server_url.clone(),
                 peer_urls: member_peer_urls,
                 listener_urls: member_listeners,
@@ -227,6 +238,137 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
             })
         })
         .collect::<Result<Vec<_>, CompileError>>()?;
+
+    Ok(CompiledNetwork {
+        members: compiled_members,
+    })
+}
+
+/// Compile the tenant's standalone proxy plane (completely decoupled from user mesh networks).
+///
+/// Standalone `ProxyExit` nodes expose direct pure-L3 REALITY listeners (`mode=l3`, handled by
+/// `NativeL3ExitServer` with exit-local `100.127.0.0/16` + `fd7e:5645:4c41:e000::/64` slot
+/// isolation), while `ProxyClient` devices run in pure `Standalone` mode with zero mesh peering
+/// to exits — dialing `VelaNative` exits directly through `NativeL3ClientPool` and coexisting
+/// cleanly with arbitrary user mesh networks via shared TUN LPM.
+pub fn compile_standalone_proxy_plane(
+    plane: &crate::db::ProxyPlaneConfigRecord,
+    exits: &[crate::db::ProxyExitRecord],
+    clients: &[crate::db::ProxyClientRecord],
+) -> Result<CompiledNetwork, CompileError> {
+    let active_exits: Vec<&crate::db::ProxyExitRecord> =
+        exits.iter().filter(|e| e.enabled).collect();
+    let exit_device_ids: HashSet<&str> =
+        active_exits.iter().map(|e| e.device_id.as_str()).collect();
+    let active_clients: Vec<&crate::db::ProxyClientRecord> = clients
+        .iter()
+        .filter(|c| c.enabled && !exit_device_ids.contains(c.device_id.as_str()))
+        .collect();
+
+    if active_exits.is_empty() && active_clients.is_empty() {
+        return Ok(CompiledNetwork {
+            members: Vec::new(),
+        });
+    }
+
+    let mut compiled_members = Vec::with_capacity(active_exits.len() + active_clients.len());
+
+    for exit in active_exits {
+        let member_id = Uuid::new_v5(
+            &plane.plane_instance_id,
+            format!("exit:{}", exit.device_id).as_bytes(),
+        );
+        let mut listener_urls = Vec::new();
+        if !exit.spec.reality_private_key.is_empty() && !exit.spec.reality_short_id.is_empty() {
+            let sni = if exit.spec.reality_sni.is_empty() {
+                "www.microsoft.com"
+            } else {
+                exit.spec.reality_sni.as_str()
+            };
+            let port = if exit.spec.reality_listen_port == 0 {
+                443
+            } else {
+                exit.spec.reality_listen_port
+            };
+            listener_urls.push(format!(
+                "reality://0.0.0.0:{port}?dest={sni}:443&private_key={}&short_id={}&mode=l3",
+                exit.spec.reality_private_key, exit.spec.reality_short_id
+            ));
+        }
+        let mut network_config = NetworkConfig {
+            prefer_ipv6: Some(true),
+            instance_id: Some(plane.plane_instance_id.to_string()),
+            dhcp: Some(false),
+            virtual_ipv4: Some(exit.virtual_ipv4.clone()),
+            network_length: Some(16),
+            hostname: Some(exit.name.clone()),
+            network_name: Some(plane.plane_network_name.clone()),
+            network_secret: Some(plane.plane_network_secret.clone()),
+            networking_method: Some(NetworkingMethod::Standalone as i32),
+            listener_urls,
+            enable_exit_node: Some(true),
+            proxy_forward_by_system: Some(true),
+            disable_udp_hole_punching: Some(true),
+            member_role: Some(MemberRole::ProxyExit.as_str().to_owned()),
+            parallel_reality_lanes: Some(exit.spec.parallel_lanes.clamp(1, 8)),
+            disable_inner_encryption_on_tls: Some(exit.spec.disable_inner_encryption_on_tls),
+            ..Default::default()
+        };
+        ensure_p2p_listener(&mut network_config);
+        validate_member_config(&network_config).map_err(|error| {
+            CompileError::InvalidMemberConfig {
+                member_id,
+                reason: format!("{error:#}"),
+            }
+        })?;
+        compiled_members.push(CompiledMember {
+            member_id,
+            device_id: exit.device_id.clone(),
+            network_config,
+        });
+    }
+
+    for client in active_clients {
+        let member_id = Uuid::new_v5(
+            &plane.plane_instance_id,
+            format!("client:{}", client.device_id).as_bytes(),
+        );
+        let mut network_config = NetworkConfig {
+            prefer_ipv6: Some(true),
+            instance_id: Some(plane.plane_instance_id.to_string()),
+            dhcp: Some(false),
+            virtual_ipv4: Some(client.virtual_ipv4.clone()),
+            // Tiny /30 point-to-point local proxy TUN IP so it never claims 100.127.0.0/16
+            // or collides with any user mesh subnet.
+            network_length: Some(30),
+            hostname: None,
+            network_name: Some(plane.plane_network_name.clone()),
+            network_secret: Some(plane.plane_network_secret.clone()),
+            networking_method: Some(NetworkingMethod::Standalone as i32),
+            peer_urls: Vec::new(),
+            member_role: Some("proxy_client".to_owned()),
+            disable_udp_hole_punching: Some(true),
+            ..Default::default()
+        };
+        ensure_p2p_listener(&mut network_config);
+        validate_member_config(&network_config).map_err(|error| {
+            CompileError::InvalidMemberConfig {
+                member_id,
+                reason: format!("{error:#}"),
+            }
+        })?;
+        compiled_members.push(CompiledMember {
+            member_id,
+            device_id: client.device_id.clone(),
+            network_config,
+        });
+    }
+
+    compiled_members.sort_by(|left, right| {
+        left.device_id
+            .cmp(&right.device_id)
+            .then_with(|| left.member_id.cmp(&right.member_id))
+    });
 
     Ok(CompiledNetwork {
         members: compiled_members,
@@ -768,7 +910,10 @@ fn validate_protocol_target(rule_id: &str, target: &AclProtocolTarget) -> Result
     Ok(())
 }
 
-fn build_proxy_exit_peer_urls(members: &[&NetworkMemberIntent]) -> Vec<String> {
+fn build_proxy_exit_peer_urls_for_member(
+    members: &[&NetworkMemberIntent],
+    target_device_id: &str,
+) -> Vec<String> {
     let mut urls = Vec::new();
     for member in members {
         if member.role != MemberRole::ProxyExit {
@@ -777,6 +922,9 @@ fn build_proxy_exit_peer_urls(members: &[&NetworkMemberIntent]) -> Vec<String> {
         let Some(exit) = &member.proxy_exit else {
             continue;
         };
+        if !exit.allows_member(target_device_id) {
+            continue;
+        }
         if exit.reality_public_key.is_empty() || exit.reality_short_id.is_empty() {
             continue;
         }
@@ -834,7 +982,19 @@ fn build_effective_acl_policy(
         })
         .map(|m| m.id)
         .collect();
-    if proxy_only_exits.is_empty() {
+    let restricted_exits: Vec<(&NetworkMemberIntent, &super::model::ProxyExitSpec)> = members
+        .iter()
+        .filter_map(|m| {
+            if m.role == MemberRole::ProxyExit {
+                let spec = m.proxy_exit.as_ref()?;
+                if spec.restrict_to_allowed_members {
+                    return Some((*m, spec));
+                }
+            }
+            None
+        })
+        .collect();
+    if proxy_only_exits.is_empty() && restricted_exits.is_empty() {
         return intent.acl_policy.clone();
     }
     let mut policy = intent.acl_policy.clone().unwrap_or_default();
@@ -855,24 +1015,50 @@ fn build_effective_acl_policy(
             }
         }
     }
-    if destinations.is_empty() {
-        return Some(policy);
+    let mut injected = Vec::with_capacity(proxy_only_exits.len() + restricted_exits.len());
+    if !destinations.is_empty() {
+        for exit_id in proxy_only_exits {
+            injected.push(AclRule {
+                id: format!("builtin-proxy-only-{exit_id}"),
+                name: "ProxyOnly one-way isolation".to_owned(),
+                enabled: true,
+                action: AclAction::Deny,
+                sources: vec![AclSource::Member { member_id: exit_id }],
+                destinations: destinations.clone(),
+                protocols: vec![AclProtocolTarget {
+                    protocol: AclProtocol::Any,
+                    ports: Vec::new(),
+                    stateful: false,
+                }],
+            });
+        }
     }
-    let mut injected = Vec::with_capacity(proxy_only_exits.len());
-    for exit_id in proxy_only_exits {
-        injected.push(AclRule {
-            id: format!("builtin-proxy-only-{exit_id}"),
-            name: "ProxyOnly one-way isolation".to_owned(),
-            enabled: true,
-            action: AclAction::Deny,
-            sources: vec![AclSource::Member { member_id: exit_id }],
-            destinations: destinations.clone(),
-            protocols: vec![AclProtocolTarget {
-                protocol: AclProtocol::Any,
-                ports: Vec::new(),
-                stateful: false,
-            }],
-        });
+    for (exit_member, spec) in restricted_exits {
+        let denied_sources: Vec<AclSource> = members
+            .iter()
+            .filter(|m| m.role != MemberRole::ProxyExit && !spec.allows_member(&m.device_id))
+            .map(|m| AclSource::Member { member_id: m.id })
+            .collect();
+        if !denied_sources.is_empty() {
+            injected.push(AclRule {
+                id: format!("builtin-proxy-exit-allowlist-{}", exit_member.id),
+                name: "ProxyExit authorized members only".to_owned(),
+                enabled: true,
+                action: AclAction::Deny,
+                sources: denied_sources,
+                destinations: vec![AclDestination::Member {
+                    member_id: exit_member.id,
+                }],
+                protocols: vec![AclProtocolTarget {
+                    protocol: AclProtocol::Any,
+                    ports: Vec::new(),
+                    stateful: false,
+                }],
+            });
+        }
+    }
+    if injected.is_empty() {
+        return Some(policy);
     }
     injected.extend(policy.rules);
     policy.rules = injected;
@@ -2101,11 +2287,9 @@ mod tests {
             compiled_exit.network_config.disable_inner_encryption_on_tls,
             Some(true)
         );
-        assert!(compiled_exit
-            .network_config
-            .listener_urls
-            .iter()
-            .any(|u| u.starts_with("reality://0.0.0.0:443?dest=www.microsoft.com:443&private_key=")));
+        assert!(compiled_exit.network_config.listener_urls.iter().any(|u| {
+            u.starts_with("reality://0.0.0.0:443?dest=www.microsoft.com:443&private_key=")
+        }));
 
         let reality_peers: Vec<_> = compiled_client
             .network_config
@@ -2123,6 +2307,190 @@ mod tests {
         assert!(inbound_rules.iter().any(|r| {
             r.action == vela::proto::acl::Action::Drop as i32
                 && r.source_groups.contains(&member_group_name(exit.id))
+        }));
+    }
+
+    #[test]
+    fn compiles_standalone_proxy_plane_without_any_mesh_network() {
+        let mut exit_spec = super::super::model::ProxyExitSpec {
+            region: "HK".to_owned(),
+            public_endpoints: vec!["198.51.100.20:443".to_owned()],
+            isolation: ProxyIsolationMode::ProxyOnly,
+            parallel_lanes: 2,
+            ..Default::default()
+        };
+        exit_spec.ensure_generated_keys();
+
+        let plane = crate::db::ProxyPlaneConfigRecord {
+            plane_instance_id: Uuid::from_u128(555),
+            plane_network_name: "vela-proxy-test".to_owned(),
+            plane_network_secret: "secret-proxy-only".to_owned(),
+            policy: vela_routing::ProxyPolicyBundle::default(),
+            revision_sha256: "rev".to_owned(),
+        };
+        let exits = vec![crate::db::ProxyExitRecord {
+            device_id: Uuid::from_u128(1).to_string(),
+            name: "hk-exit".to_owned(),
+            region: "HK".to_owned(),
+            virtual_ipv4: "100.127.0.10".to_owned(),
+            spec: exit_spec,
+            enabled: true,
+        }];
+        let clients = vec![crate::db::ProxyClientRecord {
+            device_id: Uuid::from_u128(2).to_string(),
+            virtual_ipv4: "100.127.1.1".to_owned(),
+            enabled: true,
+        }];
+
+        let compiled = compile_standalone_proxy_plane(&plane, &exits, &clients).unwrap();
+        assert_eq!(compiled.members.len(), 2);
+        let c_exit = compiled
+            .members
+            .iter()
+            .find(|m| m.device_id == exits[0].device_id)
+            .unwrap();
+        let c_client = compiled
+            .members
+            .iter()
+            .find(|m| m.device_id == clients[0].device_id)
+            .unwrap();
+        assert_eq!(
+            c_exit.network_config.networking_method,
+            Some(NetworkingMethod::Standalone as i32)
+        );
+        assert!(
+            c_exit
+                .network_config
+                .listener_urls
+                .iter()
+                .any(|u| u.starts_with("reality://") && u.contains("mode=l3"))
+        );
+        // Proxy client runs in pure Standalone mode with zero mesh peer_urls — it dials
+        // VelaNative exits directly through NativeL3ClientPool.
+        assert_eq!(
+            c_client.network_config.networking_method,
+            Some(NetworkingMethod::Standalone as i32)
+        );
+        assert!(c_client.network_config.peer_urls.is_empty());
+        assert_eq!(
+            c_client.network_config.member_role.as_deref(),
+            Some("proxy_client")
+        );
+        assert_eq!(
+            c_client.network_config.virtual_ipv4.as_deref(),
+            Some("100.127.1.1")
+        );
+        assert_eq!(c_client.network_config.network_length, Some(30));
+
+        // Pure external-subscription client (0 native exits) compiles cleanly in Standalone mode.
+        let ext_only = compile_standalone_proxy_plane(&plane, &[], &clients).unwrap();
+        assert_eq!(ext_only.members.len(), 1);
+        assert_eq!(
+            ext_only.members[0].network_config.networking_method,
+            Some(NetworkingMethod::Standalone as i32)
+        );
+    }
+
+    #[test]
+    fn proxy_exit_member_allowlist_excludes_unauthorized_mobile_member() {
+        let mut exit_spec = super::super::model::ProxyExitSpec {
+            region: "HK".to_owned(),
+            public_endpoints: vec!["198.51.100.30:443".to_owned()],
+            isolation: ProxyIsolationMode::ProxyOnly,
+            parallel_lanes: 2,
+            restrict_to_allowed_members: true,
+            allowed_member_device_ids: vec!["gateway-linux".to_owned()],
+            ..Default::default()
+        };
+        exit_spec.ensure_generated_keys();
+
+        let exit_member = NetworkMemberIntent {
+            id: Uuid::from_u128(10),
+            device_id: "vps-hk".to_owned(),
+            hostname: Some("hk-exit".to_owned()),
+            virtual_ipv4: None,
+            allocated_ipv4: None,
+            config_override: None,
+            credential_id: None,
+            acl_group_secret: None,
+            role: MemberRole::ProxyExit,
+            proxy_exit: Some(exit_spec),
+        };
+        let gateway_member = NetworkMemberIntent {
+            id: Uuid::from_u128(11),
+            device_id: "gateway-linux".to_owned(),
+            hostname: Some("lan-gw".to_owned()),
+            virtual_ipv4: None,
+            allocated_ipv4: None,
+            config_override: None,
+            credential_id: None,
+            acl_group_secret: None,
+            role: MemberRole::Gateway,
+            proxy_exit: None,
+        };
+        let mobile_member = NetworkMemberIntent {
+            id: Uuid::from_u128(12),
+            device_id: "android-phone".to_owned(),
+            hostname: Some("phone".to_owned()),
+            virtual_ipv4: None,
+            allocated_ipv4: None,
+            config_override: None,
+            credential_id: None,
+            acl_group_secret: None,
+            role: MemberRole::Mesh,
+            proxy_exit: None,
+        };
+
+        let intent = CentralNetworkIntent {
+            id: Uuid::from_u128(999),
+            user_id: 1,
+            display_name: "Home Mesh".to_owned(),
+            network_name: "home-mesh".to_owned(),
+            network_secret: "secret".to_owned(),
+            virtual_cidr: Some("10.144.144.0/24".to_owned()),
+            mode: NetworkMode::Standalone,
+            secure_mode: false,
+            prefer_ipv6: true,
+            transport: Default::default(),
+            acl_policy: None,
+            credentials: Vec::new(),
+            members: vec![
+                exit_member.clone(),
+                gateway_member.clone(),
+                mobile_member.clone(),
+            ],
+        };
+        let compiled = compile(&intent).unwrap();
+        let gw_cfg = &compiled
+            .members
+            .iter()
+            .find(|m| m.device_id == "gateway-linux")
+            .unwrap()
+            .network_config;
+        let mobile_cfg = &compiled
+            .members
+            .iter()
+            .find(|m| m.device_id == "android-phone")
+            .unwrap()
+            .network_config;
+        let exit_cfg = &compiled
+            .members
+            .iter()
+            .find(|m| m.device_id == "vps-hk")
+            .unwrap()
+            .network_config;
+
+        // Authorized gateway receives the 2 REALITY lanes to the proxy exit.
+        assert_eq!(gw_cfg.peer_urls.len(), 2);
+        // Unauthorized mobile phone receives ZERO proxy exit peer URLs (pure mesh only).
+        assert!(mobile_cfg.peer_urls.is_empty());
+        // Exit ACL blocks unauthorized mobile member from reaching the exit.
+        let exit_acl = exit_cfg.acl.as_ref().expect("exit ACL must exist");
+        let inbound_rules = &exit_acl.acl_v1.as_ref().unwrap().chains[0].rules;
+        assert!(inbound_rules.iter().any(|r| {
+            r.action == vela::proto::acl::Action::Drop as i32
+                && r.source_groups
+                    .contains(&member_group_name(mobile_member.id))
         }));
     }
 }

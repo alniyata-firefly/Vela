@@ -11,7 +11,12 @@
 //! - Cleanly detaches both TC-BPF filters on shutdown; falls back silently to kernel forwarding if
 //!   unprivileged or unsupported.
 
-#[cfg(all(target_os = "linux", not(mobile), target_endian = "little", feature = "tun"))]
+#[cfg(all(
+    target_os = "linux",
+    not(mobile),
+    target_endian = "little",
+    feature = "tun"
+))]
 mod linux_impl {
     use std::{
         collections::HashMap,
@@ -40,9 +45,7 @@ mod linux_impl {
                 bpf_map_lookup_percpu_elem, bpf_map_update_elem, bpf_prog_load_with_license,
                 num_possible_cpus, parse_bpf_elf,
             },
-            netlink::{
-                tc_attach_ingress_bpf, tc_detach_ingress_bpf, tc_ensure_clsact,
-            },
+            netlink::{tc_attach_ingress_bpf, tc_detach_ingress_bpf, tc_ensure_clsact},
         },
     };
 
@@ -357,12 +360,7 @@ mod linux_impl {
                         (parsed.insns[off + 1] & 0x0f) | (BPF_PSEUDO_MAP_FD << 4);
                     parsed.insns[off + 4..off + 8].copy_from_slice(&fd.to_le_bytes());
                 }
-                bpf_prog_load_with_license(
-                    BPF_PROG_TYPE_SCHED_CLS,
-                    &parsed.insns,
-                    func,
-                    b"GPL\0",
-                )
+                bpf_prog_load_with_license(BPF_PROG_TYPE_SCHED_CLS, &parsed.insns, func, b"GPL\0")
             };
 
             let tun_prog_fd = load_prog("classifier/tun", "vela_tc_nat_tun")?;
@@ -459,7 +457,10 @@ mod linux_impl {
         ]
     }
 
-    pub(super) fn parse_default_route_v4(content: &str, exclude_iface: &str) -> Option<(String, Ipv4Addr)> {
+    pub(super) fn parse_default_route_v4(
+        content: &str,
+        exclude_iface: &str,
+    ) -> Option<(String, Ipv4Addr)> {
         let mut best: Option<(u32, String, Ipv4Addr)> = None;
         for line in content.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
@@ -650,8 +651,7 @@ mod linux_impl {
         let wan_ifindex = ifname_to_index(&wan_name)
             .with_context(|| format!("interface '{wan_name}' has no ifindex"))?;
 
-        let (wan_v4_addr, wan_v6_addr) =
-            iface_addrs(&wan_name, mode == TcNatMode::ClientGateway);
+        let (wan_v4_addr, wan_v6_addr) = iface_addrs(&wan_name, mode == TcNatMode::ClientGateway);
         let tun_ipv4 = global_ctx
             .get_ipv4()
             .map(|inet| ipv4_to_be32(inet.address()))
@@ -764,7 +764,10 @@ mod linux_impl {
             if !flags.proxy_forward_by_system
                 || flags.no_tun
                 || flags.bpf_relay_mode.trim().eq_ignore_ascii_case("off")
-                || flags.bpf_relay_mode.trim().eq_ignore_ascii_case("userspace")
+                || flags
+                    .bpf_relay_mode
+                    .trim()
+                    .eq_ignore_ascii_case("userspace")
             {
                 return;
             }
@@ -789,9 +792,7 @@ mod linux_impl {
                     .filter(|n| !n.is_empty() && ifname_to_index(n).is_some())
                 {
                     ready_name
-                } else if !configured_dev.is_empty()
-                    && ifname_to_index(&configured_dev).is_some()
-                {
+                } else if !configured_dev.is_empty() && ifname_to_index(&configured_dev).is_some() {
                     configured_dev
                 } else {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -844,11 +845,8 @@ mod linux_impl {
                             "disabled".to_owned()
                         };
                         let v6_str = if cfg.has_v6 != 0 {
-                            let b: Vec<u8> = cfg
-                                .wan_ipv6
-                                .iter()
-                                .flat_map(|w| w.to_ne_bytes())
-                                .collect();
+                            let b: Vec<u8> =
+                                cfg.wan_ipv6.iter().flat_map(|w| w.to_ne_bytes()).collect();
                             let arr: [u8; 16] = b.try_into().unwrap();
                             Ipv6Addr::from(arr).to_string()
                         } else {
@@ -932,10 +930,15 @@ mod linux_impl {
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(mobile), target_endian = "little", feature = "tun")))]
+#[cfg(not(all(
+    target_os = "linux",
+    not(mobile),
+    target_endian = "little",
+    feature = "tun"
+)))]
 mod stub_impl {
-    use tokio_util::sync::CancellationToken;
     use crate::common::global_ctx::ArcGlobalCtx;
+    use tokio_util::sync::CancellationToken;
 
     pub(crate) struct TcNatRuntime;
 
@@ -949,15 +952,31 @@ mod stub_impl {
     }
 }
 
-#[cfg(all(target_os = "linux", not(mobile), target_endian = "little", feature = "tun"))]
+#[cfg(all(
+    target_os = "linux",
+    not(mobile),
+    target_endian = "little",
+    feature = "tun"
+))]
 pub(crate) use linux_impl::TcNatRuntime;
-#[cfg(not(all(target_os = "linux", not(mobile), target_endian = "little", feature = "tun")))]
+#[cfg(not(all(
+    target_os = "linux",
+    not(mobile),
+    target_endian = "little",
+    feature = "tun"
+)))]
 pub(crate) use stub_impl::TcNatRuntime;
 
-#[cfg(all(test, target_os = "linux", not(mobile), target_endian = "little", feature = "tun"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(mobile),
+    target_endian = "little",
+    feature = "tun"
+))]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
     use super::linux_impl::{parse_default_route_v4, parse_default_route_v6};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn parses_gcp_proc_net_routes_v4_and_v6() {

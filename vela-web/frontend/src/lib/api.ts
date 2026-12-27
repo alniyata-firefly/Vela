@@ -203,6 +203,8 @@ export interface ProxyExitView {
   reality_listen_port: number;
   parallel_lanes: number;
   disable_inner_encryption_on_tls: boolean;
+  restrict_to_allowed_members?: boolean;
+  allowed_member_device_ids?: string[];
 }
 
 export interface ProxyExitUpdateReq {
@@ -214,6 +216,44 @@ export interface ProxyExitUpdateReq {
   parallel_lanes?: number;
   disable_inner_encryption_on_tls?: boolean;
   rotate_reality_keys?: boolean;
+  restrict_to_allowed_members?: boolean;
+  allowed_member_device_ids?: string[];
+}
+
+export interface StandaloneProxyExit {
+  device_id: string;
+  name: string;
+  hostname?: string | null;
+  alias?: string | null;
+  virtual_ipv4: string;
+  online: boolean;
+  enabled: boolean;
+  proxy_exit: ProxyExitView;
+}
+
+export interface UpsertProxyExitReq {
+  device_id: string;
+  name?: string;
+  enabled?: boolean;
+  proxy_exit: ProxyExitUpdateReq;
+}
+
+export interface UpdateProxyExitReq {
+  name?: string;
+  enabled?: boolean;
+  proxy_exit?: ProxyExitUpdateReq;
+}
+
+export interface ProxyClientDevice {
+  device_id: string;
+  label: string;
+  hostname: string;
+  alias: string;
+  device_os: string;
+  online: boolean;
+  is_proxy_exit: boolean;
+  proxy_enabled: boolean;
+  virtual_ipv4?: string | null;
 }
 
 export interface PolicyGroupFilter {
@@ -238,51 +278,157 @@ export interface PolicyGroupSpec {
   region_priority: string[];
 }
 
+export interface TransportSpec {
+  network: string;
+  tls: boolean;
+  server_name?: string | null;
+  alpn: string[];
+  skip_cert_verify: boolean;
+  reality_public_key?: string | null;
+  reality_short_id?: string | null;
+  fingerprint?: string | null;
+  ws_path?: string | null;
+  ws_headers: Record<string, string>;
+  grpc_service_name?: string | null;
+}
+
+export type ProtocolSpec =
+  | { protocol: 'vless'; uuid: string; flow?: string | null }
+  | { protocol: 'trojan'; password: string }
+  | { protocol: 'shadowsocks'; method: string; password: string }
+  | { protocol: 'vmess'; uuid: string; alter_id: number; security: string }
+  | {
+      protocol: 'hysteria2';
+      password: string;
+      obfs?: string | null;
+      obfs_password?: string | null;
+      up_mbps?: number | null;
+      down_mbps?: number | null;
+    }
+  | { protocol: 'tuic'; uuid: string; password: string; congestion_control?: string | null };
+
+export interface ExternalOutboundConfig {
+  server: string;
+  port: number;
+  transport: TransportSpec;
+  protocol: ProtocolSpec;
+  udp: boolean;
+}
+
+export interface NativeL3OutboundConfig {
+  public_endpoints: string[];
+  reality_public_key: string;
+  reality_short_id: string;
+  reality_sni: string;
+  reality_listen_port: number;
+  parallel_lanes: number;
+  fingerprint?: string | null;
+}
+
+export interface OutboundEndpointSpec {
+  id: string;
+  name: string;
+  kind: 'mesh' | 'vela_native' | 'external' | 'direct' | 'reject' | string;
+  region: string;
+  tags: string[];
+  native_peer_ip?: string | null;
+  native_member_id?: string | null;
+  native_l3?: NativeL3OutboundConfig | null;
+  external?: ExternalOutboundConfig | null;
+  weight?: number;
+  enabled: boolean;
+}
+
+export type RuleCondition =
+  | { type: 'domain'; values: string[] }
+  | { type: 'domain_suffix'; values: string[] }
+  | { type: 'domain_keyword'; values: string[] }
+  | { type: 'domain_regex'; pattern: string }
+  | { type: 'ip_cidr'; values: string[] }
+  | { type: 'dst_port'; ports: string[] }
+  | { type: 'protocol'; values: string[] }
+  | { type: 'rule_set'; tags: string[] }
+  | { type: 'process_name'; values: string[] }
+  | { type: 'app_package'; values: string[] }
+  | { type: 'match_all' };
+
 export interface RuleSpec {
   id: string;
   name: string;
   enabled: boolean;
-  condition:
-    | { type: 'domain'; values: string[] }
-    | { type: 'domain_suffix'; values: string[] }
-    | { type: 'domain_keyword'; values: string[] }
-    | { type: 'ip_cidr'; values: string[] }
-    | { type: 'rule_set'; tags: string[] }
-    | { type: 'match_all' };
+  condition: RuleCondition;
   target: string;
+}
+
+export interface RuleSetSpec {
+  tag: string;
+  format: 'srs_binary' | 'plain_domain' | 'plain_ip_cidr' | string;
+  url?: string | null;
+  update_interval_secs: number;
+  sha256?: string | null;
+}
+
+export type DnsServerSpec =
+  | { type: 'magic_dns'; tag: string; accept_search_domain: boolean }
+  | { type: 'local'; tag: string }
+  | { type: 'udp'; tag: string; server: string; server_port: number; detour?: string | null }
+  | {
+      type: 'tls';
+      tag: string;
+      server: string;
+      server_port: number;
+      detour?: string | null;
+      domain_resolver?: string | null;
+    }
+  | {
+      type: 'https';
+      tag: string;
+      server: string;
+      server_port: number;
+      path: string;
+      detour?: string | null;
+      domain_resolver?: string | null;
+    }
+  | { type: 'fake_ip'; tag: string; inet4_range: string; inet6_range: string; ttl_secs: number }
+  | { type: 'reject'; tag: string }
+  | { type: 'predefined'; tag: string; records: Record<string, string[]> };
+
+export interface DnsRuleSpec {
+  id: string;
+  domains: string[];
+  domain_suffixes: string[];
+  domain_keywords: string[];
+  rule_sets: string[];
+  query_types: string[];
+  action: 'route' | 'reject';
+  server?: string | null;
+  expect_response_cidrs: string[];
+  expect_response_rule_sets: string[];
+}
+
+export type DnsMode = 'real_ip' | 'fake_ip';
+
+export interface DnsConfigSpec {
+  enabled: boolean;
+  mode?: DnsMode;
+  hijack_port_53: boolean;
+  reverse_mapping: boolean;
+  store_fakeip: boolean;
+  servers: DnsServerSpec[];
+  rules: DnsRuleSpec[];
+  final_server: string;
+  default_domain_resolver: string;
 }
 
 export interface ProxyPolicyBundle {
   enabled: boolean;
   mode: RoutingMode;
   default_group: string;
-  endpoints: Array<{
-    id: string;
-    name: string;
-    kind: string;
-    region: string;
-    tags: string[];
-    enabled: boolean;
-  }>;
+  endpoints: OutboundEndpointSpec[];
   groups: PolicyGroupSpec[];
-  rule_sets: Array<{
-    tag: string;
-    format: string;
-    url?: string | null;
-    update_interval_secs: number;
-    sha256?: string | null;
-  }>;
+  rule_sets: RuleSetSpec[];
   rules: RuleSpec[];
-  dns: {
-    enabled: boolean;
-    hijack_port_53: boolean;
-    reverse_mapping: boolean;
-    store_fakeip: boolean;
-    servers: any[];
-    rules: any[];
-    final_server: string;
-    default_domain_resolver: string;
-  };
+  dns: DnsConfigSpec;
   disallowed_applications: string[];
   direct_bypass_cidrs: string[];
   sniffer_enabled: boolean;
@@ -314,6 +460,21 @@ export interface ProxyGroupRuntimeDto {
   candidates: string[];
 }
 
+export interface ProxyConnectionSummaryDto {
+  id: string;
+  protocol: string;
+  src_addr: string;
+  dst_host: string;
+  dst_ip: string;
+  dst_port: number;
+  matched_rule: string;
+  outbound_id: string;
+  outbound_kind: string;
+  tx_bytes: number;
+  rx_bytes: number;
+  started_unix_ms: number;
+}
+
 export interface ProxyRuntimeView {
   enabled: boolean;
   mode: RoutingMode | string;
@@ -321,6 +482,7 @@ export interface ProxyRuntimeView {
   proxy_compat_supported: boolean;
   groups: ProxyGroupRuntimeDto[];
   endpoints: ProxyEndpointRuntimeDto[];
+  connections?: ProxyConnectionSummaryDto[];
 }
 
 export interface ExternalProxyProviderRecord {
@@ -869,60 +1031,84 @@ export class ApiClient {
     return await this.client.put<any, AclPolicyInfo>(`/networks/${network_id}/acl-policy`, policy);
   }
 
-  public async get_proxy_policy(network_id: string): Promise<ProxyPolicyView> {
-    return await this.client.get<any, ProxyPolicyView>(`/networks/${network_id}/proxy-policy`);
+  public async get_proxy_policy(): Promise<ProxyPolicyView> {
+    return await this.client.get<any, ProxyPolicyView>('/proxy/policy');
   }
 
-  public async update_proxy_policy(network_id: string, policy: ProxyPolicyBundle): Promise<ProxyPolicyView> {
-    return await this.client.put<any, ProxyPolicyView>(`/networks/${network_id}/proxy-policy`, policy);
+  public async update_proxy_policy(policy: ProxyPolicyBundle): Promise<ProxyPolicyView> {
+    return await this.client.put<any, ProxyPolicyView>('/proxy/policy', policy);
   }
 
-  public async query_proxy_runtime(network_id: string): Promise<ProxyRuntimeView> {
-    return await this.client.get<any, ProxyRuntimeView>(`/networks/${network_id}/proxy-runtime`);
+  public async query_proxy_runtime(): Promise<ProxyRuntimeView> {
+    return await this.client.get<any, ProxyRuntimeView>('/proxy/runtime');
   }
 
   public async select_proxy_group_target(
-    network_id: string,
     group_name: string,
     payload: { target_id: string; mode_override?: string },
   ): Promise<{ active_target: string }> {
     return await this.client.post<any, { active_target: string }>(
-      `/networks/${network_id}/proxy-groups/${encodeURIComponent(group_name)}/select`,
+      `/proxy/groups/${encodeURIComponent(group_name)}/select`,
       payload,
     );
   }
 
   public async trigger_proxy_probe(
-    network_id: string,
     payload: { group_name?: string; endpoint_id?: string } = {},
   ): Promise<ProxyEndpointRuntimeDto[]> {
-    return await this.client.post<any, ProxyEndpointRuntimeDto[]>(`/networks/${network_id}/proxy-probe`, payload);
+    return await this.client.post<any, ProxyEndpointRuntimeDto[]>('/proxy/probe', payload);
   }
 
-  public async list_proxy_providers(network_id: string): Promise<ExternalProxyProviderRecord[]> {
-    return await this.client.get<any, ExternalProxyProviderRecord[]>(`/networks/${network_id}/proxy-providers`);
+  public async list_proxy_exits(): Promise<StandaloneProxyExit[]> {
+    return await this.client.get<any, StandaloneProxyExit[]>('/proxy/exits');
   }
 
-  public async upsert_proxy_provider(
-    network_id: string,
-    provider: Partial<ExternalProxyProviderRecord> & { name: string; url: string },
-  ): Promise<ExternalProxyProviderRecord> {
-    return await this.client.post<any, ExternalProxyProviderRecord>(
-      `/networks/${network_id}/proxy-providers`,
-      provider,
+  public async create_proxy_exit(payload: UpsertProxyExitReq): Promise<StandaloneProxyExit> {
+    return await this.client.post<any, StandaloneProxyExit>('/proxy/exits', payload);
+  }
+
+  public async update_proxy_exit(
+    device_id: string,
+    payload: UpdateProxyExitReq,
+  ): Promise<StandaloneProxyExit> {
+    return await this.client.patch<any, StandaloneProxyExit>(
+      `/proxy/exits/${encodeURIComponent(device_id)}`,
+      payload,
     );
   }
 
-  public async delete_proxy_provider(network_id: string, provider_id: string): Promise<undefined> {
-    await this.client.delete(`/networks/${network_id}/proxy-providers/${encodeURIComponent(provider_id)}`);
+  public async delete_proxy_exit(device_id: string): Promise<undefined> {
+    await this.client.delete(`/proxy/exits/${encodeURIComponent(device_id)}`);
   }
 
-  public async sync_proxy_provider(
-    network_id: string,
-    provider_id: string,
+  public async list_proxy_clients(): Promise<ProxyClientDevice[]> {
+    return await this.client.get<any, ProxyClientDevice[]>('/proxy/clients');
+  }
+
+  public async set_proxy_client(device_id: string, enabled: boolean): Promise<ProxyClientDevice> {
+    return await this.client.put<any, ProxyClientDevice>(
+      `/proxy/clients/${encodeURIComponent(device_id)}`,
+      { enabled },
+    );
+  }
+
+  public async list_proxy_providers(): Promise<ExternalProxyProviderRecord[]> {
+    return await this.client.get<any, ExternalProxyProviderRecord[]>('/proxy/providers');
+  }
+
+  public async upsert_proxy_provider(
+    provider: Partial<ExternalProxyProviderRecord> & { name: string; url: string },
   ): Promise<ExternalProxyProviderRecord> {
+    return await this.client.post<any, ExternalProxyProviderRecord>('/proxy/providers', provider);
+  }
+
+  public async delete_proxy_provider(provider_id: string): Promise<undefined> {
+    await this.client.delete(`/proxy/providers/${encodeURIComponent(provider_id)}`);
+  }
+
+  public async sync_proxy_provider(provider_id: string): Promise<ExternalProxyProviderRecord> {
     return await this.client.post<any, ExternalProxyProviderRecord>(
-      `/networks/${network_id}/proxy-providers/${encodeURIComponent(provider_id)}/sync`,
+      `/proxy/providers/${encodeURIComponent(provider_id)}/sync`,
       {},
     );
   }

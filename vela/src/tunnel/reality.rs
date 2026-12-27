@@ -26,7 +26,9 @@ pub(crate) const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 static SERVER_STATES: Lazy<DashMap<String, Arc<RealityServerState>>> = Lazy::new(DashMap::new);
 
-fn get_or_create_server_state(local_url: &url::Url) -> Result<Arc<RealityServerState>, TunnelError> {
+fn get_or_create_server_state(
+    local_url: &url::Url,
+) -> Result<Arc<RealityServerState>, TunnelError> {
     let key = local_url.as_str().to_owned();
     if let Some(existing) = SERVER_STATES.get(&key) {
         return Ok(existing.clone());

@@ -503,6 +503,80 @@ describe('native client lifecycle boundaries', () => {
     session.dispose()
   })
 
+  it('does not trigger vpn_connection_timeout after explicitly pausing or when all planes are cleanly stopped', async () => {
+    fixture.platform = 'android'
+    fixture.nativeEnabled = false
+    const { NativeSession } = await import('./session')
+    const session = new NativeSession()
+    await session.initialize()
+    await session.ensureLocalClientResumed()
+    fixture.vpnConnected = true
+    await session.refreshVpnState()
+    expect(session.getSnapshot()).toMatchObject({ clientPaused: false, vpnConnected: true, vpnTransition: undefined })
+
+    // Explicit stop when the last plane turns off: must never report timeout even past 150s.
+    await session.stopLocalClient()
+    fixture.vpnConnected = false
+    await vi.advanceTimersByTimeAsync(200000)
+    expect(session.getSnapshot()).toMatchObject({
+      clientPaused: true,
+      vpnConnected: false,
+      vpnTransition: undefined,
+      errorCode: undefined,
+      vpnFailureCode: undefined,
+    })
+
+    // Defense in depth: if VPN drops cleanly with 0 running instances and no error, auto-pause without timeout error.
+    await session.ensureLocalClientResumed()
+    fixture.vpnConnected = true
+    await session.refreshVpnState()
+    fixture.vpnConnected = false
+    await vi.advanceTimersByTimeAsync(200000)
+    expect(session.getSnapshot()).toMatchObject({
+      clientPaused: true,
+      vpnConnected: false,
+      vpnTransition: undefined,
+      errorCode: undefined,
+      vpnFailureCode: undefined,
+    })
+    session.dispose()
+  })
+
+  it('pauses background polling while document is hidden and resumes immediately on foreground', async () => {
+    fixture.platform = 'android'
+    fixture.nativeEnabled = true
+    fixture.vpnConnected = true
+    let hidden = false
+    const listeners = new Set<() => void>()
+    const origDocument = globalThis.document
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        get hidden() { return hidden },
+        addEventListener: (ev: string, fn: () => void) => { if (ev === 'visibilitychange') listeners.add(fn) },
+        removeEventListener: (ev: string, fn: () => void) => { if (ev === 'visibilitychange') listeners.delete(fn) },
+      },
+    })
+    try {
+      const { NativeSession } = await import('./session')
+      const session = new NativeSession()
+      await session.initialize()
+      const callsBeforeHide = fixture.observeMobileVpnService.mock.calls.length
+      hidden = true
+      await vi.advanceTimersByTimeAsync(20000)
+      // At most 0 extra observe calls while hidden (no 2s wakeups in Android background Doze).
+      expect(fixture.observeMobileVpnService.mock.calls.length).toBe(callsBeforeHide)
+
+      hidden = false
+      listeners.forEach(fn => fn())
+      await vi.advanceTimersByTimeAsync(10)
+      expect(fixture.observeMobileVpnService.mock.calls.length).toBeGreaterThan(callsBeforeHide)
+      session.dispose()
+    } finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument })
+    }
+  })
+
   it('retries failed management RPC while VPN stays disconnected', async () => {
     fixture.platform = 'android'
     fixture.nativeEnabled = false

@@ -52,8 +52,8 @@ export async function useTray(init: boolean = false) {
     if (!tray) {
       tray = await TrayIcon.new({
         // Keep the title on macOS so the version stays reachable from the menu bar.
-        ...(supportsTrayTooltip ? { tooltip: `EasyTier\n${pkg.version}` } : {}),
-        title: `EasyTier\n${pkg.version}`,
+        ...(supportsTrayTooltip ? { tooltip: `Vela\n${pkg.version}` } : {}),
+        title: `Vela\n${pkg.version}`,
         id: DEFAULT_TRAY_NAME,
         menu: await Menu.new({
           id: 'main',
@@ -72,7 +72,7 @@ export async function useTray(init: boolean = false) {
 
   if (init) {
     if (supportsTrayTooltip)
-      tray.setTooltip(`EasyTier\n${pkg.version}`)
+      tray.setTooltip(`Vela\n${pkg.version}`)
     tray.setMenuOnLeftClick(false)
     tray.setMenu(await Menu.new({
       id: 'main',
@@ -140,7 +140,7 @@ export async function setTrayRunState(isRunning: boolean = false) {
 
 export async function setTrayTooltip(tooltip: string) {
   if (tooltip) {
-    const text = `EasyTier\n${pkg.version}\n${tooltip}`
+    const text = `Vela\n${pkg.version}\n${tooltip}`
     if (await usesUserTray()) {
       await invoke('update_user_tray', { update: { type: 'tooltip', tooltip: text } })
       return

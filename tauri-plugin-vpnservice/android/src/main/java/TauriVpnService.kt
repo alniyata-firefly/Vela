@@ -5,6 +5,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -16,7 +22,9 @@ import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import android.system.OsConstants.AF_INET6
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
 
 import app.tauri.plugin.JSObject
 import org.json.JSONArray
@@ -34,9 +42,13 @@ class TauriVpnService : VpnService() {
         const val IPV4_ADDRS = "IPV4_ADDRS"
         const val ROUTES = "ROUTES"
         const val EXCLUDED_ROUTES = "EXCLUDED_ROUTES"
+        const val LEGACY_ROUTES = "LEGACY_ROUTES"
         const val DNS = "DNS"
         const val DISALLOWED_APPLICATIONS = "DISALLOWED_APPLICATIONS"
         const val MTU = "MTU"
+        const val HTTP_PROXY_HOST = "HTTP_PROXY_HOST"
+        const val HTTP_PROXY_PORT = "HTTP_PROXY_PORT"
+        const val HTTP_PROXY_BYPASS_LIST = "HTTP_PROXY_BYPASS_LIST"
         const val REQUEST_ID = "REQUEST_ID"
         const val INSTANCE_ID = "INSTANCE_ID"
 
@@ -131,10 +143,23 @@ class TauriVpnService : VpnService() {
         }
     }
 
+    private data class PhysicalNetworkInfo(
+        @Volatile var losingMs: Long = 0L,
+        @Volatile var mtu: Int = 0,
+        @Volatile var dnsServers: List<String> = emptyList(),
+    ) {
+        fun isAvailable(): Boolean = losingMs < System.currentTimeMillis()
+    }
+
     private var vpnInterface: ParcelFileDescriptor? = null
     private var foregroundActive = false
     private var ownedRequestId: String? = null
     private var ownedInstanceId: String? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val physicalNetworks = ConcurrentHashMap<Network, PhysicalNetworkInfo>()
+    private var lastUnderlyingNetworkHandle: Long? = null
+    private var lastPhysicalMtu: Int? = null
+    private var lastDnsServers: List<String> = emptyList()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val request = intent?.getStringExtra(REQUEST_ID)
@@ -172,6 +197,7 @@ class TauriVpnService : VpnService() {
             vpnInterface = descriptor
             establishedFd = descriptor.fd
             state = "established"
+            registerUnderlyingNetworkMonitor()
             triggerCallback("vpn_service_start", statusSnapshot())
             EasyTierVpnTileService.requestStateUpdate(this)
             return START_STICKY
@@ -251,7 +277,178 @@ class TauriVpnService : VpnService() {
         }
     }
 
+    private fun registerUnderlyingNetworkMonitor() {
+        unregisterUnderlyingNetworkMonitor()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val request = NetworkRequest.Builder().apply {
+            addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                addCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND)
+            }
+        }.build()
+        // Match ClashMetaForAndroid NetworkObserveModule: do NOT override onCapabilitiesChanged
+        // (avoids 1-2s Wi-Fi RSSI callback storms); only track real link/DNS/handoff events.
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                physicalNetworks.putIfAbsent(network, PhysicalNetworkInfo())
+                refreshBestPhysicalNetwork(cm)
+            }
+
+            override fun onLosing(network: Network, maxMsToLive: Int) {
+                physicalNetworks[network]?.losingMs = System.currentTimeMillis() + maxMsToLive
+                refreshBestPhysicalNetwork(cm)
+            }
+
+            override fun onLost(network: Network) {
+                physicalNetworks.remove(network)
+                refreshBestPhysicalNetwork(cm)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val info = physicalNetworks.computeIfAbsent(network) { PhysicalNetworkInfo() }
+                info.mtu = resolvePhysicalMtu(linkProperties)
+                info.dnsServers = extractDnsServers(linkProperties)
+                refreshBestPhysicalNetwork(cm)
+            }
+        }
+        try {
+            cm.registerNetworkCallback(request, callback)
+            networkCallback = callback
+        } catch (_: Exception) {
+            networkCallback = null
+        }
+    }
+
+    private fun extractDnsServers(lp: LinkProperties?): List<String> {
+        return lp?.dnsServers
+            ?.mapNotNull { it.hostAddress?.substringBefore('%') }
+            ?.filter { it.isNotBlank() && it != "0.0.0.0" && it != "::" && !it.startsWith("127.") && it != "::1" }
+            ?.distinct()
+            ?: emptyList()
+    }
+
+    private fun resolvePhysicalMtu(lp: LinkProperties?): Int {
+        var mtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) lp?.mtu ?: 0 else 0
+        if (mtu <= 0) {
+            val ifName = lp?.interfaceName
+            if (!ifName.isNullOrBlank()) {
+                mtu = try {
+                    NetworkInterface.getByName(ifName)?.mtu ?: 0
+                } catch (_: Exception) {
+                    0
+                }
+            }
+        }
+        return mtu
+    }
+
+    private fun physicalNetworkRank(cm: ConnectivityManager, network: Network, info: PhysicalNetworkInfo): Int {
+        val caps = try {
+            cm.getNetworkCapabilities(network)
+        } catch (_: Exception) {
+            null
+        }
+        val base = when {
+            caps == null -> 100
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> 90
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 0
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 1
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_USB) -> 2
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> 3
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 4
+            else -> 20
+        }
+        return base + if (info.isAvailable()) 0 else 10
+    }
+
+    @Synchronized
+    private fun refreshBestPhysicalNetwork(cm: ConnectivityManager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val best = physicalNetworks.entries.minByOrNull { (net, info) ->
+            physicalNetworkRank(cm, net, info)
+        } ?: return
+        val network = best.key
+        val info = best.value
+        val caps = try {
+            cm.getNetworkCapabilities(network)
+        } catch (_: Exception) {
+            null
+        }
+        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+
+        val handle = network.networkHandle
+        val previousHandle = lastUnderlyingNetworkHandle
+        val previousMtu = lastPhysicalMtu
+        val previousDns = lastDnsServers
+        val liveLp = if (info.mtu <= 0 || info.dnsServers.isEmpty()) {
+            try { cm.getLinkProperties(network) } catch (_: Exception) { null }
+        } else {
+            null
+        }
+        val physicalMtu = if (info.mtu > 0) info.mtu else resolvePhysicalMtu(liveLp)
+        val dnsServers = if (info.dnsServers.isNotEmpty()) info.dnsServers else extractDnsServers(liveLp)
+        if (info.mtu <= 0 && physicalMtu > 0) info.mtu = physicalMtu
+        if (info.dnsServers.isEmpty() && dnsServers.isNotEmpty()) info.dnsServers = dnsServers
+        val isCellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+
+        // Match ClashMetaForAndroid: on API 29+, Android ConnectivityService follows the system
+        // default network automatically without manual setUnderlyingNetworks churn; on API 22..28,
+        // update only when the winning network handle actually changes.
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.LOLLIPOP_MR1..Build.VERSION_CODES.P &&
+            previousHandle != handle
+        ) {
+            try {
+                setUnderlyingNetworks(arrayOf(network))
+            } catch (_: Exception) {
+                // Ignore transient race while tunnel is closing.
+            }
+        }
+
+        lastUnderlyingNetworkHandle = handle
+        if (physicalMtu > 0) {
+            lastPhysicalMtu = physicalMtu
+        }
+        if (dnsServers.isNotEmpty()) {
+            lastDnsServers = dnsServers
+        }
+
+        val networkChanged = previousHandle != null && previousHandle != handle
+        val mtuChanged = physicalMtu > 0 && previousMtu != physicalMtu
+        val dnsChanged = dnsServers.isNotEmpty() && previousDns != dnsServers
+        if (networkChanged || mtuChanged || dnsChanged) {
+            val payload = JSObject()
+            payload.put("networkHandle", handle.toString())
+            payload.put("networkChanged", networkChanged)
+            payload.put("mtu", physicalMtu)
+            payload.put("isCellular", isCellular)
+            payload.put("dnsServers", JSONArray(dnsServers))
+            triggerCallback("vpn_network_changed", payload)
+        }
+    }
+
+    private fun unregisterUnderlyingNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        physicalNetworks.clear()
+        lastUnderlyingNetworkHandle = null
+        lastPhysicalMtu = null
+        lastDnsServers = emptyList()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+                // Already unregistered or system service unavailable.
+            }
+        }
+    }
+
     private fun closeTunnel() {
+        unregisterUnderlyingNetworkMonitor()
         val descriptor = vpnInterface
         vpnInterface = null
         if (self === this && ownedRequestId == requestId && ownedInstanceId == instanceId) {
@@ -287,7 +484,7 @@ class TauriVpnService : VpnService() {
         }
         val notification = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.vpn_tile_icon)
-            .setContentTitle("EasyTier VPN is running")
+            .setContentTitle("Vela VPN is running")
             .setContentText("VPN connection is active")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -315,7 +512,7 @@ class TauriVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 NOTIFICATION_CHANNEL_ID,
-                "EasyTier VPN",
+                "Vela VPN",
                 NotificationManager.IMPORTANCE_LOW,
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -337,7 +534,7 @@ class TauriVpnService : VpnService() {
 
     private fun createVpnInterface(args: Bundle?): ParcelFileDescriptor {
         val builder = Builder()
-            .setSession("TauriVpnService")
+            .setSession("Vela")
             .setBlocking(false)
 
         val mtu = args?.getInt(MTU, 1500)?.takeIf { it > 0 } ?: 1500
@@ -345,6 +542,7 @@ class TauriVpnService : VpnService() {
         val dns: String? = args?.getString(DNS)
         val routes = args?.getStringArray(ROUTES) ?: emptyArray()
         val excludedRoutes = args?.getStringArray(EXCLUDED_ROUTES) ?: emptyArray()
+        val legacyRoutes = args?.getStringArray(LEGACY_ROUTES) ?: emptyArray()
         val disallowedApplications = args?.getStringArray(DISALLOWED_APPLICATIONS) ?: emptyArray()
 
         println("vpn create vpn interface. mtu: $mtu, ipv4Addrs: ${java.util.Arrays.toString(ipv4Addrs)}, dns:" +
@@ -361,7 +559,15 @@ class TauriVpnService : VpnService() {
         builder.setMtu(mtu)
         dns?.let { builder.addDnsServer(it) }
 
-        for (route in routes) {
+        val effectiveRoutes = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            && excludedRoutes.isNotEmpty()
+            && legacyRoutes.isNotEmpty()
+        ) {
+            legacyRoutes
+        } else {
+            routes
+        }
+        for (route in effectiveRoutes) {
             val ipParts = route.split("/")
             if (ipParts.size != 2) throw IllegalArgumentException("Invalid route cidr string")
             builder.addRoute(ipParts[0], ipParts[1].toInt())
@@ -374,7 +580,7 @@ class TauriVpnService : VpnService() {
                     val addr = InetAddress.getByName(ipParts[0])
                     builder.excludeRoute(android.net.IpPrefix(addr, ipParts[1].toInt()))
                 } catch (_: Exception) {
-                    android.util.Log.w("EasyTierVpn", "Skipping invalid excluded route: $excluded")
+                    android.util.Log.w("VelaVpn", "Skipping invalid excluded route: $excluded")
                 }
             }
         }
@@ -385,13 +591,26 @@ class TauriVpnService : VpnService() {
                 builder.addDisallowedApplication(app)
             } catch (_: PackageManager.NameNotFoundException) {
                 // 可选排除的应用可能已卸载，无法产生流量，不应阻塞 VPN 启动。
-                android.util.Log.w("EasyTierVpn", "Skipping an unavailable excluded application")
+                android.util.Log.w("VelaVpn", "Skipping an unavailable excluded application")
             }
         }
+
+        val httpProxyHost = args?.getString(HTTP_PROXY_HOST)?.trim().orEmpty()
+        val httpProxyPort = args?.getInt(HTTP_PROXY_PORT, 0) ?: 0
+        val httpProxyBypassList = args?.getStringArray(HTTP_PROXY_BYPASS_LIST)?.toList() ?: emptyList()
 
         return builder.also {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 it.setMetered(false)
+                if (httpProxyHost.isNotEmpty() && httpProxyPort in 1..65535) {
+                    it.setHttpProxy(
+                        ProxyInfo.buildDirectProxy(
+                            httpProxyHost,
+                            httpProxyPort,
+                            httpProxyBypassList,
+                        )
+                    )
+                }
             }
         }
         .establish()

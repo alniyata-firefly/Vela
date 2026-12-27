@@ -46,15 +46,15 @@ dashmap = "6.2.1"
 delegate = "0.13.5"
 derive_more = { version = "2.1.1", features = ["full"] }
 educe = "0.8.1"
-vela = { version = "3.0.0", path = "vela", default-features = false }
-vela-core = { version = "3.0.0", path = "vela-core", default-features = false }
+vela = { version = "3.0.1", path = "vela", default-features = false }
+vela-core = { version = "3.0.1", path = "vela-core", default-features = false }
 vela-ffi = { version = "0.1.0", path = "vela-contrib/vela-ffi", default-features = false }
 vela-ohos-core = { version = "0.1.0", path = "vela-contrib/vela-ohrs/crates/vela-ohos-core", default-features = false }
 vela-ohos-features = { version = "0.1.0", path = "vela-contrib/vela-ohrs/crates/vela-ohos-features", default-features = false }
-vela-proto = { version = "3.0.0", path = "vela-proto", default-features = false }
-vela-reality = { version = "3.0.0", path = "vela-reality" }
-vela-routing = { version = "3.0.0", path = "vela-routing" }
-vela-proxy-compat = { version = "3.0.0", path = "vela-proxy-compat", default-features = false }
+vela-proto = { version = "3.0.1", path = "vela-proto", default-features = false }
+vela-reality = { version = "3.0.1", path = "vela-reality" }
+vela-routing = { version = "3.0.1", path = "vela-routing" }
+vela-proxy-compat = { version = "3.0.1", path = "vela-proxy-compat", default-features = false }
 futures = "0.3"
 gethostname = "1.1"
 guarden = "0.3"

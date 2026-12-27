@@ -95,10 +95,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.try_get::<String>("", "role").unwrap(), "mesh");
-        assert!(row
-            .try_get::<Option<String>>("", "proxy_exit_config")
-            .unwrap()
-            .is_none());
+        assert!(
+            row.try_get::<Option<String>>("", "proxy_exit_config")
+                .unwrap()
+                .is_none()
+        );
         Migration.down(&manager).await.unwrap();
     }
 }

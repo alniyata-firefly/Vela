@@ -132,4 +132,13 @@ impl<R: Runtime> Vpnservice<R> {
             .run_mobile_plugin("consumeVpnTileAction", payload)
             .map_err(Into::into)
     }
+
+    pub fn list_installed_apps(
+        &self,
+        payload: VoidRequest,
+    ) -> crate::Result<InstalledAppsResponse> {
+        self.0
+            .run_mobile_plugin("listInstalledApps", payload)
+            .map_err(Into::into)
+    }
 }

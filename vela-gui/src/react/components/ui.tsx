@@ -72,6 +72,12 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
         <path d="m6 8 5 8m7-8-5 8M7 6h10" />
       </>
     ),
+    globe: (
+      <>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+      </>
+    ),
     dashboard: (
       <>
         <rect x="3" y="3" width="7" height="7" rx="2" />

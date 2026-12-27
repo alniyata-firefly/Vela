@@ -116,7 +116,8 @@ fn build_supported_versions_ext(versions: &[u16]) -> Vec<u8> {
 
 fn generate_valid_p256_pubkey() -> Vec<u8> {
     let rng = ring::rand::SystemRandom::new();
-    if let Ok(priv_key) = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+    if let Ok(priv_key) =
+        ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
         && let Ok(pub_key) = priv_key.compute_public_key()
     {
         return pub_key.as_ref().to_vec();
@@ -194,7 +195,10 @@ pub fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<BuiltClie
                 (EXT_SCT, vec![]),
                 (
                     EXT_KEY_SHARE,
-                    build_key_share_ext(&[(g_group, vec![0x00]), (GROUP_X25519, eph_pub.as_bytes().to_vec())]),
+                    build_key_share_ext(&[
+                        (g_group, vec![0x00]),
+                        (GROUP_X25519, eph_pub.as_bytes().to_vec()),
+                    ]),
                 ),
                 (EXT_PSK_KEY_EXCHANGE_MODES, vec![0x01, 0x01]),
                 (
@@ -302,7 +306,10 @@ pub fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<BuiltClie
                 (EXT_SCT, vec![]),
                 (
                     EXT_KEY_SHARE,
-                    build_key_share_ext(&[(g_group, vec![0x00]), (GROUP_X25519, eph_pub.as_bytes().to_vec())]),
+                    build_key_share_ext(&[
+                        (g_group, vec![0x00]),
+                        (GROUP_X25519, eph_pub.as_bytes().to_vec()),
+                    ]),
                 ),
                 (EXT_PSK_KEY_EXCHANGE_MODES, vec![0x01, 0x01]),
                 (
@@ -461,7 +468,9 @@ impl ParsedClientHello {
 /// Parses a raw TLS `ClientHello` handshake message (`0x01 len(3) ...`).
 pub fn parse_client_hello(hs: &[u8]) -> Result<ParsedClientHello> {
     if hs.len() < 4 || hs[0] != 0x01 {
-        return Err(RealityError::Protocol("not a ClientHello handshake message".into()));
+        return Err(RealityError::Protocol(
+            "not a ClientHello handshake message".into(),
+        ));
     }
     let body_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
     if hs.len() < 4 + body_len {
@@ -471,7 +480,9 @@ pub fn parse_client_hello(hs: &[u8]) -> Result<ParsedClientHello> {
     let mut pos = 0usize;
     let need = |p: usize, n: usize| -> Result<()> {
         if p + n > body.len() {
-            Err(RealityError::Protocol("ClientHello field out of bounds".into()))
+            Err(RealityError::Protocol(
+                "ClientHello field out of bounds".into(),
+            ))
         } else {
             Ok(())
         }

@@ -267,6 +267,18 @@ impl Db {
         .execute(&mut *transaction)
         .await
         .map_err(sqlx_db_error)?;
+        sqlx::query("DELETE FROM proxy_exits WHERE user_id = ? AND device_id = ?")
+            .bind(user_id)
+            .bind(&machine_id_value)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sqlx_db_error)?;
+        sqlx::query("DELETE FROM proxy_clients WHERE user_id = ? AND device_id = ?")
+            .bind(user_id)
+            .bind(&machine_id_value)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sqlx_db_error)?;
         transaction.commit().await.map_err(sqlx_db_error)?;
         Ok(result.rows_affected() > 0)
     }

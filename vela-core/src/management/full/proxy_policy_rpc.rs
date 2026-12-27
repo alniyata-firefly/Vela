@@ -52,18 +52,23 @@ pub fn unregister_proxy_policy_handler(inst_id: Uuid) {
 }
 
 pub fn get_proxy_policy_handler(inst_id: Uuid) -> Option<Arc<dyn ProxyPolicyHandler>> {
-    handler_registry().get(&inst_id).map(|entry| entry.value().clone())
+    handler_registry()
+        .get(&inst_id)
+        .map(|entry| entry.value().clone())
 }
 
 #[derive(Clone, Default)]
 pub struct ProxyPolicyManagementRpc;
 
 impl ProxyPolicyManagementRpc {
-    fn resolve_handler(inst_id: Option<vela_proto::common::Uuid>) -> anyhow::Result<Arc<dyn ProxyPolicyHandler>> {
+    fn resolve_handler(
+        inst_id: Option<vela_proto::common::Uuid>,
+    ) -> anyhow::Result<Arc<dyn ProxyPolicyHandler>> {
         if let Some(raw_id) = inst_id {
             let id: Uuid = raw_id.into();
-            return get_proxy_policy_handler(id)
-                .ok_or_else(|| anyhow::anyhow!("proxy policy handler not found for instance {id}"));
+            return get_proxy_policy_handler(id).ok_or_else(|| {
+                anyhow::anyhow!("proxy policy handler not found for instance {id}")
+            });
         }
         // Fallback: if exactly one handler is registered, target it.
         let registry = handler_registry();

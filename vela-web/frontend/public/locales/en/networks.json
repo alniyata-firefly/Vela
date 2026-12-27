@@ -93,9 +93,9 @@
   },
   "tabs": {
     "members": "Members",
+    "proxyExits": "Proxy nodes",
     "observability": "Node metrics",
     "acl": "Access rules",
-    "proxy": "Proxy & routing",
     "credentials": "Join credentials",
     "settings": "Network settings"
   },
@@ -438,53 +438,27 @@
     "realityShortId": "Short ID",
     "rotateKeys": "Rotate REALITY keys on save"
   },
-  "proxy": {
-    "enableTitle": "Proxy and traffic routing",
-    "enableAction": "Enable proxy & routing",
-    "disableAction": "Disable proxy",
-    "saved": "Proxy policy saved and hot-synced.",
-    "subtabs": {
-      "groups": "Exits & groups",
-      "rules": "Routing rules",
-      "providers": "Subscriptions"
-    },
-    "mode": {
-      "label": "Routing mode",
-      "mesh_only": "Mesh only",
-      "smart_rule": "Smart rules",
-      "global_proxy": "Global proxy"
-    },
-    "probe": "Test latency",
-    "probing": "Testing…",
-    "nativeTag": "Native",
-    "externalTag": "External",
-    "active": "Active",
-    "noEndpoints": "No proxy exits or external subscription nodes yet",
-    "builtinNotice": "Mesh CIDRs, advertised subnets, and control underlays are pinned top-priority to prevent loops.",
-    "presets": "Rule-set presets",
-    "presetCnDirect": "Direct CN traffic (geosite-cn)",
-    "presetOverseas": "Overseas proxy (geosite-geolocation-!cn)",
-    "presetAdReject": "Compact ad reject (ad-reject)",
-    "customRules": "Custom rules",
-    "addRule": "Add rule",
-    "ruleValuePlaceholder": "Domain suffix or CIDR, e.g. openai.com",
-    "ruleTargetDirect": "Direct",
-    "ruleTargetReject": "Reject",
-    "advancedDns": "Advanced DNS & FakeIP",
-    "dnsHijack": "Hijack port 53 for split DNS",
-    "dnsReverse": "RealIP reverse domain mapping",
-    "dnsStoreFakeIp": "Persist FakeIP cache",
-    "sniffer": "First-packet sniffer (TLS SNI / HTTP / QUIC)",
-    "providers": {
-      "add": "Add subscription",
-      "sync": "Sync",
-      "empty": "No external subscriptions configured",
-      "name": "Name",
-      "url": "Subscription URL",
-      "excludeRegex": "Exclude regex",
-      "nodesCount": "{{count}} nodes",
-      "synced": "Subscription synced"
-    },
-    "save": "Save & hot-sync"
+  "proxyExits": {
+    "title": "Network proxy nodes",
+    "add": "Add proxy node",
+    "emptyTitle": "No native proxy nodes configured",
+    "addTitle": "Add network proxy node",
+    "editTitle": "Configure proxy node · {{name}}",
+    "selectDevice": "Device",
+    "selectDevicePlaceholder": "Select a network member or registered device",
+    "noCandidateDevices": "No eligible devices available",
+    "memberBadge": "In this network",
+    "newMemberBadge": "Join network as proxy node",
+    "disableInnerEncryption": "Skip inner encryption on REALITY tunnel (recommended)",
+    "accessControl": "Exit access permissions",
+    "restrictMembers": "Only allow selected members to use this proxy node (mobile excluded by default)",
+    "allMembersAllowed": "All non-proxy members allowed",
+    "authorizedCount": "{{count}} authorized members",
+    "noEligibleMembers": "No regular members in this network yet",
+    "demote": "Convert to mesh node",
+    "demoteConfirm": "Convert {{name}} back to a regular mesh member and stop its proxy exit listener?",
+    "saved": "Proxy node configuration saved and deployed.",
+    "demoted": "Converted to regular mesh member.",
+    "copied": "Copied."
   }
 }

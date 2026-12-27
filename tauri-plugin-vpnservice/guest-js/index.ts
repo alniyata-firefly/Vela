@@ -20,9 +20,13 @@ export interface StartVpnRequest {
   ipv4Addrs?: string[];
   routes?: string[];
   excludedRoutes?: string[];
+  legacyRoutes?: string[];
   dns?: string;
   disallowedApplications?: string[];
   mtu?: number;
+  httpProxyHost?: string;
+  httpProxyPort?: number;
+  httpProxyBypassList?: string[];
 }
 
 export interface VpnStatusResponse {
@@ -38,6 +42,7 @@ export interface VpnStatusResponse {
   ipv4Addrs?: string[];
   routes?: string[];
   excludedRoutes?: string[];
+  legacyRoutes?: string[];
   dns?: string;
 }
 

@@ -92,12 +92,18 @@ impl FakeIpPool {
             match c {
                 IpCidr::V4(v4) => {
                     if cidrs_overlap_v4(self.inet4, *v4) {
-                        bail!("FakeIP IPv4 pool {} overlaps with mesh/proxy CIDR {v4}", self.inet4);
+                        bail!(
+                            "FakeIP IPv4 pool {} overlaps with mesh/proxy CIDR {v4}",
+                            self.inet4
+                        );
                     }
                 }
                 IpCidr::V6(v6) => {
                     if cidrs_overlap_v6(self.inet6, *v6) {
-                        bail!("FakeIP IPv6 pool {} overlaps with mesh/proxy CIDR {v6}", self.inet6);
+                        bail!(
+                            "FakeIP IPv6 pool {} overlaps with mesh/proxy CIDR {v6}",
+                            self.inet6
+                        );
                     }
                 }
             }
@@ -186,6 +192,9 @@ impl FakeIpPool {
     }
 
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<String> {
+        if !self.contains(ip) {
+            return None;
+        }
         let inner = self.inner.read();
         match ip {
             IpAddr::V4(v4) => inner.v4_to_domain.get(&v4).cloned(),
@@ -276,12 +285,14 @@ mod tests {
             5,
         )
         .unwrap();
-        assert!(pool
-            .validate_no_overlap(&["10.144.144.0/24".parse().unwrap()])
-            .is_ok());
-        assert!(pool
-            .validate_no_overlap(&["198.18.1.0/24".parse().unwrap()])
-            .is_err());
+        assert!(
+            pool.validate_no_overlap(&["10.144.144.0/24".parse().unwrap()])
+                .is_ok()
+        );
+        assert!(
+            pool.validate_no_overlap(&["198.18.1.0/24".parse().unwrap()])
+                .is_err()
+        );
 
         let v4 = pool.allocate_v4("www.google.com");
         assert_eq!(v4, pool.allocate_v4("WWW.GOOGLE.COM."));
@@ -296,7 +307,8 @@ mod tests {
             Some("www.google.com")
         );
 
-        let tmp = std::env::temp_dir().join(format!("vela-fakeip-test-{}.json", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("vela-fakeip-test-{}.json", std::process::id()));
         pool.save_to_file(&tmp).unwrap();
         let pool2 = FakeIpPool::new(
             "198.18.0.0/15".parse().unwrap(),

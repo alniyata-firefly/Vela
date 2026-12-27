@@ -72,6 +72,21 @@ export interface GuiProxyGroupRuntime {
   candidates: string[]
 }
 
+export interface GuiProxyConnectionSummary {
+  id: string
+  protocol: string
+  src_addr: string
+  dst_host: string
+  dst_ip: string
+  dst_port: number
+  matched_rule: string
+  outbound_id: string
+  outbound_kind: string
+  tx_bytes: number
+  rx_bytes: number
+  started_unix_ms: number
+}
+
 export interface GuiProxyRuntimeSnapshot {
   enabled: boolean
   mode: string
@@ -79,15 +94,71 @@ export interface GuiProxyRuntimeSnapshot {
   proxy_compat_supported: boolean
   groups: GuiProxyGroupRuntime[]
   endpoints: GuiProxyEndpointRuntime[]
+  connections?: GuiProxyConnectionSummary[]
 }
 
-export async function queryProxyRuntime(instanceId: string): Promise<GuiProxyRuntimeSnapshot | undefined> {
+export async function queryProxyRuntime(
+  instanceId: string,
+  includeConnections = false,
+): Promise<GuiProxyRuntimeSnapshot | undefined> {
   try {
-    return await invoke<GuiProxyRuntimeSnapshot>('query_proxy_runtime', { instanceId })
+    const raw = await invoke<GuiProxyRuntimeSnapshot>('query_proxy_runtime', { instanceId, includeConnections })
+    if (!raw) return undefined
+    // Protobuf uint64 fields serialize via pbjson as decimal strings; normalize to finite JS numbers.
+    return {
+      ...raw,
+      endpoints: (raw.endpoints ?? []).map(ep => ({
+        ...ep,
+        tx_bytes: Number(ep.tx_bytes) || 0,
+        rx_bytes: Number(ep.rx_bytes) || 0,
+      })),
+      connections: raw.connections?.map(conn => ({
+        ...conn,
+        tx_bytes: Number(conn.tx_bytes) || 0,
+        rx_bytes: Number(conn.rx_bytes) || 0,
+        started_unix_ms: Number(conn.started_unix_ms) || 0,
+      })),
+    }
   } catch {
     return undefined
   }
 }
+
+export const syncLocalProxyPolicy = (
+  instanceId: string,
+  policyBundleJson: string,
+  policyRevisionSha256?: string,
+) =>
+  invoke<{ accepted: boolean; active_revision_sha256: string; error_msg?: string | null }>('sync_local_proxy_policy', {
+    instanceId,
+    policyBundleJson,
+    policyRevisionSha256,
+  })
+
+export interface ParsedLocalSubscriptionRule {
+  match_type: string
+  value: string
+  target: string
+}
+
+export interface ParsedLocalSubscriptionResponse {
+  detected_format: string
+  content_sha256: string
+  total_parsed: number
+  endpoints: unknown[]
+  rules?: ParsedLocalSubscriptionRule[]
+}
+
+export const importLocalProxySubscription = (
+  input: string,
+  includeRegex?: string,
+  excludeRegex?: string,
+) =>
+  invoke<ParsedLocalSubscriptionResponse>('import_local_proxy_subscription', {
+    input,
+    includeRegex,
+    excludeRegex,
+  })
 
 export const selectProxyGroupTarget = (
   instanceId: string,
@@ -166,10 +237,33 @@ export const isWebClientConnected = () => invoke<boolean>('is_web_client_connect
 export const getWebClientStatus = () => invoke<ManagementConnectionState>('get_web_client_status')
 export const getManagementDeviceId = () => invoke<string>('get_management_device_id')
 export const stopLocalClient = () => invoke<void>('stop_local_client')
+export const stopLocalMeshInstances = (keepInstanceId?: string) =>
+  invoke<void>('stop_local_mesh_instances', { keepInstanceId: keepInstanceId ?? null })
 export const resumeLocalClient = () => invoke<void>('resume_local_client')
 export const isLocalClientEnabled = () => invoke<boolean>('is_local_client_enabled')
 export const isLocalVpnConnected = () => invoke<boolean>('is_local_vpn_connected')
 export const getLocalVpnStatus = () => invoke<VpnStatusResponse | null>('get_local_vpn_status')
+export const onNetworkChanged = (flushCaches = true, physicalMtu?: number, dnsServers?: string[]) =>
+  invoke<void>('on_network_changed', {
+    flushCaches,
+    physicalMtu: physicalMtu && physicalMtu >= 1280 ? Math.round(physicalMtu) : null,
+    dnsServers: dnsServers && dnsServers.length > 0 ? dnsServers : null,
+  })
+
+export const setCompatTunMtu = (mtu?: number) =>
+  invoke<void>('set_compat_tun_mtu', {
+    mtu: mtu && mtu >= 1280 ? Math.round(mtu) : null,
+  })
+
+export interface InstalledAppInfo {
+  packageName: string
+  label: string
+  isSystem: boolean
+  hasLauncher: boolean
+}
+
+export const listInstalledApps = () =>
+  invoke<InstalledAppInfo[]>('list_installed_apps').catch(() => [] as InstalledAppInfo[])
 
 export async function getNetworkInterfaces(instanceId?: string) {
   return normalizeUplinkInventory(await invoke('get_network_interfaces', { instanceId }))
@@ -179,6 +273,9 @@ export interface MobileTunConfig {
   instance_ids: string[]
   addresses: string[]
   routes: string[]
+  excluded_routes?: string[]
+  legacy_routes?: string[]
+  disallowed_applications?: string[]
   dns?: string
   rejected: { instance_id: string; error: string }[]
 }

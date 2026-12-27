@@ -396,8 +396,9 @@ async fn run_listener<Accepted, H>(
                     }
                     Err(error) => {
                         listen_error_count = listen_error_count.saturating_add(1);
-                        let safe_url =
-                            crate::connectivity::manual::redacted_endpoint_url(&listener.local_url());
+                        let safe_url = crate::connectivity::manual::redacted_endpoint_url(
+                            &listener.local_url(),
+                        );
                         events.emit(CoreEvent::ListenerAddFailed {
                             url: listener.local_url(),
                             error: format!("{error:?}"),

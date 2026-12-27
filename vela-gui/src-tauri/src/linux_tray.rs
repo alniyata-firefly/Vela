@@ -100,7 +100,7 @@ pub(super) fn listen(app: AppHandle) -> anyhow::Result<()> {
                 _ => continue,
             };
             if let Err(error) = result {
-                eprintln!("Failed to update EasyTier window: {error}");
+                eprintln!("Failed to update Vela window: {error}");
             }
         }
         // The user-session owner exited or the pipe closed.
@@ -153,7 +153,7 @@ fn read_events(stdout: ChildStdout, app: AppHandle) {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
-                eprintln!("Failed to read EasyTier GUI output: {error}");
+                eprintln!("Failed to read Vela output: {error}");
                 break;
             }
         }
@@ -162,7 +162,7 @@ fn read_events(stdout: ChildStdout, app: AppHandle) {
                 .map_err(anyhow::Error::from)
                 .and_then(|event| apply_event(&app, event));
             if let Err(error) = result {
-                eprintln!("Failed to update EasyTier tray: {error:#}");
+                eprintln!("Failed to update Vela tray: {error:#}");
             }
         } else {
             // Preserve diagnostic output, including a final line without a newline.
@@ -194,7 +194,7 @@ impl GuiProcess {
             && let Err(error) = self.child.kill()
             && error.kind() != std::io::ErrorKind::PermissionDenied
         {
-            eprintln!("Failed to cancel EasyTier authentication: {error}");
+            eprintln!("Failed to cancel Vela authentication: {error}");
         }
         // PermissionDenied can mean pkexec has already switched to root. In that
         // race, the GUI will observe EOF as soon as its control listener starts.
@@ -231,7 +231,7 @@ fn supervise(mut gui: GuiProcess, requests: Receiver<ControlRequest>, app: AppHa
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("Failed to wait for EasyTier GUI: {error}");
+                eprintln!("Failed to wait for Vela: {error}");
                 gui.quit(1);
                 app.exit(1);
                 return;
@@ -240,7 +240,7 @@ fn supervise(mut gui: GuiProcess, requests: Receiver<ControlRequest>, app: AppHa
         match requests.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => {
                 if let Err(error) = gui.handle(request) {
-                    eprintln!("Failed to control EasyTier: {error:#}");
+                    eprintln!("Failed to control Vela: {error:#}");
                     gui.quit(1);
                 }
             }
@@ -259,7 +259,7 @@ pub(super) fn run() -> std::process::ExitCode {
     match run_inner() {
         Ok(code) => std::process::ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(error) => {
-            eprintln!("Failed to start EasyTier user-session tray: {error:#}");
+            eprintln!("Failed to start Vela user-session tray: {error:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -274,7 +274,7 @@ fn run_inner() -> anyhow::Result<i32> {
         .manage(TrayControl(sender))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Err(error) = app.state::<TrayControl>().send(ControlRequest::Show) {
-                eprintln!("Failed to show EasyTier: {error:#}");
+                eprintln!("Failed to show Vela: {error:#}");
             }
         }))
         .build(context)?;

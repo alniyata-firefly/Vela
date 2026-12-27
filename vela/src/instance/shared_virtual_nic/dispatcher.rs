@@ -12,9 +12,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use cidr::{Inet, Ipv4Inet, Ipv6Inet};
-use futures::{Sink, SinkExt, Stream, future::poll_fn, task::noop_waker_ref};
 #[cfg(test)]
 use futures::StreamExt;
+use futures::{Sink, SinkExt, Stream, future::poll_fn, task::noop_waker_ref};
 use smoltcp::wire::{
     Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet, IpAddress, IpProtocol, Ipv4Packet,
     Ipv6Packet, TcpPacket, UdpPacket,
@@ -1482,17 +1482,30 @@ impl SharedVirtualNicSourceTable {
     ) -> Option<SharedVirtualNicMemberId> {
         let (_, dst) = SharedVirtualNicFlowAddr::packet_addrs(packet)?;
 
-        let mut first = None;
+        // Strict Longest-Prefix Match (LPM): specific mesh subnets (/23, /24, /64) and MagicDNS (/32)
+        // ALWAYS win over catch-all proxy routes (/0, /1), regardless of member UUID ordering.
+        // Equal-prefix ties (e.g. shared MagicDNS /32) prefer the source-owning member.
+        let mut best: Option<(SharedVirtualNicMemberId, u8, bool)> = None;
         for (member_id, sources) in &self.member_sources {
-            if !active_members.contains_key(member_id) || !sources.has_destination(dst) {
+            if !active_members.contains_key(member_id) {
                 continue;
             }
-            if Some(*member_id) == preferred_member {
-                return Some(*member_id);
+            let Some(prefix_len) = sources.best_destination_prefix(dst) else {
+                continue;
+            };
+            let is_preferred = Some(*member_id) == preferred_member;
+            match best {
+                None => best = Some((*member_id, prefix_len, is_preferred)),
+                Some((_, best_prefix, best_pref)) => {
+                    if prefix_len > best_prefix
+                        || (prefix_len == best_prefix && is_preferred && !best_pref)
+                    {
+                        best = Some((*member_id, prefix_len, is_preferred));
+                    }
+                }
             }
-            first.get_or_insert(*member_id);
         }
-        first
+        best.map(|(member_id, _, _)| member_id)
     }
 
     fn source_for_member_destination(
@@ -1519,17 +1532,35 @@ impl SharedVirtualNicSourceTable {
 }
 
 impl SharedVirtualNicMemberSources {
-    fn has_destination(&self, dst: SharedVirtualNicFlowAddr) -> bool {
+    fn best_destination_prefix(&self, dst: SharedVirtualNicFlowAddr) -> Option<u8> {
         match dst {
             SharedVirtualNicFlowAddr::V4(dst) => {
                 let dst = std::net::Ipv4Addr::from(dst);
-                self.ipv4_addresses.iter().any(|addr| addr.contains(&dst))
-                    || self.ipv4_routes.iter().any(|route| route.contains(&dst))
+                self.ipv4_addresses
+                    .iter()
+                    .filter(|addr| addr.contains(&dst))
+                    .map(|addr| addr.network_length())
+                    .chain(
+                        self.ipv4_routes
+                            .iter()
+                            .filter(|route| route.contains(&dst))
+                            .map(|route| route.network_length()),
+                    )
+                    .max()
             }
             SharedVirtualNicFlowAddr::V6(dst) => {
                 let dst = std::net::Ipv6Addr::from(dst);
-                self.ipv6_addresses.iter().any(|addr| addr.contains(&dst))
-                    || self.ipv6_routes.iter().any(|route| route.contains(&dst))
+                self.ipv6_addresses
+                    .iter()
+                    .filter(|addr| addr.contains(&dst))
+                    .map(|addr| addr.network_length())
+                    .chain(
+                        self.ipv6_routes
+                            .iter()
+                            .filter(|route| route.contains(&dst))
+                            .map(|route| route.network_length()),
+                    )
+                    .max()
             }
         }
     }
@@ -3939,5 +3970,109 @@ mod tests {
                 source
             );
         }
+    }
+
+    #[test]
+    fn dispatcher_lpm_routes_mesh_and_magicdns_to_mesh_and_internet_to_proxy_dual_stack() {
+        // Deliberately assign Proxy a smaller UUID than Mesh so BTreeMap iteration order
+        // visits Proxy (/0) BEFORE Mesh (/24, /23, /32, /64) — proving strict LPM precedence.
+        let proxy_id = uuid::Uuid::from_u128(1);
+        let mesh_id = uuid::Uuid::from_u128(2);
+
+        let proxy_sources = SharedVirtualNicMemberSources::from_claims(&member_claims(
+            &["172.19.0.1/30"],
+            &["fdfe:dcba:9876::1/126"],
+            &["0.0.0.0/0"],
+            &["::/0"],
+        ));
+        let mesh_sources = SharedVirtualNicMemberSources::from_claims(&member_claims(
+            &["10.144.144.2/24"],
+            &["fd00:10::2/64"],
+            &["10.0.2.0/23", "100.100.100.101/32"],
+            &["fd00:20::/48"],
+        ));
+
+        let (mut state, [mut proxy_rx, mut mesh_rx]) =
+            test_state([(proxy_id, proxy_sources), (mesh_id, mesh_sources)]);
+        state.translate_unknown_sources = true;
+
+        let mobile_v4 = Ipv4Addr::new(172, 19, 0, 1);
+        let mobile_v6: Ipv6Addr = "fdfe:dcba:9876::1".parse().unwrap();
+
+        // 1. IPv4 Mesh VIP (/24) -> MUST hit Mesh (not Proxy /0)
+        assert!(state.send_packet(ipv4_udp_packet(mobile_v4, Ipv4Addr::new(10, 144, 144, 10))));
+        assert!(mesh_rx.try_recv().is_ok(), "mesh VIP must route to mesh");
+        assert!(
+            proxy_rx.try_recv().is_err(),
+            "proxy must not hijack mesh VIP"
+        );
+
+        // 2. IPv4 Mesh Subnet Proxy CIDR (/23) -> MUST hit Mesh
+        assert!(state.send_packet(ipv4_udp_packet(mobile_v4, Ipv4Addr::new(10, 0, 2, 1))));
+        assert!(mesh_rx.try_recv().is_ok(), "mesh subnet must route to mesh");
+        assert!(proxy_rx.try_recv().is_err());
+
+        // 3. IPv4 MagicDNS (/32) -> MUST hit Mesh
+        assert!(state.send_packet(ipv4_udp_packet(
+            mobile_v4,
+            Ipv4Addr::new(100, 100, 100, 101)
+        )));
+        assert!(
+            mesh_rx.try_recv().is_ok(),
+            "MagicDNS /32 must route to mesh"
+        );
+        assert!(proxy_rx.try_recv().is_err());
+
+        // 4. IPv4 Public Internet -> MUST hit Proxy (/0)
+        assert!(state.send_packet(ipv4_udp_packet(mobile_v4, Ipv4Addr::new(142, 250, 190, 78))));
+        assert!(
+            proxy_rx.try_recv().is_ok(),
+            "IPv4 internet must route to proxy"
+        );
+        assert!(mesh_rx.try_recv().is_err());
+
+        // 5. IPv6 Mesh ULA (/64 & /48) -> MUST hit Mesh (not Proxy ::/0)
+        let v6_mesh = transport_packet(
+            mobile_v6,
+            "fd00:10::5".parse::<Ipv6Addr>().unwrap(),
+            IpProtocol::Udp,
+            1234,
+            5678,
+        );
+        assert!(state.send_packet(v6_mesh));
+        assert!(
+            mesh_rx.try_recv().is_ok(),
+            "IPv6 mesh ULA /64 must route to mesh"
+        );
+        assert!(proxy_rx.try_recv().is_err());
+
+        let v6_subnet = transport_packet(
+            mobile_v6,
+            "fd00:20:0:1::8".parse::<Ipv6Addr>().unwrap(),
+            IpProtocol::Udp,
+            1235,
+            5678,
+        );
+        assert!(state.send_packet(v6_subnet));
+        assert!(
+            mesh_rx.try_recv().is_ok(),
+            "IPv6 mesh subnet /48 must route to mesh"
+        );
+        assert!(proxy_rx.try_recv().is_err());
+
+        // 6. IPv6 Public Internet -> MUST hit Proxy (::/0)
+        let v6_internet = transport_packet(
+            mobile_v6,
+            "2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap(),
+            IpProtocol::Udp,
+            1236,
+            5678,
+        );
+        assert!(state.send_packet(v6_internet));
+        assert!(
+            proxy_rx.try_recv().is_ok(),
+            "IPv6 internet must route to proxy"
+        );
+        assert!(mesh_rx.try_recv().is_err());
     }
 }

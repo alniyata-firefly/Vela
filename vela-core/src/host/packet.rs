@@ -45,12 +45,38 @@ impl HostPacketReceiver {
     }
 }
 
+pub(crate) const HOST_PACKET_CHANNEL_CAPACITY: usize = 2048;
+
 pub(crate) fn host_packet_channel() -> (HostPacketSender, HostPacketReceiver) {
-    let (sender, receiver) = mpsc::channel(512);
+    let (sender, receiver) = mpsc::channel(HOST_PACKET_CHANNEL_CAPACITY);
     (sender, HostPacketReceiver::new(receiver))
 }
 
 impl HostPacket {
+    /// Returns the NIC headroom offset required before the IP payload inside a [`ZCPacket`].
+    #[inline]
+    pub fn nic_payload_offset() -> usize {
+        ZCPacketType::NIC.get_packet_offsets().payload_offset
+    }
+
+    /// Wraps a caller-prepared `BytesMut` whose first [`Self::nic_payload_offset`] bytes hold
+    /// NIC headroom followed immediately by the raw IP payload, with zero copy or reallocation.
+    #[inline]
+    pub fn from_nic_bytes_mut(buf: bytes::BytesMut) -> Self {
+        Self {
+            inner: ZCPacket::new_from_buf(buf, ZCPacketType::NIC),
+        }
+    }
+
+    /// Consumes this packet and returns its raw IP payload as a zero-copy [`bytes::Bytes`] slice.
+    #[inline]
+    pub fn into_payload_bytes(mut self) -> bytes::Bytes {
+        use bytes::Buf as _;
+        let payload_offset = self.inner.payload_offset();
+        self.inner.mut_inner().advance(payload_offset);
+        self.inner.into_bytes()
+    }
+
     /// Copies raw IP bytes into core-owned packet storage.
     ///
     /// Native packet devices should use [`Self::from_tun_packet`] instead.
@@ -86,6 +112,11 @@ impl HostPacket {
     #[inline]
     pub fn is_vnet_gso(&self) -> bool {
         self.inner.is_vnet_gso()
+    }
+
+    #[inline]
+    pub fn set_vnet_gso(&mut self, is_vnet: bool) {
+        self.inner.set_vnet_gso(is_vnet);
     }
 
     /// Moves a packet into a native TUN adapter without copying its payload.
@@ -453,5 +484,23 @@ mod tests {
 
         assert_eq!(core_packet.payload().as_ptr(), payload_pointer);
         assert_eq!(core_packet.payload(), b"from tun");
+    }
+
+    #[test]
+    fn nic_bytes_mut_and_into_payload_bytes_are_zero_copy() {
+        let headroom = HostPacket::nic_payload_offset();
+        let ip_payload = b"zero-copy-ip-payload";
+        let mut buf = bytes::BytesMut::with_capacity(headroom + ip_payload.len());
+        buf.resize(headroom, 0);
+        buf.extend_from_slice(ip_payload);
+        let original_ptr = buf[headroom..].as_ptr();
+
+        let host_pkt = HostPacket::from_nic_bytes_mut(buf);
+        assert_eq!(host_pkt.payload().as_ptr(), original_ptr);
+        assert_eq!(host_pkt.payload(), ip_payload);
+
+        let frozen = host_pkt.into_payload_bytes();
+        assert_eq!(frozen.as_ptr(), original_ptr);
+        assert_eq!(frozen.as_ref(), ip_payload);
     }
 }

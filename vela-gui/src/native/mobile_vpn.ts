@@ -12,9 +12,42 @@ import {
   type VpnTileAction,
   type VpnStatusResponse,
 } from '../../../tauri-plugin-vpnservice/guest-js/index'
-import { getMobileTunConfig, clearTunFd, collectNetworkInfo, getConfig, getLocalVpnStatus, isLocalVpnConnected, listNetworkInstanceIds, setTunFd } from './backend'
+import { getMobileTunConfig, clearTunFd, collectNetworkInfo, getConfig, getLocalVpnStatus, isLocalVpnConnected, listNetworkInstanceIds, onNetworkChanged, setCompatTunMtu, setTunFd } from './backend'
+import { LOCAL_PROXY_INSTANCE_ID, loadLocalProxyConfig } from './local_proxy'
 
 type Route = NetworkTypes.Route
+
+const ANDROID_HTTP_PROXY_BLACKLIST = [
+  '*zhihu.com',
+  '*zhimg.com',
+  '*jd.com',
+  '100ime-iat-api.xfyun.cn',
+  '*360buyimg.com',
+]
+
+const ANDROID_HTTP_PROXY_PRIVATE_BYPASS = [
+  'localhost',
+  '*.local',
+  '*.et.net',
+  '*.vela',
+  '127.*',
+  '10.*',
+  '100.64.*',
+  '172.16.*',
+  '172.17.*',
+  '172.18.*',
+  '172.19.*',
+  '172.2*',
+  '172.30.*',
+  '172.31.*',
+  '192.168.*',
+]
+
+interface HttpProxySpec {
+  host: string
+  port: number
+  bypassList: string[]
+}
 
 interface vpnStatus {
   running: boolean
@@ -22,6 +55,10 @@ interface vpnStatus {
   ipv4Cidr: number | null | undefined
   routes: string[]
   addresses?: string[]
+  excludedRoutes?: string[]
+  disallowedApplications?: string[]
+  mtu?: number
+  httpProxyKey?: string
   dns: string | null | undefined
 }
 
@@ -230,6 +267,10 @@ function resetVpnConfigStatus() {
   curVpnStatus.ipv4Cidr = undefined
   curVpnStatus.routes = []
   curVpnStatus.addresses = undefined
+  curVpnStatus.excludedRoutes = undefined
+  curVpnStatus.disallowedApplications = undefined
+  curVpnStatus.mtu = undefined
+  curVpnStatus.httpProxyKey = undefined
   curVpnStatus.dns = undefined
 }
 
@@ -399,7 +440,20 @@ async function doStopVpn(force = false) {
   resetVpnConfigStatus()
 }
 
-async function doStartVpn(instanceId: string, generation: number, ipv4Addr: string, cidr: number, routes: string[], dns?: string, addresses?: string[]) {
+async function doStartVpn(
+  instanceId: string,
+  generation: number,
+  ipv4Addr: string,
+  cidr: number,
+  routes: string[],
+  dns?: string,
+  addresses?: string[],
+  excludedRoutes?: string[],
+  legacyRoutes?: string[],
+  disallowedApplications?: string[],
+  effectiveMtu?: number,
+  httpProxy?: HttpProxySpec,
+) {
   if (curVpnStatus.running) {
     return
   }
@@ -416,15 +470,25 @@ async function doStartVpn(instanceId: string, generation: number, ipv4Addr: stri
   const owner: VpnRequest = { requestId: uuidv4(), instanceId, generation }
   currentVpnRequest = owner
   const failureBeingRecovered = mobileVpnError
+  const configuredMtu = effectiveMtu ?? (loadLocalProxyConfig().network.tunMtu || 9000)
+  const httpProxyKey = httpProxy ? `${httpProxy.host}:${httpProxy.port}:${httpProxy.bypassList.join(',')}` : ''
+  await setCompatTunMtu(configuredMtu).catch(() => {})
   const request = {
     requestId: owner.requestId,
     instanceId,
     ipv4Addr: `${ipv4Addr}/${cidr}`,
     ipv4Addrs: addresses,
     routes,
+    ...(excludedRoutes?.length ? { excludedRoutes } : {}),
+    ...(legacyRoutes?.length ? { legacyRoutes } : {}),
     dns,
-    disallowedApplications: [],
-    mtu: 1300,
+    disallowedApplications: disallowedApplications ?? [],
+    mtu: configuredMtu,
+    ...(httpProxy ? {
+      httpProxyHost: httpProxy.host,
+      httpProxyPort: httpProxy.port,
+      httpProxyBypassList: httpProxy.bypassList,
+    } : {}),
   }
 
   try {
@@ -450,6 +514,10 @@ async function doStartVpn(instanceId: string, generation: number, ipv4Addr: stri
     curVpnStatus.ipv4Cidr = cidr
     curVpnStatus.routes = routes
     curVpnStatus.addresses = addresses
+    curVpnStatus.excludedRoutes = excludedRoutes ?? []
+    curVpnStatus.disallowedApplications = disallowedApplications ?? []
+    curVpnStatus.mtu = configuredMtu
+    curVpnStatus.httpProxyKey = httpProxyKey
     curVpnStatus.dns = dns
     activeVpnInstanceId = instanceId
     // Only a committed replacement can recover its own earlier failure. A
@@ -544,6 +612,19 @@ async function registerVpnServiceListener() {
       void consumePendingMobileVpnTileAction().catch(() => {
         console.error('consume VPN tile action failed')
       })
+    },
+  ); listenerCleanup.push(() => listener.unregister()) }
+
+  { const listener = await addPluginListener(
+    'vpnservice',
+    'vpn_network_changed',
+    (payload: { networkChanged?: boolean; mtu?: number; dnsServers?: string[] } | undefined) => {
+      const flushCaches = payload?.networkChanged ?? true
+      const physicalMtu = typeof payload?.mtu === 'number' && payload.mtu >= 1280 ? payload.mtu : undefined
+      const dnsServers = Array.isArray(payload?.dnsServers)
+        ? payload.dnsServers.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : undefined
+      void onNetworkChanged(flushCaches, physicalMtu, dnsServers).catch(() => undefined)
     },
   ); listenerCleanup.push(() => listener.unregister()) }
 }
@@ -722,7 +803,38 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
   const routesChanged = JSON.stringify(routes) !== JSON.stringify(curVpnStatus.routes)
   const dnsChanged = dns != curVpnStatus.dns
   const addressesChanged = JSON.stringify(shared?.addresses) !== JSON.stringify(curVpnStatus.addresses)
-  const configChanged = ipChanged || cidrChanged || routesChanged || dnsChanged || addressesChanged
+  const ownerChanged = activeVpnInstanceId !== instanceId
+  const excludedChanged = JSON.stringify(shared?.excluded_routes ?? []) !== JSON.stringify(curVpnStatus.excludedRoutes ?? [])
+  const appsChanged = JSON.stringify(shared?.disallowed_applications ?? []) !== JSON.stringify(curVpnStatus.disallowedApplications ?? [])
+  const proxyCfg = loadLocalProxyConfig()
+  const configuredMtu = proxyCfg.network.tunMtu || 9000
+  const hasMeshInstance = shared
+    ? shared.instance_ids.some(id => id !== LOCAL_PROXY_INSTANCE_ID)
+    : instanceId !== LOCAL_PROXY_INSTANCE_ID
+  // Pure proxy mode terminates TCP/UDP locally and benefits from ClashMetaForAndroid-style MTU 9000
+  // (~6.4x fewer TUN syscalls, zero 5G fragmentation since outbound sockets inherit physical MTU) plus
+  // Android 10+ VpnService.setHttpProxy for zero-TUN browser traffic.
+  // Whenever a Mesh L3 tunnel shares the TUN, cap MTU <= 1300 for outer UDP/FEC headroom and disable
+  // setHttpProxy so Mesh peer IPs, subnet routes, and MagicDNS flow 100% natively over tun0.
+  const desiredMtu = hasMeshInstance ? Math.min(configuredMtu, 1300) : configuredMtu
+  const hasInboundAuth = Boolean(proxyCfg.inbound.username || proxyCfg.inbound.password)
+  const desiredHttpProxy: HttpProxySpec | undefined =
+    !hasMeshInstance && proxyCfg.enabled && proxyCfg.inbound.systemHttpProxy && !hasInboundAuth
+      ? {
+          host: '127.0.0.1',
+          port: proxyCfg.inbound.port || 7890,
+          bypassList: [
+            ...ANDROID_HTTP_PROXY_BLACKLIST,
+            ...(proxyCfg.bypassLan ? ANDROID_HTTP_PROXY_PRIVATE_BYPASS : []),
+          ],
+        }
+      : undefined
+  const desiredHttpProxyKey = desiredHttpProxy
+    ? `${desiredHttpProxy.host}:${desiredHttpProxy.port}:${desiredHttpProxy.bypassList.join(',')}`
+    : ''
+  const mtuChanged = curVpnStatus.mtu !== undefined && curVpnStatus.mtu !== desiredMtu
+  const httpProxyChanged = curVpnStatus.httpProxyKey !== undefined && curVpnStatus.httpProxyKey !== desiredHttpProxyKey
+  const configChanged = ownerChanged || ipChanged || cidrChanged || routesChanged || dnsChanged || addressesChanged || excludedChanged || appsChanged || mtuChanged || httpProxyChanged
   const shouldStartVpn = !curVpnStatus.running
 
   if (shouldStartVpn || configChanged) {
@@ -735,7 +847,20 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
       if (!isCurrentVpnReconcile(instanceId, generation))
         return
 
-      await doStartVpn(instanceId, generation, virtual_ip, network_length, routes, dns, shared?.addresses)
+      await doStartVpn(
+        instanceId,
+        generation,
+        virtual_ip,
+        network_length,
+        routes,
+        dns,
+        shared?.addresses,
+        shared?.excluded_routes,
+        shared?.legacy_routes,
+        shared?.disallowed_applications,
+        desiredMtu,
+        desiredHttpProxy,
+      )
       if (!isCurrentVpnReconcile(instanceId, generation) && activeVpnInstanceId === instanceId) {
         await doStopVpn()
       }

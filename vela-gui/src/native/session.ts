@@ -155,8 +155,27 @@ export class NativeSession {
     return next
   }
 
+  private isDocumentHidden(): boolean {
+    return typeof document !== 'undefined' && Boolean(document.hidden)
+  }
+
+  private registerVisibilityWakeup() {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+    const onVisibilityChange = () => {
+      if (this.disposed || this.isDocumentHidden()) return
+      if (this.timer) {
+        clearTimeout(this.timer)
+        this.timer = undefined
+      }
+      this.schedulePoll(0)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    this.cleanups.push(() => document.removeEventListener('visibilitychange', onVisibilityChange))
+  }
+
   initialize(): Promise<void> {
     if (this.initializing) return this.initializing
+    this.registerVisibilityWakeup()
     this.initializing = this.serial(async () => {
       try {
         if (this.snapshot.platform === 'android') {
@@ -476,6 +495,42 @@ export class NativeSession {
     })
   }
 
+  /**
+   * Resume Android local client lifecycle without requiring a pre-existing mesh network
+   * (used when starting standalone Local Proxy mode with 0 mesh networks and 0 controller).
+   */
+  ensureLocalClientResumed(): Promise<void> {
+    return this.serial(async () => {
+      if (this.snapshot.platform !== 'android' || this.snapshot.mode.mode !== 'normal') return
+      if (this.localStopIncomplete) await this.pauseLocalClient()
+      await backend.resumeLocalClient()
+      await resumeMobileVpnService()
+      if (!this.snapshot.connected) await this.connect(cloneMode(this.snapshot.mode))
+      saveLocalClientPaused(false)
+      this.vpnConnectionDeadline = this.snapshot.vpnConnected ? undefined : Date.now() + VPN_CONNECTION_TIMEOUT_MS
+      this.patch({
+        clientPaused: false,
+        vpnTransition: this.snapshot.vpnConnected ? undefined : 'connecting',
+        errorCode: undefined,
+        vpnFailureCode: undefined,
+      })
+    })
+  }
+
+  async refreshVpnState(): Promise<void> {
+    if (this.disposed || this.snapshot.platform !== 'android' || this.snapshot.clientPaused) return
+    const vpnConnected = await observeMobileVpnService().catch(() => false)
+    if (this.disposed || this.snapshot.clientPaused) return
+    if (vpnConnected && !getMobileVpnError()) {
+      this.vpnConnectionDeadline = undefined
+      if (!this.snapshot.vpnConnected || this.snapshot.vpnTransition || this.snapshot.vpnFailureCode) {
+        this.patch({ vpnConnected: true, vpnTransition: undefined, vpnFailureCode: undefined })
+      }
+    } else if (vpnConnected !== this.snapshot.vpnConnected) {
+      this.patch({ vpnConnected })
+    }
+  }
+
   startLocalClient(): Promise<void> {
     const intent = ++this.vpnIntentRevision
     const assertIntent = () => {
@@ -575,10 +630,13 @@ export class NativeSession {
     })
   }
 
-  private schedulePoll() {
+  private schedulePoll(delayMs = 2000) {
     if (this.disposed) return
+    // Pause background WebView IPC polling when hidden and not mid-transition to avoid waking Android Doze CPU.
+    if (delayMs > 0 && this.isDocumentHidden() && !this.snapshot.vpnTransition) return
     this.timer = setTimeout(async () => {
       if (this.disposed) return
+      if (this.isDocumentHidden() && !this.snapshot.vpnTransition) return
       if (!this.snapshot.busy) {
         const generation = this.generation
         const connected = await backend.isClientRunning().catch(() => false)
@@ -617,6 +675,23 @@ export class NativeSession {
               this.patch({ vpnTransition: undefined, vpnFailureCode: undefined })
             }
           } else {
+            if (
+              nativeEnabled !== false &&
+              !vpnError &&
+              !this.snapshot.vpnTransition &&
+              this.vpnConnectionDeadline === undefined
+            ) {
+              const ids = await backend.listNetworkInstanceIds().catch(() => undefined)
+              if (this.disposed || generation !== this.generation || this.snapshot.busy) {
+                this.schedulePoll()
+                return
+              }
+              if (ids && (ids.running_inst_ids?.length ?? 0) === 0) {
+                await this.serial(() => this.pauseLocalClient()).catch(() => undefined)
+                this.schedulePoll()
+                return
+              }
+            }
             this.vpnConnectionDeadline ??= Date.now() + VPN_CONNECTION_TIMEOUT_MS
             const timedOut = Date.now() >= this.vpnConnectionDeadline
             if (nativeEnabled === false || vpnError || timedOut) {
@@ -646,7 +721,7 @@ export class NativeSession {
         }
       }
       this.schedulePoll()
-    }, 2000)
+    }, delayMs)
   }
 
   dispose(): void {

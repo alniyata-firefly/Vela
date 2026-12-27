@@ -79,11 +79,18 @@ impl DomainMatcher {
     }
 
     pub fn matches(&self, domain: &str) -> bool {
-        let norm = normalize_domain(domain);
-        if norm.is_empty() {
+        let trimmed = domain.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
             return false;
         }
-        if self.exact.contains(&norm) {
+        let norm_cow: std::borrow::Cow<'_, str> =
+            if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+                std::borrow::Cow::Borrowed(trimmed)
+            } else {
+                std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+            };
+        let norm = norm_cow.as_ref();
+        if self.exact.contains(norm) {
             return true;
         }
         let mut node = &self.suffix_trie;
@@ -99,7 +106,7 @@ impl DomainMatcher {
         if self.keywords.iter().any(|k| norm.contains(k.as_str())) {
             return true;
         }
-        self.regexes.iter().any(|re| re.is_match(&norm))
+        self.regexes.iter().any(|re| re.is_match(norm))
     }
 }
 
@@ -133,7 +140,7 @@ impl IpCidrMatcher {
     }
 }
 
-struct CompiledRuleSet {
+pub struct CompiledRuleSet {
     domains: DomainMatcher,
     ips: IpCidrMatcher,
     ports: HashSet<u16>,
@@ -141,7 +148,7 @@ struct CompiledRuleSet {
 }
 
 impl CompiledRuleSet {
-    fn from_data(data: &RuleSetData) -> Self {
+    pub fn from_data(data: &RuleSetData) -> Self {
         let mut domains = DomainMatcher::default();
         for d in &data.domains {
             domains.add_exact(d);
@@ -226,8 +233,7 @@ pub struct CompiledRuleEngine {
     underlay_ips: IpCidrMatcher,
     underlay_domains: DomainMatcher,
     private_ips: IpCidrMatcher,
-    rule_sets: HashMap<String, CompiledRuleSet>,
-    raw_rule_sets: HashMap<String, RuleSetData>,
+    rule_sets: HashMap<String, std::sync::Arc<CompiledRuleSet>>,
     user_rules: Vec<CompiledUserRule>,
 }
 
@@ -235,6 +241,21 @@ impl CompiledRuleEngine {
     pub fn compile(
         rules: &[RuleSpec],
         rule_sets: &HashMap<String, RuleSetData>,
+        bypass: &BuiltinBypassContext,
+    ) -> Self {
+        let mut compiled_sets = HashMap::with_capacity(rule_sets.len());
+        for (tag, data) in rule_sets {
+            compiled_sets.insert(
+                tag.clone(),
+                std::sync::Arc::new(CompiledRuleSet::from_data(data)),
+            );
+        }
+        Self::compile_with_shared_sets(rules, &compiled_sets, bypass)
+    }
+
+    pub fn compile_with_shared_sets(
+        rules: &[RuleSpec],
+        compiled_sets: &HashMap<String, std::sync::Arc<CompiledRuleSet>>,
         bypass: &BuiltinBypassContext,
     ) -> Self {
         let mut mesh_ips = IpCidrMatcher::default();
@@ -256,11 +277,6 @@ impl CompiledRuleEngine {
         }
 
         let private_ips = build_private_ip_matcher();
-
-        let mut compiled_sets = HashMap::with_capacity(rule_sets.len());
-        for (tag, data) in rule_sets {
-            compiled_sets.insert(tag.clone(), CompiledRuleSet::from_data(data));
-        }
 
         let mut user_rules = Vec::new();
         for rule in rules {
@@ -286,14 +302,13 @@ impl CompiledRuleEngine {
             underlay_ips,
             underlay_domains,
             private_ips,
-            rule_sets: compiled_sets,
-            raw_rule_sets: rule_sets.clone(),
+            rule_sets: compiled_sets.clone(),
             user_rules,
         }
     }
 
-    pub fn rule_sets_snapshot(&self) -> HashMap<String, RuleSetData> {
-        self.raw_rule_sets.clone()
+    pub fn shared_rule_sets(&self) -> HashMap<String, std::sync::Arc<CompiledRuleSet>> {
+        self.rule_sets.clone()
     }
 
     pub fn matches_rule_set_domain(&self, tag: &str, domain: &str) -> bool {
@@ -303,7 +318,9 @@ impl CompiledRuleEngine {
     }
 
     pub fn matches_rule_set_ip(&self, tag: &str, ip: IpAddr) -> bool {
-        self.rule_sets.get(tag).is_some_and(|set| set.matches_ip(ip))
+        self.rule_sets
+            .get(tag)
+            .is_some_and(|set| set.matches_ip(ip))
     }
 
     /// Evaluate un-overridable built-in anti-loop rules (VELA-MESH > UNDERLAY > PRIVATE).
@@ -472,15 +489,23 @@ fn compile_condition(cond: &RuleCondition) -> CompiledCondition {
 fn build_private_ip_matcher() -> IpCidrMatcher {
     let mut m = IpCidrMatcher::default();
     for s in [
+        "0.0.0.0/8",
         "10.0.0.0/8",
-        "127.0.0.0/8",
         "100.64.0.0/10",
+        "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.88.99.0/24",
         "192.168.0.0/16",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
         "224.0.0.0/4",
+        "240.0.0.0/4",
         "255.255.255.255/32",
         "::1/128",
+        "2001:db8::/32",
         "fe80::/10",
         "fc00::/7",
         "ff00::/8",
@@ -522,7 +547,8 @@ mod tests {
 
     #[test]
     fn fakeip_v6_is_not_bypassed_by_private_ula_rule() {
-        let engine = CompiledRuleEngine::compile(&[], &HashMap::new(), &BuiltinBypassContext::default());
+        let engine =
+            CompiledRuleEngine::compile(&[], &HashMap::new(), &BuiltinBypassContext::default());
         let fake_v6 = ConnectionMeta {
             dst_ip: Some("fc00:f853:ccd:e793::10".parse().unwrap()),
             ..Default::default()

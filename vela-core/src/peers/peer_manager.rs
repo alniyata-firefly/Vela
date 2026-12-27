@@ -1839,6 +1839,12 @@ impl PeerManagerCore {
         let _ = self.nic_channel.try_send(packet);
     }
 
+    /// Asynchronously deliver an inbound packet to the host NIC with backpressure
+    /// instead of silently dropping on burst congestion.
+    pub async fn send_to_nic(&self, packet: HostPacket) -> bool {
+        self.nic_channel.send(packet).await.is_ok()
+    }
+
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
         self.outbound_packet_router
             .check_allow_kcp_to_dst(dst_ip)
@@ -2943,11 +2949,7 @@ impl PeerOutboundPacketRouter {
                 && self.data_compress_algo == CompressorAlgo::None
                 && self.peers.peer_supports_tunnel_gso(dst_peer_id)
             {
-                msg.fill_peer_manager_hdr(
-                    self.my_peer_id,
-                    dst_peer_id,
-                    PacketType::DataVnet as u8,
-                );
+                msg.fill_peer_manager_hdr(self.my_peer_id, dst_peer_id, PacketType::DataVnet as u8);
                 if self.acl_filter.is_enabled()
                     && !self.acl_filter.process_packet_with_acl(
                         &msg,
@@ -3072,11 +3074,7 @@ impl PeerOutboundPacketRouter {
                 self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
                 self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
 
-                msg.fill_peer_manager_hdr(
-                    self.my_peer_id,
-                    dst_peer_id,
-                    PacketType::DataVnet as u8,
-                );
+                msg.fill_peer_manager_hdr(self.my_peer_id, dst_peer_id, PacketType::DataVnet as u8);
                 if self.acl_filter.is_enabled()
                     && !self.acl_filter.process_packet_with_acl(
                         &msg,
@@ -3429,8 +3427,14 @@ impl PeerOutboundPacketRouter {
 
 enum DstPeerLookup {
     None,
-    Unicast { peer_id: PeerId, is_exit_node: bool },
-    Broadcast { peers: Vec<PeerId>, is_exit_node: bool },
+    Unicast {
+        peer_id: PeerId,
+        is_exit_node: bool,
+    },
+    Broadcast {
+        peers: Vec<PeerId>,
+        is_exit_node: bool,
+    },
 }
 
 impl DstPeerLookup {

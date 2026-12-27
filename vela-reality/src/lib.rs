@@ -13,6 +13,7 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod ktls;
+pub mod l3_tunnel;
 pub mod tls13;
 pub mod utls;
 
@@ -22,8 +23,14 @@ pub use config::{
 };
 pub use error::{RealityError, Result};
 pub use ktls::KtlsActivation;
+pub use l3_tunnel::{
+    L3FrameFlags, L3InboundPacket, NativeL3ClientPool, NativeL3EndpointTarget, NativeL3ExitServer,
+    rewrite_l3_dst_ip, rewrite_l3_src_ip,
+};
 pub use tls13::{
     RealityServerAccept, RealityServerState, RealityStream, ReplayCache, accept_reality,
     connect_reality, run_fallback_proxy,
 };
-pub use utls::{BuiltClientHello, ParsedClientHello, build_reality_client_hello, parse_client_hello};
+pub use utls::{
+    BuiltClientHello, ParsedClientHello, build_reality_client_hello, parse_client_hello,
+};

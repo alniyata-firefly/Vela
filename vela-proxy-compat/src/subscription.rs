@@ -24,12 +24,21 @@ pub struct SubscriptionParseOptions {
     pub provider_tag: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ParsedSubscriptionRule {
+    pub match_type: String,
+    pub value: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SubscriptionParseResult {
     pub detected_format: String,
     pub content_sha256: String,
     pub total_parsed: usize,
     pub endpoints: Vec<OutboundEndpointSpec>,
+    #[serde(default)]
+    pub rules: Vec<ParsedSubscriptionRule>,
 }
 
 pub fn parse_subscription(
@@ -48,10 +57,17 @@ pub fn parse_subscription(
         .trim()
         .to_ascii_lowercase();
 
-    let (detected_format, parsed) = match hint.as_str() {
-        "sing-box" | "singbox" | "json" => ("sing-box".to_owned(), parse_singbox_json(trimmed)?),
-        "clash" | "yaml" => ("clash".to_owned(), parse_clash_yaml(trimmed)?),
-        "uri" | "base64" => ("uri".to_owned(), parse_uri_or_base64(trimmed)?),
+    let (detected_format, parsed, parsed_rules) = match hint.as_str() {
+        "sing-box" | "singbox" | "json" => (
+            "sing-box".to_owned(),
+            parse_singbox_json(trimmed)?,
+            Vec::new(),
+        ),
+        "clash" | "yaml" => {
+            let (eps, rules) = parse_clash_yaml_with_rules(trimmed)?;
+            ("clash".to_owned(), eps, rules)
+        }
+        "uri" | "base64" => ("uri".to_owned(), parse_uri_or_base64(trimmed)?, Vec::new()),
         _ => auto_detect_and_parse(trimmed)?,
     };
 
@@ -108,26 +124,33 @@ pub fn parse_subscription(
         content_sha256,
         total_parsed,
         endpoints,
+        rules: parsed_rules,
     })
 }
 
-fn auto_detect_and_parse(text: &str) -> anyhow::Result<(String, Vec<OutboundEndpointSpec>)> {
+fn auto_detect_and_parse(
+    text: &str,
+) -> anyhow::Result<(
+    String,
+    Vec<OutboundEndpointSpec>,
+    Vec<ParsedSubscriptionRule>,
+)> {
     if text.starts_with('{') || text.starts_with('[') {
         if let Ok(list) = parse_singbox_json(text) {
             if !list.is_empty() {
-                return Ok(("sing-box".to_owned(), list));
+                return Ok(("sing-box".to_owned(), list, Vec::new()));
             }
         }
     }
     if text.contains("proxies:") {
-        if let Ok(list) = parse_clash_yaml(text) {
+        if let Ok((list, rules)) = parse_clash_yaml_with_rules(text) {
             if !list.is_empty() {
-                return Ok(("clash".to_owned(), list));
+                return Ok(("clash".to_owned(), list, rules));
             }
         }
     }
     let list = parse_uri_or_base64(text)?;
-    Ok(("uri".to_owned(), list))
+    Ok(("uri".to_owned(), list, Vec::new()))
 }
 
 fn parse_singbox_json(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
@@ -174,7 +197,10 @@ fn parse_singbox_json(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
             ..Default::default()
         };
         if let Some(tls) = item.get("tls") {
-            transport.tls = tls.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            transport.tls = tls
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             transport.server_name = tls
                 .get("server_name")
                 .and_then(|v| v.as_str())
@@ -184,7 +210,11 @@ fn parse_singbox_json(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if let Some(reality) = tls.get("reality") {
-                if reality.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if reality
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     transport.reality_public_key = reality
                         .get("public_key")
                         .and_then(|v| v.as_str())
@@ -305,6 +335,7 @@ fn parse_singbox_json(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
             tags: vec![kind.to_owned()],
             native_peer_ip: None,
             native_member_id: None,
+            native_l3: None,
             external: Some(ExternalOutboundConfig {
                 server: server.to_owned(),
                 port: port as u16,
@@ -323,10 +354,90 @@ fn parse_singbox_json(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
 struct ClashRoot {
     #[serde(default)]
     proxies: Vec<serde_json::Value>,
+    #[serde(default)]
+    rules: Vec<String>,
 }
 
-fn parse_clash_yaml(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
+fn normalize_clash_rule_target(raw: &str) -> &'static str {
+    let t = raw.trim();
+    let upper = t.to_ascii_uppercase();
+    if upper == "DIRECT" || t.contains("直连") || t.contains("国内") {
+        "DIRECT"
+    } else if upper == "REJECT"
+        || upper == "REJECT-DROP"
+        || t.contains("拦截")
+        || t.contains("广告")
+    {
+        "REJECT"
+    } else {
+        "PROXY"
+    }
+}
+
+fn parse_clash_rules(raw_rules: &[String]) -> Vec<ParsedSubscriptionRule> {
+    // Preserve rule semantics while compacting consecutive/grouped rules of identical
+    // `(match_type, target)` so hundreds of Clash entries compile cleanly without bloating UI.
+    let mut grouped: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut order: Vec<(String, String)> = Vec::new();
+
+    for line in raw_rules {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let kind = parts[0].to_ascii_uppercase();
+        let val = parts[1];
+        let target = normalize_clash_rule_target(parts[2]);
+        if val.is_empty() {
+            continue;
+        }
+        let match_type = match kind.as_str() {
+            "DOMAIN-SUFFIX" => "domain_suffix",
+            "DOMAIN" => "domain",
+            "DOMAIN-KEYWORD" => "domain_keyword",
+            "IP-CIDR" | "IP-CIDR6" => "ip_cidr",
+            "DST-PORT" => "dst_port",
+            "RULE-SET" => "rule_set",
+            _ => continue,
+        };
+        let key = (match_type.to_owned(), target.to_owned());
+        let list = grouped.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            Vec::new()
+        });
+        if !list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(val))
+        {
+            list.push(val.to_owned());
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|key| {
+            let values = grouped.remove(&key)?;
+            if values.is_empty() {
+                return None;
+            }
+            Some(ParsedSubscriptionRule {
+                match_type: key.0,
+                value: values.join(","),
+                target: key.1,
+            })
+        })
+        .collect()
+}
+
+fn parse_clash_yaml_with_rules(
+    text: &str,
+) -> anyhow::Result<(Vec<OutboundEndpointSpec>, Vec<ParsedSubscriptionRule>)> {
     let root: ClashRoot = serde_saphyr::from_str(text).context("invalid Clash YAML")?;
+    let parsed_rules = parse_clash_rules(&root.rules);
     let mut out = Vec::new();
     for item in root.proxies {
         let Some(kind) = item.get("type").and_then(|v| v.as_str()) else {
@@ -340,10 +451,10 @@ fn parse_clash_yaml(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
         let Some(server) = item.get("server").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(port) = item
-            .get("port")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
-        else {
+        let Some(port) = item.get("port").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        }) else {
             continue;
         };
 
@@ -460,7 +571,10 @@ fn parse_clash_yaml(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_owned(),
-                    obfs: item.get("obfs").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    obfs: item
+                        .get("obfs")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
                     obfs_password: item
                         .get("obfs-password")
                         .and_then(|v| v.as_str())
@@ -500,6 +614,7 @@ fn parse_clash_yaml(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
             tags: vec![kind.to_owned()],
             native_peer_ip: None,
             native_member_id: None,
+            native_l3: None,
             external: Some(ExternalOutboundConfig {
                 server: server.to_owned(),
                 port: port as u16,
@@ -511,7 +626,7 @@ fn parse_clash_yaml(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
             enabled: true,
         });
     }
-    Ok(out)
+    Ok((out, parsed_rules))
 }
 
 fn parse_uri_or_base64(text: &str) -> anyhow::Result<Vec<OutboundEndpointSpec>> {
@@ -546,7 +661,13 @@ pub fn parse_single_uri(uri: &str) -> anyhow::Result<Option<OutboundEndpointSpec
         .fragment()
         .map(|f| percent_decode_str(f).decode_utf8_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{}:{}", url.host_str().unwrap_or("node"), url.port().unwrap_or(443)));
+        .unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                url.host_str().unwrap_or("node"),
+                url.port().unwrap_or(443)
+            )
+        });
     let query: BTreeMap<String, String> = url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -579,6 +700,7 @@ pub fn parse_single_uri(uri: &str) -> anyhow::Result<Option<OutboundEndpointSpec
                 tags: vec!["vless".to_owned()],
                 native_peer_ip: None,
                 native_member_id: None,
+                native_l3: None,
                 external: Some(ExternalOutboundConfig {
                     server,
                     port,
@@ -603,7 +725,9 @@ pub fn parse_single_uri(uri: &str) -> anyhow::Result<Option<OutboundEndpointSpec
                     .unwrap_or_else(|| "tcp".to_owned()),
                 tls: true,
                 server_name: query.get("sni").cloned(),
-                skip_cert_verify: query.get("allowInsecure").is_some_and(|v| v == "1" || v == "true"),
+                skip_cert_verify: query
+                    .get("allowInsecure")
+                    .is_some_and(|v| v == "1" || v == "true"),
                 ws_path: query.get("path").cloned(),
                 ..Default::default()
             };
@@ -615,6 +739,7 @@ pub fn parse_single_uri(uri: &str) -> anyhow::Result<Option<OutboundEndpointSpec
                 tags: vec!["trojan".to_owned()],
                 native_peer_ip: None,
                 native_member_id: None,
+                native_l3: None,
                 external: Some(ExternalOutboundConfig {
                     server,
                     port,
@@ -662,6 +787,7 @@ pub fn parse_single_uri(uri: &str) -> anyhow::Result<Option<OutboundEndpointSpec
                 tags: vec!["shadowsocks".to_owned()],
                 native_peer_ip: None,
                 native_member_id: None,
+                native_l3: None,
                 external: Some(ExternalOutboundConfig {
                     server,
                     port,
@@ -676,6 +802,198 @@ pub fn parse_single_uri(uri: &str) -> anyhow::Result<Option<OutboundEndpointSpec
                 enabled: true,
             }))
         }
+        "vmess" => {
+            let raw_b64 = uri
+                .strip_prefix("vmess://")
+                .or_else(|| uri.strip_prefix("VMESS://"))
+                .unwrap_or_default()
+                .trim();
+            let cleaned: String = raw_b64.chars().filter(|c| !c.is_whitespace()).collect();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&cleaned)
+                .or_else(|_| {
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(cleaned.trim_end_matches('='))
+                })
+                .context("invalid base64 vmess payload")?;
+            let json: serde_json::Value = serde_json::from_slice(&decoded)?;
+            let server = json
+                .get("add")
+                .and_then(|v| v.as_str())
+                .context("vmess missing add")?
+                .to_owned();
+            let port = json
+                .get("port")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(443) as u16;
+            let uuid = json
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let alter_id = json
+                .get("aid")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0) as u16;
+            let ps = json
+                .get("ps")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{server}:{port}"));
+            let net = json
+                .get("net")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp")
+                .to_owned();
+            let tls = json
+                .get("tls")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("tls"));
+            let mut ws_headers = BTreeMap::new();
+            if let Some(host) = json
+                .get("host")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                ws_headers.insert("Host".to_owned(), host.to_owned());
+            }
+            let transport = TransportSpec {
+                network: net,
+                tls,
+                server_name: json
+                    .get("sni")
+                    .or_else(|| json.get("host"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                ws_path: json
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                ws_headers,
+                ..Default::default()
+            };
+            Ok(Some(OutboundEndpointSpec {
+                id: String::new(),
+                name: ps.clone(),
+                kind: OutboundKind::External,
+                region: infer_region(&ps),
+                tags: vec!["vmess".to_owned()],
+                native_peer_ip: None,
+                native_member_id: None,
+                native_l3: None,
+                external: Some(ExternalOutboundConfig {
+                    server,
+                    port,
+                    transport,
+                    protocol: ProtocolSpec::Vmess {
+                        uuid,
+                        alter_id,
+                        security: json
+                            .get("scy")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("auto")
+                            .to_owned(),
+                    },
+                    udp: true,
+                }),
+                weight: 1,
+                enabled: true,
+            }))
+        }
+        "hysteria2" | "hy2" => {
+            let server = url.host_str().context("hysteria2 missing host")?.to_owned();
+            let port = url.port().unwrap_or(443);
+            let password = percent_decode_str(url.username())
+                .decode_utf8_lossy()
+                .into_owned();
+            let transport = TransportSpec {
+                network: "quic".to_owned(),
+                tls: true,
+                server_name: query.get("sni").cloned(),
+                skip_cert_verify: query
+                    .get("insecure")
+                    .is_some_and(|v| v == "1" || v == "true"),
+                ..Default::default()
+            };
+            Ok(Some(OutboundEndpointSpec {
+                id: String::new(),
+                name: name.clone(),
+                kind: OutboundKind::External,
+                region: infer_region(&name),
+                tags: vec!["hysteria2".to_owned()],
+                native_peer_ip: None,
+                native_member_id: None,
+                native_l3: None,
+                external: Some(ExternalOutboundConfig {
+                    server,
+                    port,
+                    transport,
+                    protocol: ProtocolSpec::Hysteria2 {
+                        password,
+                        obfs: query.get("obfs").cloned(),
+                        obfs_password: query.get("obfs-password").cloned(),
+                        up_mbps: None,
+                        down_mbps: None,
+                    },
+                    udp: true,
+                }),
+                weight: 1,
+                enabled: true,
+            }))
+        }
+        "tuic" => {
+            let server = url.host_str().context("tuic missing host")?.to_owned();
+            let port = url.port().unwrap_or(443);
+            let uuid = percent_decode_str(url.username())
+                .decode_utf8_lossy()
+                .into_owned();
+            let password = url
+                .password()
+                .map(|p| percent_decode_str(p).decode_utf8_lossy().into_owned())
+                .unwrap_or_default();
+            let transport = TransportSpec {
+                network: "quic".to_owned(),
+                tls: true,
+                server_name: query.get("sni").cloned(),
+                skip_cert_verify: query
+                    .get("allow_insecure")
+                    .or_else(|| query.get("insecure"))
+                    .is_some_and(|v| v == "1" || v == "true"),
+                ..Default::default()
+            };
+            Ok(Some(OutboundEndpointSpec {
+                id: String::new(),
+                name: name.clone(),
+                kind: OutboundKind::External,
+                region: infer_region(&name),
+                tags: vec!["tuic".to_owned()],
+                native_peer_ip: None,
+                native_member_id: None,
+                native_l3: None,
+                external: Some(ExternalOutboundConfig {
+                    server,
+                    port,
+                    transport,
+                    protocol: ProtocolSpec::Tuic {
+                        uuid,
+                        password,
+                        congestion_control: query.get("congestion_control").cloned(),
+                    },
+                    udp: true,
+                }),
+                weight: 1,
+                enabled: true,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -684,13 +1002,29 @@ pub fn infer_region(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
     if name.contains("香港") || upper.contains("HK") || upper.contains("HONG KONG") {
         "HK".to_owned()
-    } else if name.contains("台湾") || name.contains("台灣") || upper.contains("TW") || upper.contains("TAIWAN") {
+    } else if name.contains("台湾")
+        || name.contains("台灣")
+        || upper.contains("TW")
+        || upper.contains("TAIWAN")
+    {
         "TW".to_owned()
-    } else if name.contains("日本") || upper.contains("JP") || upper.contains("TOKYO") || upper.contains("OSAKA") {
+    } else if name.contains("日本")
+        || upper.contains("JP")
+        || upper.contains("TOKYO")
+        || upper.contains("OSAKA")
+    {
         "JP".to_owned()
-    } else if name.contains("新加坡") || name.contains("狮城") || upper.contains("SG") || upper.contains("SINGAPORE") {
+    } else if name.contains("新加坡")
+        || name.contains("狮城")
+        || upper.contains("SG")
+        || upper.contains("SINGAPORE")
+    {
         "SG".to_owned()
-    } else if name.contains("美国") || name.contains("美國") || upper.contains("US") || upper.contains("USA") {
+    } else if name.contains("美国")
+        || name.contains("美國")
+        || upper.contains("US")
+        || upper.contains("USA")
+    {
         "US".to_owned()
     } else if name.contains("韩国") || upper.contains("KR") || upper.contains("SEOUL") {
         "KR".to_owned()
@@ -702,7 +1036,8 @@ pub fn infer_region(name: &str) -> String {
         "FR".to_owned()
     } else if name.contains("加拿大") || upper.contains("CANADA") {
         "CA".to_owned()
-    } else if name.contains("澳大利亚") || name.contains("澳洲") || upper.contains("AUSTRALIA") {
+    } else if name.contains("澳大利亚") || name.contains("澳洲") || upper.contains("AUSTRALIA")
+    {
         "AU".to_owned()
     } else if name.contains("印度") || upper.contains("INDIA") {
         "IN".to_owned()
@@ -783,5 +1118,34 @@ proxies:
         assert_eq!(res2.endpoints.len(), 2);
         assert_eq!(res2.endpoints[0].region, "TW");
         assert_eq!(res2.endpoints[1].region, "HK");
+    }
+
+    #[test]
+    fn parses_vmess_hysteria2_and_tuic_share_uris() {
+        let vmess_json = r#"{"v":"2","ps":"新加坡 VMess","add":"sg.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","path":"/ws","tls":"tls","sni":"sg.example.com"}"#;
+        let vmess_uri = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(vmess_json)
+        );
+        let text = format!(
+            "{vmess_uri}\nhysteria2://hy2pass@jp.example.com:8443?sni=jp.example.com&obfs=salamander&obfs-password=ob#日本-Hy2\ntuic://11111111-2222-3333-4444-555555555555:tuicpass@us.example.com:443?sni=us.example.com&congestion_control=bbr#US-TUIC\n"
+        );
+        let parsed = parse_subscription(&text, &SubscriptionParseOptions::default()).unwrap();
+        assert_eq!(parsed.endpoints.len(), 3);
+        assert_eq!(parsed.endpoints[0].region, "SG");
+        assert_eq!(parsed.endpoints[1].region, "JP");
+        assert_eq!(parsed.endpoints[2].region, "US");
+        assert!(matches!(
+            parsed.endpoints[0].external.as_ref().unwrap().protocol,
+            ProtocolSpec::Vmess { .. }
+        ));
+        assert!(matches!(
+            parsed.endpoints[1].external.as_ref().unwrap().protocol,
+            ProtocolSpec::Hysteria2 { .. }
+        ));
+        assert!(matches!(
+            parsed.endpoints[2].external.as_ref().unwrap().protocol,
+            ProtocolSpec::Tuic { .. }
+        ));
     }
 }

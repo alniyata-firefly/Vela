@@ -1,13 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { latencyMs, lossRate } from '../../../../vela-web/frontend-lib/src/modules/statusDisplay';
-import { queryProxyRuntime, type GuiProxyRuntimeSnapshot } from '../../native/backend';
 import type { GUIRemoteClient } from '../../native/bridge';
 import { runtimeIpv4Label, runtimeNextHopLabel } from '../lib/runtime-routes';
 import { NetworkTypes, RuntimeDisplay, Utils } from '../lib/shared';
 import { connectionTotal, TrafficHistory, type TrafficPoint } from '../lib/traffic-history';
 import { FecStatus } from './FecStatus';
-import { ProxyControlPanel } from './ProxyControlPanel';
 import { TrafficChart } from './TrafficChart';
 import { Empty, Tabs } from './ui';
 
@@ -51,22 +49,9 @@ export function RuntimePanel({
 }) {
   const { t } = useTranslation('client');
   const [activeTab, setActiveTab] = useState('overview');
-  const [proxyRuntime, setProxyRuntime] = useState<GuiProxyRuntimeSnapshot>();
   const historyRef = useRef(new TrafficHistory());
   const [points, setPoints] = useState<TrafficPoint[]>([]);
   const [rate, setRate] = useState<{ rx?: number; tx?: number }>({});
-
-  const refreshProxyRuntime = useCallback(() => {
-    if (!running) {
-      setProxyRuntime(undefined);
-      return;
-    }
-    void queryProxyRuntime(id).then(res => setProxyRuntime(res?.enabled ? res : undefined));
-  }, [id, running]);
-
-  useEffect(() => {
-    refreshProxyRuntime();
-  }, [refreshProxyRuntime, info]);
 
   useEffect(() => {
     if (!running || !info) {
@@ -127,10 +112,7 @@ export function RuntimePanel({
   const tcpNat = formatNatType(node?.stun_info?.tcp_nat_type);
   const listeners = node?.listeners?.map(item => item.url).join(', ');
 
-  const visibleTabs = [
-    ...RUNTIME_TABS.map(tabId => ({ id: tabId, label: t(tabId) })),
-    ...(proxyRuntime?.enabled ? [{ id: 'proxy', label: t('proxy', { defaultValue: '代理' }) }] : []),
-  ];
+  const visibleTabs = RUNTIME_TABS.map(tabId => ({ id: tabId, label: t(tabId) }));
 
   return (
     <div className="form-stack">
@@ -286,10 +268,6 @@ export function RuntimePanel({
         <Suspense fallback={<div className="loading">{t('common:busy')}</div>}>
           <PortalPanel id={id} info={info} client={client} readOnly={readOnly} />
         </Suspense>
-      )}
-
-      {activeTab === 'proxy' && proxyRuntime?.enabled && (
-        <ProxyControlPanel id={id} runtime={proxyRuntime} onChanged={refreshProxyRuntime} />
       )}
     </div>
   );

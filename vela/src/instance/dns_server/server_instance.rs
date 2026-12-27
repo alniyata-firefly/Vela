@@ -601,6 +601,7 @@ pub struct MagicDnsServerInstance {
     _rpc_server: StandAloneServer<RuntimeRpcListener>,
     pub(super) data: Arc<MagicDnsServerInstanceData>,
     packet_filter: MagicDnsResolverRegistration,
+    _bridge_guard: super::process_bridge::MagicDnsBridgeGuard,
     tun_inet: Ipv4Inet,
 }
 
@@ -848,6 +849,20 @@ impl MagicDnsServerInstance {
             packet_filter.close().await;
             return Err(error);
         }
+        let mut bridge_zones = vec![
+            super::DEFAULT_ET_DNS_ZONE.to_owned(),
+            "in-addr.arpa".to_owned(),
+            "ip6.arpa".to_owned(),
+        ];
+        let default_zone_str = data.default_zone.to_string();
+        if !default_zone_str.is_empty()
+            && !bridge_zones
+                .iter()
+                .any(|z| z.eq_ignore_ascii_case(&default_zone_str))
+        {
+            bridge_zones.push(default_zone_str);
+        }
+        let bridge_guard = super::process_bridge::register(bridge_zones, data.clone());
         rpc_server
             .registry()
             .register(MagicDnsServerRpcServer::new_arc(data.clone()), "");
@@ -855,6 +870,7 @@ impl MagicDnsServerInstance {
             _rpc_server: rpc_server,
             data,
             packet_filter,
+            _bridge_guard: bridge_guard,
             tun_inet,
         })
     }

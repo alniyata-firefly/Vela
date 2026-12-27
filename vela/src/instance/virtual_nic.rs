@@ -1,5 +1,5 @@
 use crate::instance::shared_virtual_nic::{ArcSharedVirtualNicRegistry, SharedVirtualNicMember};
-#[cfg(mobile)]
+#[cfg(any(mobile, all(test, unix)))]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::{
     collections::BTreeSet,
@@ -90,7 +90,7 @@ impl Stream for TunStream {
     type Item = StreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
-        const TUN_READ_SIZE: usize = 2500;
+        const TUN_READ_SIZE: usize = 10 * 1024;
         let self_mut = self.project();
         let mut g = ready!(self_mut.l.poll_lock(cx));
         let prefix = if self_mut.cur_buf.is_empty() {
@@ -101,7 +101,7 @@ impl Stream for TunStream {
         reserve_buf(
             self_mut.cur_buf,
             prefix + TUN_READ_SIZE + TAIL_RESERVED_SIZE,
-            4 * 1024,
+            32 * 1024,
         );
         if self_mut.cur_buf.is_empty() {
             self_mut.cur_buf.resize(*self_mut.payload_offset, 0);
@@ -213,7 +213,11 @@ impl ZCPacketToBytes for TunZCPacketToBytes {
             inner
         };
 
-        tracing::debug!(?ret, ?payload_offset, "convert zc packet to tun packet");
+        tracing::trace!(
+            ?payload_offset,
+            len = ret.len(),
+            "convert zc packet to tun packet"
+        );
 
         Ok(ret.into())
     }
@@ -261,6 +265,178 @@ impl AsyncWrite for TunAsyncWrite {
 
     fn is_write_vectored(&self) -> bool {
         true
+    }
+}
+
+#[cfg(any(mobile, all(test, unix)))]
+struct MobileAsyncFdStream {
+    fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>,
+    slab: BytesMut,
+    payload_offset: usize,
+}
+
+#[cfg(any(mobile, all(test, unix)))]
+impl MobileAsyncFdStream {
+    const READ_SIZE: usize = 16 * 1024;
+    const SLAB_RESERVE: usize = 128 * 1024;
+
+    fn new(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>, has_packet_info: bool) -> Self {
+        let mut payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        if has_packet_info {
+            payload_offset -= 4;
+        }
+        Self {
+            fd,
+            slab: BytesMut::with_capacity(Self::SLAB_RESERVE),
+            payload_offset,
+        }
+    }
+}
+
+#[cfg(any(mobile, all(test, unix)))]
+impl Stream for MobileAsyncFdStream {
+    type Item = StreamItem;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
+        let this = self.as_mut().get_mut();
+        loop {
+            let mut guard = match ready!(this.fd.poll_read_ready(cx)) {
+                Ok(g) => g,
+                Err(err) => {
+                    tracing::error!(?err, "mobile tun async fd read readiness error");
+                    return Poll::Ready(None);
+                }
+            };
+            let needed = this.payload_offset + Self::READ_SIZE + TAIL_RESERVED_SIZE;
+            if this.slab.capacity().saturating_sub(this.slab.len()) < needed {
+                this.slab.reserve(Self::SLAB_RESERVE.max(needed));
+            }
+            if this.slab.is_empty() {
+                this.slab.resize(this.payload_offset, 0);
+            }
+            let spare = &mut this.slab.spare_capacity_mut()[..Self::READ_SIZE];
+            let res = guard.try_io(|inner| {
+                let n = unsafe {
+                    nix::libc::read(
+                        inner.as_raw_fd(),
+                        spare.as_mut_ptr() as *mut nix::libc::c_void,
+                        spare.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match res {
+                Ok(Ok(0)) => return Poll::Ready(None),
+                Ok(Ok(len)) => {
+                    unsafe { this.slab.advance_mut(len + TAIL_RESERVED_SIZE) };
+                    let mut pkt = this.slab.split();
+                    let cur_len = pkt.len();
+                    pkt.truncate(cur_len - TAIL_RESERVED_SIZE);
+                    return Poll::Ready(Some(Ok(ZCPacket::new_from_buf(pkt, ZCPacketType::NIC))));
+                }
+                Ok(Err(err)) => {
+                    this.slab.clear();
+                    tracing::error!(?err, "mobile tun async fd read error");
+                    return Poll::Ready(None);
+                }
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+#[cfg(any(mobile, all(test, unix)))]
+struct MobileAsyncFdSink {
+    fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>,
+    pending: std::collections::VecDeque<Bytes>,
+    converter: TunZCPacketToBytes,
+}
+
+#[cfg(any(mobile, all(test, unix)))]
+impl MobileAsyncFdSink {
+    const MAX_PENDING_PACKETS: usize = 64;
+
+    fn new(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>, has_packet_info: bool) -> Self {
+        Self {
+            fd,
+            pending: std::collections::VecDeque::with_capacity(Self::MAX_PENDING_PACKETS),
+            converter: TunZCPacketToBytes::new(has_packet_info),
+        }
+    }
+}
+
+#[cfg(any(mobile, all(test, unix)))]
+impl futures::Sink<vela_core::tunnel::SinkItem> for MobileAsyncFdSink {
+    type Error = vela_core::tunnel::SinkError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.pending.len() >= Self::MAX_PENDING_PACKETS {
+            self.as_mut().poll_flush(cx)
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        item: vela_core::tunnel::SinkItem,
+    ) -> Result<(), Self::Error> {
+        let bytes = self.converter.zcpacket_into_bytes(item)?;
+        self.pending.push_back(bytes);
+        Ok(())
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let this = self.as_mut().get_mut();
+        while let Some(front) = this.pending.front() {
+            let mut guard = match ready!(this.fd.poll_write_ready(cx)) {
+                Ok(g) => g,
+                Err(err) => return Poll::Ready(Err(TunnelError::IOError(err))),
+            };
+            let res = guard.try_io(|inner| {
+                let n = unsafe {
+                    nix::libc::write(
+                        inner.as_raw_fd(),
+                        front.as_ptr() as *const nix::libc::c_void,
+                        front.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            });
+            match res {
+                Ok(Ok(_)) => {
+                    this.pending.pop_front();
+                }
+                Ok(Err(err))
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(nix::libc::ENOBUFS) | Some(nix::libc::EMSGSIZE)
+                    ) =>
+                {
+                    tracing::trace!(
+                        ?err,
+                        len = front.len(),
+                        "mobile tun transient packet write error"
+                    );
+                    this.pending.pop_front();
+                }
+                Ok(Err(err)) => return Poll::Ready(Err(TunnelError::IOError(err))),
+                Err(_would_block) => continue,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.as_mut().poll_flush(cx)
     }
 }
 
@@ -613,37 +789,49 @@ impl VirtualNic {
         &mut self,
         tun_fd: std::os::fd::RawFd,
     ) -> Result<Box<dyn Tunnel>, Error> {
+        use std::os::fd::FromRawFd as _;
         tracing::debug!(%tun_fd);
-        let mut config = Configuration::default();
-        config.layer(Layer::L3);
-
-        #[cfg(any(target_os = "ios", all(target_os = "macos", feature = "macos-ne")))]
-        config.platform_config(|config| {
-            // 关闭库内置 packet_information 处理，由上层自行维护 4 字节 PI 头。
-            config.packet_information(false);
-        });
-
-        config.raw_fd(tun_fd);
-        config.close_fd_on_drop(false);
-        config.up();
 
         let has_packet_info = cfg!(any(
             target_os = "ios",
             all(target_os = "macos", feature = "macos-ne")
         ));
-        let dev = tun::create(&config)?;
-        let dev = AsyncDevice::new(dev)?;
-        let (a, b) = BiLock::new(dev);
+
+        // Duplicate the VPNService/NEPacketTunnel fd with CLOEXEC and ensure O_NONBLOCK so
+        // read and write run concurrently via lock-free `Arc<AsyncFd<OwnedFd>>` (zero BiLock
+        // contention, safe independent drop without closing the caller's original descriptor).
+        let dup_fd = unsafe { nix::libc::fcntl(tun_fd, nix::libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_fd) };
+        let flags = unsafe { nix::libc::fcntl(dup_fd, nix::libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (flags & nix::libc::O_NONBLOCK) == 0 {
+            let rc = unsafe {
+                nix::libc::fcntl(dup_fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK)
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+
+        let async_fd = Arc::new(tokio::io::unix::AsyncFd::new(owned)?);
         let ft = TunnelWrapper::new(
-            TunStream::new(a, has_packet_info),
-            FramedWriter::new_with_converter(
-                TunAsyncWrite { l: b },
-                TunZCPacketToBytes::new(has_packet_info),
-            ),
+            MobileAsyncFdStream::new(async_fd.clone(), has_packet_info),
+            MobileAsyncFdSink::new(async_fd, has_packet_info),
             None,
         );
 
         self.set_mobile_tun_fd_name(tun_fd);
+        tracing::info!(
+            fd = tun_fd,
+            dup_fd,
+            has_packet_info,
+            "opened lock-free mobile TUN AsyncFd"
+        );
 
         Ok(Box::new(ft))
     }
@@ -1887,6 +2075,52 @@ mod tests {
     use crate::common::{error::Error, global_ctx::tests::get_mock_global_ctx};
 
     use super::{NicCtx, VirtualNic};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mobile_async_fd_tun_transfers_mtu_9000_packets_lock_free_without_closing_caller_fd() {
+        use futures::{SinkExt as _, StreamExt as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::UnixDatagram;
+        use vela_core::packet::ZCPacket;
+
+        let (peer_a, peer_b) = UnixDatagram::pair().unwrap();
+        let raw_fd = peer_a.as_raw_fd();
+        let global_ctx = get_mock_global_ctx();
+        let mut nic = VirtualNic::new(NicCtx::virtual_nic_config(&global_ctx));
+        let tunnel = nic.create_dev_for_mobile(raw_fd).await.unwrap();
+        let (mut stream, mut sink) = tunnel.split();
+
+        // 1. Outbound read (peer_b -> tun -> MobileAsyncFdStream) with a 9000-byte jumbo IPv4 packet.
+        let mut jumbo_v4 = vec![0x42u8; 9000];
+        jumbo_v4[0] = 0x45;
+        peer_b.send(&jumbo_v4).unwrap();
+        let rx_pkt = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx_pkt.payload().len(), 9000);
+        assert_eq!(rx_pkt.payload(), jumbo_v4.as_slice());
+
+        // 2. Inbound write (MobileAsyncFdSink -> tun -> peer_b) with a 9000-byte jumbo IPv6 packet.
+        let mut jumbo_v6 = vec![0x6Au8; 9000];
+        jumbo_v6[0] = 0x60;
+        sink.send(ZCPacket::new_with_payload(&jumbo_v6))
+            .await
+            .unwrap();
+        let mut recv_buf = vec![0u8; 16 * 1024];
+        let n = peer_b.recv(&mut recv_buf).unwrap();
+        assert_eq!(n, 9000);
+        assert_eq!(&recv_buf[..n], jumbo_v6.as_slice());
+
+        // 3. Dropping stream & sink closes only the dup'd fd; caller's original fd stays valid.
+        drop(stream);
+        drop(sink);
+        peer_a.send(b"still-open").unwrap();
+        let n2 = peer_b.recv(&mut recv_buf).unwrap();
+        assert_eq!(&recv_buf[..n2], b"still-open");
+    }
 
     #[test]
     fn udp_fec_mtu_reserves_overhead_once() {

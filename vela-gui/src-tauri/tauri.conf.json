@@ -8,7 +8,7 @@
   "bundle": {
     "active": true,
     "android": {
-      "versionCode": 3000000
+      "versionCode": 3000001
     },
     "windows": {
       "nsis": {
@@ -31,8 +31,8 @@
       }
     }
   },
-  "productName": "vela-gui",
-  "version": "3.0.0",
+  "productName": "Vela",
+  "version": "3.0.1",
   "identifier": "com.kkrainbow.easytier",
   "plugins": {
     "shell": {

@@ -440,6 +440,31 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
         <path d="M8 20h8m-4-4v4" />
       </>
     ),
+    globe: (
+      <>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M3.6 9h16.8M3.6 15h16.8" />
+        <path d="M12 3a13 13 0 0 0 0 18M12 3a13 13 0 0 1 0 18" />
+      </>
+    ),
+    zap: <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />,
+    sliders: (
+      <>
+        <path d="M4 6h16M4 12h16M4 18h16" />
+        <circle cx="8" cy="6" r="2" fill="var(--solid)" />
+        <circle cx="16" cy="12" r="2" fill="var(--solid)" />
+        <circle cx="10" cy="18" r="2" fill="var(--solid)" />
+      </>
+    ),
+    grid: (
+      <>
+        <rect x="3" y="3" width="7" height="7" rx="1.5" />
+        <rect x="14" y="3" width="7" height="7" rx="1.5" />
+        <rect x="3" y="14" width="7" height="7" rx="1.5" />
+        <rect x="14" y="14" width="7" height="7" rx="1.5" />
+      </>
+    ),
+    list: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
     network: (
       <>
         <path d="M12.4 6.8C8.8 9.6 6.8 13.2 6.0 17.0M13.6 7.0C15.8 9.7 17.4 12.7 18.2 15.8M7.6 17.9C10.9 16.9 14.3 16.7 17.4 17.0M12.9 7.6L11.4 17.0" />

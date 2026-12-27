@@ -151,7 +151,14 @@ pub fn sniff_tls_client_hello(data: &[u8]) -> Option<String> {
 /// Extract HTTP/1.x `Host:` header from cleartext HTTP request payload.
 pub fn sniff_http_host(data: &[u8]) -> Option<String> {
     let prefixes: &[&[u8]] = &[
-        b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
     ];
     if !prefixes.iter().any(|p| data.starts_with(p)) {
         return None;

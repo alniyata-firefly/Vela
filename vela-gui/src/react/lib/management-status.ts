@@ -33,7 +33,8 @@ export function clientConnectionStatus(snapshot: SessionSnapshot, dataPlane: Net
     if (snapshot.vpnTransition) return { state: snapshot.vpnTransition, label: snapshot.vpnTransition === 'disconnecting' ? 'vpnDisconnecting' : 'clientStarted' };
     if (snapshot.vpnStopIncomplete || snapshot.errorCode === 'client_stop_failed') return { state: 'failed', label: 'vpnDisconnectFailed' };
     if (snapshot.vpnConnected) return { state: 'online', label: 'vpnConnected' };
-    return snapshot.clientPaused ? { state: 'offline', label: 'clientPaused' } : { state: 'connecting', label: 'clientStarted' };
+    if (snapshot.clientPaused || dataPlane === 'stopped') return { state: 'offline', label: 'clientPaused' };
+    return { state: 'connecting', label: 'clientStarted' };
   }
   if (!snapshot.connected) return { state: 'unknown', label: 'vpnUnknown' };
   if (dataPlane === 'stopped') return { state: 'offline', label: 'clientPaused' };

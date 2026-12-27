@@ -1102,7 +1102,13 @@ mod tests {
         tcp6[42..44].copy_from_slice(&443u16.to_be_bytes());
         let mut out6 = ZCPacket::new_with_payload(&tcp6);
         out6.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
-        assert!(filter.process_packet_with_acl(&out6, false, None, |ip| ip == local_v6, &TestRoute));
+        assert!(filter.process_packet_with_acl(
+            &out6,
+            false,
+            None,
+            |ip| ip == local_v6,
+            &TestRoute
+        ));
 
         // Matching ICMPv6 Packet Too Big (Type 2) quoting first 8 bytes of TCP header
         let mut icmp6 = vec![0u8; 40 + 8 + 48];

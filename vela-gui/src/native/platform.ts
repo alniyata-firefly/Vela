@@ -56,7 +56,7 @@ async function toggleWindow() {
 }
 
 async function configureTray(labels: TrayLabels, tooltip?: string) {
-  const fullTooltip = `EasyTier ${trayVersion}${tooltip ? `\n${tooltip}` : ''}`
+  const fullTooltip = `Vela ${trayVersion}${tooltip ? `\n${tooltip}` : ''}`
   if (await isUserTrayManaged()) {
     await invoke('update_user_tray', { update: { type: 'menu', show: labels.show, quit: labels.exit } })
     await invoke('update_user_tray', { update: { type: 'tooltip', tooltip: fullTooltip } })
@@ -67,7 +67,7 @@ async function configureTray(labels: TrayLabels, tooltip?: string) {
   if (!tray) {
     tray = await TrayIcon.new({
       id: 'main',
-      ...(supportsTrayTooltip() ? { tooltip: `EasyTier ${trayVersion}` } : {}),
+      ...(supportsTrayTooltip() ? { tooltip: `Vela ${trayVersion}` } : {}),
       action: () => {
         void toggleWindow().catch(() => undefined)
       },
@@ -98,7 +98,7 @@ export async function initializeDesktopTray(
 ): Promise<void> {
   if (osType() === 'android') return
   trayVersion = version
-  await getCurrentWindow().setTitle(`EasyTier ${version}`)
+  await getCurrentWindow().setTitle(`Vela ${version}`)
   await updateDesktopTray(labels)
 }
 

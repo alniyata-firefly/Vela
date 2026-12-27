@@ -26,6 +26,8 @@ const mocks = vi.hoisted(() => {
     prepareVpn: vi.fn(async () => ({ granted: true })),
     setTunFd: vi.fn(async () => undefined),
     clearTunFd: vi.fn(async (_instanceId: string, _requestId: string) => undefined),
+    onNetworkChanged: vi.fn(async () => undefined),
+    setCompatTunMtu: vi.fn(async () => undefined),
     setClientEnabled: vi.fn(async (_enabled: boolean) => ({} as { errorMsg?: string })),
     startVpn: vi.fn(async (_request: Record<string, unknown>) => ({})),
     stopVpn: vi.fn(async () => {
@@ -60,6 +62,8 @@ vi.mock('./backend', () => ({
   getMobileTunConfig: mocks.getMobileTunConfig,
   getConfig: mocks.getConfig,
   listNetworkInstanceIds: mocks.listNetworkInstanceIds,
+  onNetworkChanged: mocks.onNetworkChanged,
+  setCompatTunMtu: mocks.setCompatTunMtu,
   setTunFd: mocks.setTunFd,
   clearTunFd: mocks.clearTunFd,
 }))
@@ -1761,5 +1765,68 @@ describe('shared mobile TUN configuration', () => {
     mocks.getMobileTunConfig.mockRejectedValue(new Error('overlapping networks'))
     await expect(vpn.onNetworkInstanceChange('primary', { strict: true })).rejects.toThrow('overlapping networks')
     expect(mocks.startVpn).not.toHaveBeenCalled()
+  })
+
+  it('uses MTU 9000 + setHttpProxy in pure proxy mode and drops to MTU <= 1300 without setHttpProxy when Mesh joins', async () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v) },
+      removeItem: (k: string) => { store.delete(k) },
+    })
+    try {
+      const { LOCAL_PROXY_INSTANCE_ID, defaultLocalProxyConfig, saveLocalProxyConfig } = await import('./local_proxy')
+      const cfg = defaultLocalProxyConfig()
+      cfg.enabled = true
+      saveLocalProxyConfig(cfg)
+
+      const vpn = await loadVpnModule()
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID], rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'], dns: '172.19.0.2',
+      })
+      mocks.startVpn.mockImplementation(async (request) => {
+        await nativeEstablished(request, 10, false)
+        return {}
+      })
+
+      await vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID)
+      expect(mocks.setCompatTunMtu).toHaveBeenCalledWith(9000)
+      expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+        mtu: 9000,
+        httpProxyHost: '127.0.0.1',
+        httpProxyPort: 7890,
+      }))
+
+      // Now Mesh joins alongside Proxy -> must automatically cap MTU <= 1300 and drop setHttpProxy!
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID], rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'], dns: '172.19.0.2',
+      })
+      await vpn.syncMobileVpnService()
+      expect(mocks.setCompatTunMtu).toHaveBeenLastCalledWith(1300)
+      const lastReq = mocks.startVpn.mock.calls.at(-1)?.[0] as Record<string, unknown>
+      expect(lastReq.mtu).toBe(1300)
+      expect(lastReq.httpProxyHost).toBeUndefined()
+      expect(lastReq.httpProxyPort).toBeUndefined()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('forwards physical DNS servers and MTU from vpn_network_changed events', async () => {
+    await loadVpnModule()
+    await mocks.listeners.get('vpn_network_changed')?.({
+      networkChanged: true,
+      mtu: 1420,
+      dnsServers: ['192.0.2.53', 'fd00::2'],
+    })
+    expect(mocks.onNetworkChanged).toHaveBeenCalledWith(true, 1420, ['192.0.2.53', 'fd00::2'])
   })
 })

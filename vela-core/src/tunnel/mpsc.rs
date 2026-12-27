@@ -797,8 +797,8 @@ mod tests {
 
     #[tokio::test]
     async fn data_batch_coalesces_superseded_pure_acks_and_preserves_dupacks_and_encrypted() {
-        use futures::StreamExt;
         use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+        use futures::StreamExt;
 
         fn make_ack_pkt(ack_num: u32, encrypted: bool) -> ZCPacket {
             let mut raw = vec![0u8; 40];
@@ -823,7 +823,10 @@ mod tests {
         }
 
         let (local, remote) = create_ring_socket_pair(64);
-        let (mut rx, mut tx) = (RingTunnel::new(remote, None).split().0, RingTunnel::new(local, None).split().1);
+        let (mut rx, mut tx) = (
+            RingTunnel::new(remote, None).split().0,
+            RingTunnel::new(local, None).split().1,
+        );
         let (sender, mut receiver) = MpscTunnelReceiver::channel(true);
 
         // Queue: ACK(1000) -> ACK(2400) -> ACK(3800) -> DupACK(3800) -> Encrypted ACK(5000).

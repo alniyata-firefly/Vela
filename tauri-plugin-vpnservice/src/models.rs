@@ -32,9 +32,14 @@ pub struct StartVpnRequest {
     pub ipv4_addr: Option<String>,
     pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
+    pub excluded_routes: Option<Vec<String>>,
+    pub legacy_routes: Option<Vec<String>>,
     pub dns: Option<String>,
     pub disallowed_applications: Option<Vec<String>>,
     pub mtu: Option<u32>,
+    pub http_proxy_host: Option<String>,
+    pub http_proxy_port: Option<u16>,
+    pub http_proxy_bypass_list: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -57,6 +62,8 @@ pub struct VpnStatus {
     pub ipv4_addr: Option<String>,
     pub ipv4_addrs: Option<Vec<String>>,
     pub routes: Option<Vec<String>>,
+    pub excluded_routes: Option<Vec<String>>,
+    pub legacy_routes: Option<Vec<String>>,
     pub dns: Option<String>,
 }
 
@@ -100,4 +107,20 @@ mod tests {
 #[serde(rename_all = "camelCase")]
 pub struct VpnTileActionResponse {
     pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAppInfo {
+    pub package_name: String,
+    pub label: String,
+    pub is_system: bool,
+    pub has_launcher: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAppsResponse {
+    #[serde(default)]
+    pub apps: Vec<InstalledAppInfo>,
 }

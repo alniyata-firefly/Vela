@@ -4,17 +4,18 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use cidr::IpCidr;
 use dashmap::DashMap;
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 use crate::dns::fakeip::FakeIpPool;
-use crate::model::{DnsAction, DnsConfigSpec, DnsRuleSpec, DnsServerSpec};
-use crate::rules::matcher::{DomainMatcher, IpCidrMatcher};
+use crate::model::{DnsAction, DnsConfigSpec, DnsMode, DnsRuleSpec, DnsServerSpec};
+use crate::rules::matcher::{CompiledRuleSet, DomainMatcher, IpCidrMatcher};
 use crate::rules::srs::{RuleSetData, normalize_domain};
 
 /// Hook into Vela's existing MagicDNS authority (`*.et.net` / custom `tld_dns_zone`).
@@ -41,6 +42,7 @@ struct CompiledDnsRule {
     query_types: Vec<RecordType>,
     action: DnsAction,
     server: Option<String>,
+    has_expect_ips: bool,
     expect_ips: IpCidrMatcher,
     expect_rule_sets: Vec<String>,
 }
@@ -49,11 +51,55 @@ struct CompiledDnsConfig {
     spec: DnsConfigSpec,
     servers: HashMap<String, DnsServerSpec>,
     rules: Vec<CompiledDnsRule>,
-    rule_set_domains: HashMap<String, DomainMatcher>,
-    rule_set_ips: HashMap<String, IpCidrMatcher>,
+    rule_sets: HashMap<String, Arc<CompiledRuleSet>>,
     fakeip: Option<Arc<FakeIpPool>>,
     magic_dns_tag: Option<String>,
     bootstrap_domains: DomainMatcher,
+}
+
+struct CachedDnsEntry {
+    wire: Vec<u8>,
+    expires_at: Instant,
+}
+
+struct InFlightDnsQuery {
+    notify: tokio::sync::Notify,
+    result: parking_lot::Mutex<Option<Result<Vec<u8>, String>>>,
+}
+
+struct InFlightGuard<'a> {
+    map: &'a DashMap<(String, RecordType), Arc<InFlightDnsQuery>>,
+    key: (String, RecordType),
+    entry: Arc<InFlightDnsQuery>,
+    completed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn finish(mut self, res: Result<Vec<u8>, String>) {
+        *self.entry.result.lock() = Some(res);
+        self.map.remove(&self.key);
+        self.entry.notify.notify_waiters();
+        self.completed = true;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            *self.entry.result.lock() = Some(Err("DNS singleflight leader cancelled".to_owned()));
+            self.map.remove(&self.key);
+            self.entry.notify.notify_waiters();
+        }
+    }
+}
+
+const DNS_CACHE_MAX_ENTRIES: usize = 16_384;
+
+static DNS_CACHE_NETWORK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Invalidate wire-response caches across all `DnsRouter` instances (e.g., on Wi-Fi <-> 5G switch).
+pub fn invalidate_all_dns_router_caches() {
+    DNS_CACHE_NETWORK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub struct DnsRouter {
@@ -62,6 +108,11 @@ pub struct DnsRouter {
     upstream: ArcSwap<Option<Arc<dyn DnsUpstreamResolver>>>,
     /// RealIP -> Domain reverse mapping (sing-box `reverse_mapping`).
     reverse_map: DashMap<IpAddr, String>,
+    /// TTL-bounded positive/negative wire-response cache for real upstream DNS queries.
+    response_cache: DashMap<(String, RecordType), CachedDnsEntry>,
+    /// Singleflight deduplication map for concurrent identical `(qname, qtype)` upstream queries.
+    in_flight: DashMap<(String, RecordType), Arc<InFlightDnsQuery>>,
+    observed_network_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Default for DnsRouter {
@@ -72,12 +123,31 @@ impl Default for DnsRouter {
 
 impl DnsRouter {
     pub fn new() -> Self {
-        let compiled = compile_dns_config(DnsConfigSpec::default(), &HashMap::new(), &[]);
+        let compiled = compile_dns_config_shared(DnsConfigSpec::default(), &HashMap::new(), &[]);
         Self {
             compiled: ArcSwap::from_pointee(compiled),
             magic_dns: ArcSwap::from_pointee(None),
             upstream: ArcSwap::from_pointee(None),
             reverse_map: DashMap::new(),
+            response_cache: DashMap::new(),
+            in_flight: DashMap::new(),
+            observed_network_epoch: std::sync::atomic::AtomicU64::new(
+                DNS_CACHE_NETWORK_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            ),
+        }
+    }
+
+    #[inline]
+    fn maybe_flush_on_network_change(&self) {
+        let global = DNS_CACHE_NETWORK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if self
+            .observed_network_epoch
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != global
+        {
+            self.observed_network_epoch
+                .store(global, std::sync::atomic::Ordering::Relaxed);
+            self.response_cache.clear();
         }
     }
 
@@ -95,12 +165,77 @@ impl DnsRouter {
         rule_sets: &HashMap<String, RuleSetData>,
         bootstrap_domains: &[String],
     ) {
-        let compiled = compile_dns_config(spec, rule_sets, bootstrap_domains);
+        let mut shared = HashMap::with_capacity(rule_sets.len());
+        for (tag, data) in rule_sets {
+            shared.insert(tag.clone(), Arc::new(CompiledRuleSet::from_data(data)));
+        }
+        self.apply_config_compiled(spec, &shared, bootstrap_domains);
+    }
+
+    pub fn apply_config_compiled(
+        &self,
+        spec: DnsConfigSpec,
+        compiled_rule_sets: &HashMap<String, Arc<CompiledRuleSet>>,
+        bootstrap_domains: &[String],
+    ) {
+        let compiled = compile_dns_config_shared(spec, compiled_rule_sets, bootstrap_domains);
         self.compiled.store(Arc::new(compiled));
+        self.response_cache.clear();
+    }
+
+    pub fn mode(&self) -> DnsMode {
+        self.compiled.load().spec.mode
     }
 
     pub fn fakeip_pool(&self) -> Option<Arc<FakeIpPool>> {
         self.compiled.load().fakeip.clone()
+    }
+
+    /// Resolve real IPv4 or IPv6 addresses via configured non-FakeIP upstream servers
+    /// (bypassing FakeIP rules, used by native L3 NAT and direct host resolution).
+    pub async fn resolve_real_ips(&self, domain: &str, want_ipv6: bool) -> Vec<IpAddr> {
+        let qname = normalize_domain(domain);
+        let qtype = if want_ipv6 {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        };
+        let Ok(name) = Name::from_utf8(format!("{qname}.")) else {
+            return Vec::new();
+        };
+        let mut request = Message::new();
+        request.set_id(0x5645);
+        request.set_recursion_desired(true);
+        request.add_query(Query::query(name, qtype));
+        let Ok(wire_query) = request.to_vec() else {
+            return Vec::new();
+        };
+
+        self.maybe_flush_on_network_change();
+        let now = Instant::now();
+        if let Some(cached) = self.response_cache.get(&(qname.clone(), qtype)) {
+            if cached.expires_at > now {
+                if let Ok(msg) = Message::from_vec(&cached.wire) {
+                    return extract_answer_ips(&msg);
+                }
+            }
+        }
+
+        let compiled = self.compiled.load();
+        let Some(server) = select_real_upstream(&compiled) else {
+            return Vec::new();
+        };
+        let Ok(resp) = self
+            .execute_server(&compiled, server, &request, &qname, qtype, &wire_query)
+            .await
+        else {
+            return Vec::new();
+        };
+        self.record_reverse_mapping(&compiled, &qname, &resp);
+        self.maybe_cache_response(server, &qname, qtype, &resp);
+        Message::from_vec(&resp)
+            .map(|msg| extract_answer_ips(&msg))
+            .unwrap_or_default()
     }
 
     /// Resolve a domain from either FakeIP pool or `reverse_mapping`.
@@ -121,17 +256,92 @@ impl DnsRouter {
 
     /// Handle a raw DNS wire query through the unified sing-box-style pipeline.
     pub async fn handle_wire_query(&self, wire_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.maybe_flush_on_network_change();
         let request = Message::from_vec(wire_query)?;
         let Some(query) = request.queries().first() else {
             return Ok(build_error_response(&request, ResponseCode::FormErr)?);
         };
         let qname = normalize_domain(&query.name().to_utf8());
         let qtype = query.query_type();
+
+        // 0. Fast-path wire response cache hit for previously resolved upstream queries.
+        let cache_key = (qname.clone(), qtype);
+        if wire_query.len() >= 2 {
+            let now = Instant::now();
+            if let Some(cached) = self.response_cache.get(&cache_key) {
+                if cached.expires_at > now && cached.wire.len() >= 2 {
+                    let mut resp = cached.wire.clone();
+                    resp[0] = wire_query[0];
+                    resp[1] = wire_query[1];
+                    return Ok(resp);
+                }
+            }
+        }
+
+        // 0.5. Singleflight: coalesce concurrent identical `(qname, qtype)` queries so parallel
+        // page/app lookups do not fan out duplicate DoH/DoT/UDP upstream exchanges.
+        let (is_leader, shared_entry) = match self.in_flight.entry(cache_key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => (false, Arc::clone(occ.get())),
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                let entry = Arc::new(InFlightDnsQuery {
+                    notify: tokio::sync::Notify::new(),
+                    result: parking_lot::Mutex::new(None),
+                });
+                vac.insert(Arc::clone(&entry));
+                (true, entry)
+            }
+        };
+
+        if !is_leader {
+            let notified = shared_entry.notify.notified();
+            let ready = shared_entry.result.lock().clone();
+            let outcome = match ready {
+                Some(r) => r,
+                None => {
+                    notified.await;
+                    shared_entry
+                        .result
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| Err("DNS singleflight wait aborted".to_owned()))
+                }
+            };
+            let mut resp = outcome.map_err(|e| anyhow::anyhow!(e))?;
+            if wire_query.len() >= 2 && resp.len() >= 2 {
+                resp[0] = wire_query[0];
+                resp[1] = wire_query[1];
+            }
+            return Ok(resp);
+        }
+
+        let guard = InFlightGuard {
+            map: &self.in_flight,
+            key: cache_key,
+            entry: shared_entry,
+            completed: false,
+        };
+        let res = self
+            .resolve_wire_uncached(&request, &qname, qtype, wire_query)
+            .await;
+        match &res {
+            Ok(resp) => guard.finish(Ok(resp.clone())),
+            Err(err) => guard.finish(Err(err.to_string())),
+        }
+        res
+    }
+
+    async fn resolve_wire_uncached(
+        &self,
+        request: &Message,
+        qname: &str,
+        qtype: RecordType,
+        wire_query: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
         let compiled = self.compiled.load();
 
         // 1. MagicDNS always has highest priority for internal mesh domains.
         if let Some(magic) = self.magic_dns.load().as_ref() {
-            if magic.owns_domain(&qname) {
+            if magic.owns_domain(qname) {
                 if let Some(resp) = magic.resolve_wire(wire_query).await {
                     return Ok(resp);
                 }
@@ -140,21 +350,23 @@ impl DnsRouter {
 
         // 2. Bootstrap domains (controller, proxy_exit endpoints, encrypted DNS hostnames)
         // ALWAYS resolve via `default_domain_resolver` to prevent tunnel/DNS bootstrap loops.
-        if compiled.bootstrap_domains.matches(&qname) {
+        if compiled.bootstrap_domains.matches(qname) {
             if let Some(server) = compiled.servers.get(&compiled.spec.default_domain_resolver) {
-                return self
-                    .execute_server(&compiled, server, &request, &qname, qtype, wire_query)
-                    .await;
+                let resp = self
+                    .execute_server(&compiled, server, request, qname, qtype, wire_query)
+                    .await?;
+                self.maybe_cache_response(server, qname, qtype, &resp);
+                return Ok(resp);
             }
         }
 
         // 3. Evaluate `dns.rules[]` top-to-bottom.
         for rule in &compiled.rules {
-            if !rule_matches(&compiled, rule, &qname, qtype) {
+            if !rule_matches(&compiled, rule, qname, qtype) {
                 continue;
             }
             if rule.action == DnsAction::Reject {
-                return Ok(build_error_response(&request, ResponseCode::NXDomain)?);
+                return Ok(build_error_response(request, ResponseCode::NXDomain)?);
             }
             let Some(server_tag) = rule.server.as_deref() else {
                 continue;
@@ -162,29 +374,43 @@ impl DnsRouter {
             let Some(server) = compiled.servers.get(server_tag) else {
                 continue;
             };
+            // In native RealIP mode, skip rules targeting FakeIP pools so queries fall through
+            // to native upstream DNS servers (Clash `redir-host` / sing-box real-IP behavior).
+            if compiled.spec.mode == DnsMode::RealIp
+                && matches!(server, DnsServerSpec::FakeIp { .. })
+            {
+                continue;
+            }
             let resp = self
-                .execute_server(&compiled, server, &request, &qname, qtype, wire_query)
+                .execute_server(&compiled, server, request, qname, qtype, wire_query)
                 .await?;
 
             // Anti-poisoning response validation (sing-box `match_response` / `evaluate`):
             // if rule expects response IPs in specific CIDRs/rule-sets and response fails, fall through.
-            if !rule.expect_rule_sets.is_empty() || !rule_has_empty_expect_ips(rule) {
+            if !rule.expect_rule_sets.is_empty() || rule.has_expect_ips {
                 if let Ok(parsed) = Message::from_vec(&resp) {
                     let ips = extract_answer_ips(&parsed);
-                    if !ips.is_empty() && !ips.iter().all(|&ip| ip_matches_expect(&compiled, rule, ip))
+                    if !ips.is_empty()
+                        && !ips.iter().all(|&ip| ip_matches_expect(&compiled, rule, ip))
                     {
                         continue;
                     }
                 }
             }
-            self.record_reverse_mapping(&compiled, &qname, &resp);
+            self.record_reverse_mapping(&compiled, qname, &resp);
+            self.maybe_cache_response(server, qname, qtype, &resp);
             return Ok(resp);
         }
 
-        // 4. Final fallback server.
+        // 4. Final fallback server (never routes to FakeIp when in RealIp mode).
         let final_server = compiled
             .servers
             .get(&compiled.spec.final_server)
+            .filter(|srv| {
+                compiled.spec.mode == DnsMode::FakeIp
+                    || !matches!(srv, DnsServerSpec::FakeIp { .. })
+            })
+            .or_else(|| select_real_upstream(&compiled))
             .or_else(|| {
                 compiled
                     .magic_dns_tag
@@ -193,13 +419,14 @@ impl DnsRouter {
             });
         if let Some(server) = final_server {
             let resp = self
-                .execute_server(&compiled, server, &request, &qname, qtype, wire_query)
+                .execute_server(&compiled, server, request, qname, qtype, wire_query)
                 .await?;
-            self.record_reverse_mapping(&compiled, &qname, &resp);
+            self.record_reverse_mapping(&compiled, qname, &resp);
+            self.maybe_cache_response(server, qname, qtype, &resp);
             return Ok(resp);
         }
 
-        Ok(build_error_response(&request, ResponseCode::ServFail)?)
+        Ok(build_error_response(request, ResponseCode::ServFail)?)
     }
 
     async fn execute_server(
@@ -260,8 +487,12 @@ impl DnsRouter {
             | DnsServerSpec::Tls { .. }
             | DnsServerSpec::Https { .. } => {
                 let domain_resolver_tag = match server {
-                    DnsServerSpec::Tls { domain_resolver, .. }
-                    | DnsServerSpec::Https { domain_resolver, .. } => domain_resolver
+                    DnsServerSpec::Tls {
+                        domain_resolver, ..
+                    }
+                    | DnsServerSpec::Https {
+                        domain_resolver, ..
+                    } => domain_resolver
                         .as_deref()
                         .unwrap_or(compiled.spec.default_domain_resolver.as_str()),
                     _ => compiled.spec.default_domain_resolver.as_str(),
@@ -274,6 +505,52 @@ impl DnsRouter {
                 }
             }
         }
+    }
+
+    fn maybe_cache_response(
+        &self,
+        server: &DnsServerSpec,
+        qname: &str,
+        qtype: RecordType,
+        resp_wire: &[u8],
+    ) {
+        if !matches!(
+            server,
+            DnsServerSpec::Local { .. }
+                | DnsServerSpec::Udp { .. }
+                | DnsServerSpec::Tls { .. }
+                | DnsServerSpec::Https { .. }
+        ) {
+            return;
+        }
+        let Ok(msg) = Message::from_vec(resp_wire) else {
+            return;
+        };
+        let ttl_secs = match msg.response_code() {
+            ResponseCode::NoError => msg
+                .answers()
+                .iter()
+                .map(|r| r.ttl())
+                .min()
+                .unwrap_or(30)
+                .clamp(5, 3600),
+            ResponseCode::NXDomain => 30,
+            _ => return,
+        };
+        let now = Instant::now();
+        if self.response_cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            self.response_cache.retain(|_, v| v.expires_at > now);
+            if self.response_cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                self.response_cache.clear();
+            }
+        }
+        self.response_cache.insert(
+            (qname.to_owned(), qtype),
+            CachedDnsEntry {
+                wire: resp_wire.to_vec(),
+                expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+            },
+        );
     }
 
     fn record_reverse_mapping(&self, compiled: &CompiledDnsConfig, qname: &str, resp_wire: &[u8]) {
@@ -299,9 +576,9 @@ impl DnsRouter {
     }
 }
 
-fn compile_dns_config(
+fn compile_dns_config_shared(
     spec: DnsConfigSpec,
-    rule_sets: &HashMap<String, RuleSetData>,
+    compiled_rule_sets: &HashMap<String, Arc<CompiledRuleSet>>,
     bootstrap_domains: &[String],
 ) -> CompiledDnsConfig {
     let mut servers = HashMap::with_capacity(spec.servers.len());
@@ -323,9 +600,11 @@ fn compile_dns_config(
                 ttl_secs,
                 ..
             } => {
-                if let (Ok(v4), Ok(v6)) = (inet4_range.parse(), inet6_range.parse()) {
-                    if let Ok(pool) = FakeIpPool::new(v4, v6, *ttl_secs) {
-                        fakeip = Some(Arc::new(pool));
+                if spec.mode == DnsMode::FakeIp {
+                    if let (Ok(v4), Ok(v6)) = (inet4_range.parse(), inet6_range.parse()) {
+                        if let Ok(pool) = FakeIpPool::new(v4, v6, *ttl_secs) {
+                            fakeip = Some(Arc::new(pool));
+                        }
                     }
                 }
             }
@@ -339,43 +618,13 @@ fn compile_dns_config(
         servers.insert(srv.tag().to_owned(), srv.clone());
     }
 
-    let mut rule_set_domains = HashMap::new();
-    let mut rule_set_ips = HashMap::new();
-    for (tag, data) in rule_sets {
-        let mut dm = DomainMatcher::default();
-        for d in &data.domains {
-            dm.add_exact(d);
-        }
-        for s in &data.domain_suffixes {
-            dm.add_suffix(s);
-        }
-        for k in &data.domain_keywords {
-            dm.add_keyword(k);
-        }
-        for r in &data.domain_regexes {
-            dm.add_regex(r);
-        }
-        rule_set_domains.insert(tag.clone(), dm);
-
-        let mut im = IpCidrMatcher::default();
-        for c in &data.ip_cidrs {
-            im.insert(*c);
-        }
-        rule_set_ips.insert(tag.clone(), im);
-    }
-
-    let rules = spec
-        .rules
-        .iter()
-        .map(compile_dns_rule)
-        .collect();
+    let rules = spec.rules.iter().map(compile_dns_rule).collect();
 
     CompiledDnsConfig {
         spec,
         servers,
         rules,
-        rule_set_domains,
-        rule_set_ips,
+        rule_sets: compiled_rule_sets.clone(),
         fakeip,
         magic_dns_tag,
         bootstrap_domains: bootstrap,
@@ -409,10 +658,12 @@ fn compile_dns_rule(rule: &DnsRuleSpec) -> CompiledDnsRule {
             _ => None,
         })
         .collect();
+    let mut has_expect_ips = false;
     let mut expect_ips = IpCidrMatcher::default();
     for c in &rule.expect_response_cidrs {
         if let Ok(cidr) = c.parse::<IpCidr>() {
             expect_ips.insert(cidr);
+            has_expect_ips = true;
         }
     }
     CompiledDnsRule {
@@ -421,6 +672,7 @@ fn compile_dns_rule(rule: &DnsRuleSpec) -> CompiledDnsRule {
         query_types,
         action: rule.action,
         server: rule.server.clone(),
+        has_expect_ips,
         expect_ips,
         expect_rule_sets: rule.expect_response_rule_sets.clone(),
     }
@@ -435,14 +687,13 @@ fn rule_matches(
     if !rule.query_types.is_empty() && !rule.query_types.contains(&qtype) {
         return false;
     }
-    let has_domain_cond = !rule.rule_sets.is_empty()
-        || !compiled.spec.rules.is_empty();
+    let has_domain_cond = !rule.rule_sets.is_empty() || !compiled.spec.rules.is_empty();
     let domain_hit = rule.domains.matches(qname)
         || rule.rule_sets.iter().any(|tag| {
             compiled
-                .rule_set_domains
+                .rule_sets
                 .get(tag)
-                .is_some_and(|dm| dm.matches(qname))
+                .is_some_and(|rs| rs.matches_domain(qname))
         });
 
     // If a rule specifies only query_types (like catch-all fakeip for A/AAAA), match all domains.
@@ -454,22 +705,37 @@ fn rule_matches(
 
 fn is_rule_domain_empty(compiled: &CompiledDnsConfig, rule: &CompiledDnsRule) -> bool {
     // Check whether the original rule had no domain constraints at all.
-    let idx = compiled
-        .rules
-        .iter()
-        .position(|r| std::ptr::eq(r, rule));
-    idx.and_then(|i| compiled.spec.rules.get(i)).is_some_and(|raw| {
-        raw.domains.is_empty()
-            && raw.domain_suffixes.is_empty()
-            && raw.domain_keywords.is_empty()
-            && raw.rule_sets.is_empty()
-    })
+    let idx = compiled.rules.iter().position(|r| std::ptr::eq(r, rule));
+    idx.and_then(|i| compiled.spec.rules.get(i))
+        .is_some_and(|raw| {
+            raw.domains.is_empty()
+                && raw.domain_suffixes.is_empty()
+                && raw.domain_keywords.is_empty()
+                && raw.rule_sets.is_empty()
+        })
 }
 
-fn rule_has_empty_expect_ips(rule: &CompiledDnsRule) -> bool {
-    !rule.expect_ips.matches("0.0.0.0".parse().unwrap())
-        && !rule.expect_ips.matches("1.1.1.1".parse().unwrap())
-        && rule.expect_rule_sets.is_empty()
+fn select_real_upstream(compiled: &CompiledDnsConfig) -> Option<&DnsServerSpec> {
+    let is_real = |srv: &&DnsServerSpec| {
+        matches!(
+            srv,
+            DnsServerSpec::Https { .. }
+                | DnsServerSpec::Tls { .. }
+                | DnsServerSpec::Udp { .. }
+                | DnsServerSpec::Local { .. }
+        )
+    };
+    compiled
+        .servers
+        .get(&compiled.spec.final_server)
+        .filter(is_real)
+        .or_else(|| {
+            compiled
+                .servers
+                .get(&compiled.spec.default_domain_resolver)
+                .filter(is_real)
+        })
+        .or_else(|| compiled.servers.values().find(is_real))
 }
 
 fn ip_matches_expect(compiled: &CompiledDnsConfig, rule: &CompiledDnsRule, ip: IpAddr) -> bool {
@@ -478,9 +744,9 @@ fn ip_matches_expect(compiled: &CompiledDnsConfig, rule: &CompiledDnsRule, ip: I
     }
     rule.expect_rule_sets.iter().any(|tag| {
         compiled
-            .rule_set_ips
+            .rule_sets
             .get(tag)
-            .is_some_and(|im| im.matches(ip))
+            .is_some_and(|rs| rs.matches_ip(ip))
     })
 }
 
@@ -507,6 +773,53 @@ fn build_error_response(request: &Message, code: ResponseCode) -> anyhow::Result
         resp.add_query(q.clone());
     }
     Ok(resp.to_vec()?)
+}
+
+/// Build a minimal RFC 1035 wire query for `domain` (`A` or `AAAA`).
+pub fn build_query_wire(domain: &str, want_ipv6: bool) -> anyhow::Result<Vec<u8>> {
+    let normalized = normalize_domain(domain);
+    let name = Name::from_utf8(format!("{normalized}."))?;
+    let mut req = Message::new();
+    req.set_id(0x5645);
+    req.set_recursion_desired(true);
+    req.add_query(Query::query(
+        name,
+        if want_ipv6 {
+            RecordType::AAAA
+        } else {
+            RecordType::A
+        },
+    ));
+    Ok(req.to_vec()?)
+}
+
+/// Extract all `A` and `AAAA` answer IPs from a raw DNS wire response.
+pub fn extract_response_ips(wire: &[u8]) -> Vec<IpAddr> {
+    Message::from_vec(wire)
+        .map(|msg| extract_answer_ips(&msg))
+        .unwrap_or_default()
+}
+
+/// Parse the first question of a raw DNS wire query: `(normalized_domain, is_a, is_aaaa)`.
+pub fn parse_query_domain(wire_query: &[u8]) -> Option<(String, bool, bool)> {
+    let req = Message::from_vec(wire_query).ok()?;
+    let q = req.queries().first()?;
+    let qtype = q.query_type();
+    Some((
+        normalize_domain(&q.name().to_utf8()),
+        qtype == RecordType::A,
+        qtype == RecordType::AAAA,
+    ))
+}
+
+/// Build an RFC 1035 response containing `ips` matching the question & TxID of `wire_query`.
+pub fn build_ip_response_from_query(
+    wire_query: &[u8],
+    ips: &[IpAddr],
+    ttl: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let req = Message::from_vec(wire_query)?;
+    build_ip_response(&req, ips, ttl)
 }
 
 fn build_ip_response(request: &Message, ips: &[IpAddr], ttl: u32) -> anyhow::Result<Vec<u8>> {
@@ -561,8 +874,21 @@ mod tests {
             _bootstrap: Option<&DnsServerSpec>,
         ) -> anyhow::Result<Vec<u8>> {
             let req = Message::from_vec(wire_query)?;
-            let ip = match server.tag() {
-                "direct-dns" => "110.242.68.66".parse().unwrap(),
+            let qtype = req
+                .queries()
+                .first()
+                .map(|q| q.query_type())
+                .unwrap_or(RecordType::A);
+            let qname = req
+                .queries()
+                .first()
+                .map(|q| normalize_domain(&q.name().to_utf8()))
+                .unwrap_or_default();
+            let ip: IpAddr = match (server.tag(), qtype, qname.as_str()) {
+                ("direct-dns", RecordType::A, "poisoned.example") => "1.2.3.4".parse().unwrap(),
+                ("direct-dns", RecordType::A, _) => "110.242.68.66".parse().unwrap(),
+                ("direct-dns", RecordType::AAAA, _) => "240e:ff:e020:9ae::1".parse().unwrap(),
+                (_, RecordType::AAAA, _) => "2606:4700:4700::1111".parse().unwrap(),
                 _ => "8.8.4.4".parse().unwrap(),
             };
             build_ip_response(&req, &[ip], 60)
@@ -575,6 +901,84 @@ mod tests {
         msg.set_recursion_desired(true);
         msg.add_query(Query::query(Name::from_str(domain).unwrap(), qtype));
         msg.to_vec().unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_real_ip_mode_skips_fakeip_rules_records_reverse_mapping_and_validates_expect_cidrs()
+     {
+        let router = DnsRouter::new();
+        router.set_magic_dns_upstream(Some(Arc::new(MockMagicDns)));
+        router.set_upstream_resolver(Some(Arc::new(MockUpstream)));
+
+        let mut cfg = DnsConfigSpec::default();
+        assert_eq!(cfg.mode, DnsMode::RealIp);
+        cfg.rules.insert(
+            0,
+            DnsRuleSpec {
+                id: "anti-poison-check".to_owned(),
+                domains: vec!["poisoned.example".to_owned()],
+                domain_suffixes: Vec::new(),
+                domain_keywords: Vec::new(),
+                rule_sets: Vec::new(),
+                query_types: vec!["A".to_owned()],
+                action: DnsAction::Route,
+                server: Some("direct-dns".to_owned()),
+                expect_response_cidrs: vec!["110.242.0.0/16".to_owned()],
+                expect_response_rule_sets: Vec::new(),
+            },
+        );
+        router.apply_config(cfg, &HashMap::new(), &[]);
+        assert!(router.fakeip_pool().is_none());
+
+        // 1. Overseas IPv4 skips builtin-overseas-fakeip -> hits remote-dns real IP + reverse_mapping.
+        let r_v4 = Message::from_vec(
+            &router
+                .handle_wire_query(&make_query("www.google.com.", RecordType::A))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let real_v4: IpAddr = "8.8.4.4".parse().unwrap();
+        assert_eq!(extract_answer_ips(&r_v4), vec![real_v4]);
+        assert_eq!(
+            router.lookup_domain_by_ip(real_v4).as_deref(),
+            Some("www.google.com")
+        );
+
+        // 2. Overseas IPv6 returns real AAAA + records reverse_mapping.
+        let r_v6 = Message::from_vec(
+            &router
+                .handle_wire_query(&make_query("www.google.com.", RecordType::AAAA))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let real_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        assert_eq!(extract_answer_ips(&r_v6), vec![real_v6]);
+        assert_eq!(
+            router.lookup_domain_by_ip(real_v6).as_deref(),
+            Some("www.google.com")
+        );
+
+        // 3. Anti-poisoning: direct-dns returns 1.2.3.4 (outside 110.242.0.0/16) -> falls through to remote-dns (8.8.4.4).
+        let r_clean = Message::from_vec(
+            &router
+                .handle_wire_query(&make_query("poisoned.example.", RecordType::A))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(extract_answer_ips(&r_clean), vec![real_v4]);
+
+        // 4. resolve_real_ips resolves both v4 and v6 directly through real upstream.
+        assert_eq!(
+            router.resolve_real_ips("openai.com", false).await,
+            vec![real_v4]
+        );
+        assert_eq!(
+            router.resolve_real_ips("openai.com", true).await,
+            vec![real_v6]
+        );
     }
 
     #[tokio::test]
@@ -598,7 +1002,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        router.apply_config(DnsConfigSpec::default(), &sets, &["easytier.zfgh.top".to_owned()]);
+        let mut fakeip_cfg = DnsConfigSpec::default();
+        fakeip_cfg.mode = DnsMode::FakeIp;
+        router.apply_config(fakeip_cfg, &sets, &["controller.example.com".to_owned()]);
 
         // 1. MagicDNS -> virtual mesh IP (never FakeIP)
         let r1 = Message::from_vec(
@@ -608,7 +1014,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(extract_answer_ips(&r1), vec!["10.144.144.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            extract_answer_ips(&r1),
+            vec!["10.144.144.9".parse::<IpAddr>().unwrap()]
+        );
 
         // 2. CN domain -> direct-dns real IP + reverse_mapping recorded
         let r2 = Message::from_vec(
@@ -638,7 +1047,7 @@ mod tests {
         // 4. Bootstrap controller domain -> direct-dns (anti-loop, never FakeIP!)
         let r4 = Message::from_vec(
             &router
-                .handle_wire_query(&make_query("easytier.zfgh.top.", RecordType::A))
+                .handle_wire_query(&make_query("controller.example.com.", RecordType::A))
                 .await
                 .unwrap(),
         )
@@ -673,5 +1082,61 @@ mod tests {
             router.lookup_domain_by_ip(fake_v6).as_deref(),
             Some("www.google.com")
         );
+    }
+
+    #[tokio::test]
+    async fn singleflight_deduplicates_concurrent_identical_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingUpstream {
+            calls: Arc<AtomicUsize>,
+            reply: IpAddr,
+        }
+
+        #[async_trait]
+        impl DnsUpstreamResolver for CountingUpstream {
+            async fn exchange(
+                &self,
+                _server: &DnsServerSpec,
+                wire_query: &[u8],
+                _domain_resolver: Option<&DnsServerSpec>,
+            ) -> anyhow::Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let req = Message::from_vec(wire_query)?;
+                build_ip_response(&req, &[self.reply], 60)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Arc::new(DnsRouter::new());
+        let reply_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        router.set_upstream_resolver(Some(Arc::new(CountingUpstream {
+            calls: calls.clone(),
+            reply: reply_ip,
+        })));
+        let mut cfg = DnsConfigSpec::default();
+        cfg.mode = DnsMode::RealIp;
+        router.apply_config(cfg, &HashMap::new(), &[]);
+
+        let mut futs = Vec::new();
+        for txid in 0x2000u16..0x2008u16 {
+            let r = router.clone();
+            let mut q = make_query("singleflight.example.com.", RecordType::A);
+            q[0] = (txid >> 8) as u8;
+            q[1] = (txid & 0xff) as u8;
+            futs.push(tokio::spawn(async move {
+                let resp = r.handle_wire_query(&q).await.unwrap();
+                (txid, resp)
+            }));
+        }
+
+        for fut in futs {
+            let (txid, resp) = fut.await.unwrap();
+            assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), txid);
+            let parsed = Message::from_vec(&resp).unwrap();
+            assert_eq!(extract_answer_ips(&parsed), vec![reply_ip]);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -282,6 +282,10 @@ pub struct ProxyExitSpec {
     pub reality_listen_port: u16,
     pub parallel_lanes: u32,
     pub disable_inner_encryption_on_tls: bool,
+    /// When true, only members in `allowed_member_device_ids` receive exit peer URLs and ACL access.
+    pub restrict_to_allowed_members: bool,
+    /// Explicitly authorized network member device IDs allowed to use this proxy exit.
+    pub allowed_member_device_ids: Vec<String>,
 }
 
 impl Default for ProxyExitSpec {
@@ -297,11 +301,21 @@ impl Default for ProxyExitSpec {
             reality_listen_port: 443,
             parallel_lanes: 2,
             disable_inner_encryption_on_tls: true,
+            restrict_to_allowed_members: false,
+            allowed_member_device_ids: Vec::new(),
         }
     }
 }
 
 impl ProxyExitSpec {
+    pub fn allows_member(&self, device_id: &str) -> bool {
+        !self.restrict_to_allowed_members
+            || self
+                .allowed_member_device_ids
+                .iter()
+                .any(|id| id == device_id)
+    }
+
     /// Auto-generate REALITY X25519 keypair and short_id if absent (zero manual key handling).
     pub fn ensure_generated_keys(&mut self) {
         use base64::Engine as _;

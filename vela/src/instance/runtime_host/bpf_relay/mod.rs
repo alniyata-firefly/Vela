@@ -770,9 +770,9 @@ mod tests {
     #[cfg(all(target_os = "linux", not(mobile), target_endian = "little"))]
     #[test]
     fn collects_shared_gateway_mapped_udp_ports() {
+        use crate::common::config::{ConfigLoader, TomlConfigLoader};
         use std::collections::BTreeSet;
         use std::sync::Arc;
-        use crate::common::config::{ConfigLoader, TomlConfigLoader};
 
         let cfg = TomlConfigLoader::default();
         cfg.set_listeners(Vec::new());

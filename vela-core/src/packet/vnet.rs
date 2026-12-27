@@ -248,7 +248,12 @@ fn emit_fallback(pkt: &[u8], hdr: &VirtioNetHdr, out: &mut VecDeque<ZCPacket>) {
     out.push_back(finish_nic_zcpacket(buf));
 }
 
-fn split_tcp_gso(pkt: &[u8], hdr: &VirtioNetHdr, is_v6: bool, out: &mut VecDeque<ZCPacket>) -> bool {
+fn split_tcp_gso(
+    pkt: &[u8],
+    hdr: &VirtioNetHdr,
+    is_v6: bool,
+    out: &mut VecDeque<ZCPacket>,
+) -> bool {
     let ip_hdr_len = if hdr.csum_start > 0 {
         hdr.csum_start as usize
     } else if is_v6 {
@@ -562,7 +567,14 @@ pub fn parse_pure_tcp_ack(pkt: &[u8]) -> Option<PureTcpAck> {
 mod tests {
     use super::*;
 
-    fn make_v4_ack(seq: u32, ack: u32, win: u16, flags: u8, opts: &[u8], payload: &[u8]) -> Vec<u8> {
+    fn make_v4_ack(
+        seq: u32,
+        ack: u32,
+        win: u16,
+        flags: u8,
+        opts: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
         let tcp_len = 20 + opts.len();
         assert_eq!(tcp_len % 4, 0);
         let total = 20 + tcp_len + payload.len();
@@ -606,13 +618,21 @@ mod tests {
     #[test]
     fn pure_tcp_ack_supersedes_cumulative_but_preserves_dupack_sack_and_shrink() {
         let ts_opts = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2];
-        let a1 = parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
-        let a2 = parse_pure_tcp_ack(&make_v4_ack(10, 2400, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
-        let dup = parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
-        let shrink = parse_pure_tcp_ack(&make_v4_ack(10, 2400, 400, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
-        let seq_adv = parse_pure_tcp_ack(&make_v4_ack(11, 2400, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
-        let wrap_a = parse_pure_tcp_ack(&make_v4_ack(10, u32::MAX - 10, 500, TCP_FLAG_ACK, &[], &[])).unwrap();
-        let wrap_b = parse_pure_tcp_ack(&make_v4_ack(10, 100, 500, TCP_FLAG_ACK, &[], &[])).unwrap();
+        let a1 =
+            parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
+        let a2 =
+            parse_pure_tcp_ack(&make_v4_ack(10, 2400, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
+        let dup =
+            parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
+        let shrink =
+            parse_pure_tcp_ack(&make_v4_ack(10, 2400, 400, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
+        let seq_adv =
+            parse_pure_tcp_ack(&make_v4_ack(11, 2400, 500, TCP_FLAG_ACK, &ts_opts, &[])).unwrap();
+        let wrap_a =
+            parse_pure_tcp_ack(&make_v4_ack(10, u32::MAX - 10, 500, TCP_FLAG_ACK, &[], &[]))
+                .unwrap();
+        let wrap_b =
+            parse_pure_tcp_ack(&make_v4_ack(10, 100, 500, TCP_FLAG_ACK, &[], &[])).unwrap();
 
         assert!(a1.is_superseded_by(&a2));
         assert!(!a2.is_superseded_by(&a1));
@@ -623,10 +643,26 @@ mod tests {
 
         // SACK option (kind 5), payload, PSH, ECE must never parse as droppable pure ACK.
         let sack_opts = [1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2];
-        assert!(parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &sack_opts, &[])).is_none());
+        assert!(
+            parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &sack_opts, &[]))
+                .is_none()
+        );
         assert!(parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK, &[], b"x")).is_none());
-        assert!(parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK | TCP_FLAG_PSH, &[], &[])).is_none());
-        assert!(parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK | 0x40, &[], &[])).is_none());
+        assert!(
+            parse_pure_tcp_ack(&make_v4_ack(
+                10,
+                1000,
+                500,
+                TCP_FLAG_ACK | TCP_FLAG_PSH,
+                &[],
+                &[]
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_pure_tcp_ack(&make_v4_ack(10, 1000, 500, TCP_FLAG_ACK | 0x40, &[], &[]))
+                .is_none()
+        );
 
         // IPv6 cumulative ACK coalescing.
         let v6_1 = parse_pure_tcp_ack(&make_v6_ack(20, 5000, 1024, &ts_opts)).unwrap();

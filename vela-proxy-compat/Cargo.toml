@@ -3,7 +3,7 @@ name = "vela-proxy-compat"
 description = "Optional Clash/sing-box external proxy compatibility layer (subscription parser, orthogonal transports, VLESS/Trojan/SS outbounds, on-demand smoltcp L3->L4 stack)."
 homepage = "https://github.com/alniyata-firefly/Vela"
 repository = "https://github.com/alniyata-firefly/Vela"
-version = "3.0.0"
+version = "3.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "../LICENSE"
@@ -34,10 +34,12 @@ dashmap.workspace = true
 hkdf = "0.12.4"
 hmac.workspace = true
 md-5 = "0.11.0"
+once_cell.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 regex = "1.13.1"
+ring = "0.17"
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

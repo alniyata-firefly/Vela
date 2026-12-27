@@ -10,10 +10,10 @@ import {
   networkMethodName,
 } from '../components/NetworkSettingsForm';
 import { NetworkMembers } from '../components/NetworkMembers';
+import { NetworkProxyExits } from '../components/NetworkProxyExits';
 import { CredentialPanel } from '../components/CredentialPanel';
 import { AclPolicyPanel } from '../components/AclPolicyPanel';
 import { NetworkObservability } from '../components/NetworkObservability';
-import { ProxyRoutingPanel } from '../components/ProxyRoutingPanel';
 
 interface NetworkPageProps {
   api: ApiClient;
@@ -164,11 +164,15 @@ export function NetworkPage({
     );
   }
 
+  const allMembers = membersResource.data?.members ?? [];
+  const regularMembers = allMembers.filter(m => m.role !== 'proxy_exit');
+  const proxyExitMembers = allMembers.filter(m => m.role === 'proxy_exit');
+
   const tabs = [
-    { id: 'members', label: t('tabs.members'), count: membersResource.data?.members.length },
+    { id: 'members', label: t('tabs.members'), count: membersResource.data ? regularMembers.length : undefined },
+    { id: 'proxy-exits', label: t('tabs.proxyExits'), count: membersResource.data ? proxyExitMembers.length : undefined },
     { id: 'observability', label: t('tabs.observability') },
     { id: 'acl', label: t('tabs.acl') },
-    { id: 'proxy', label: t('tabs.proxy') },
     ...(network.secure_mode ? [{ id: 'credentials', label: t('tabs.credentials') }] : []),
     { id: 'settings', label: t('tabs.settings') },
   ];
@@ -257,8 +261,45 @@ export function NetworkPage({
               <NetworkMembers
                 api={api}
                 network={network}
-                members={membersResource.data.members}
+                members={allMembers}
                 temporaryPeers={membersResource.data.temporary_peers}
+                loading={membersResource.loading}
+                managementUnknown={!!membersResource.error}
+                onChanged={handleRefresh}
+                onObserve={() => setActiveTab('observability')}
+              />
+            ) : (
+              <Empty
+                title={t('detail.membersUnavailable')}
+                action={
+                  <Button onClick={membersResource.refresh}>{t('actions.retry')}</Button>
+                }
+              />
+            )}
+          </>
+        )}
+
+        {currentTab === 'proxy-exits' && (
+          <>
+            {membersResource.error && (
+              <Alert tone="error">
+                {t('detail.membersReadFailed', { error: membersResource.error })}
+                <Button tone="ghost" onClick={membersResource.refresh}>
+                  {t('actions.retry')}
+                </Button>
+              </Alert>
+            )}
+            {membersResource.loading && !membersResource.data ? (
+              <Panel>
+                <p className="loading-lines" role="status">
+                  {t('detail.membersLoading')}
+                </p>
+              </Panel>
+            ) : membersResource.data ? (
+              <NetworkProxyExits
+                api={api}
+                network={network}
+                members={allMembers}
                 loading={membersResource.loading}
                 managementUnknown={!!membersResource.error}
                 onChanged={handleRefresh}
@@ -307,8 +348,6 @@ export function NetworkPage({
             onChanged={handleRefresh}
           />
         )}
-
-        {currentTab === 'proxy' && <ProxyRoutingPanel api={api} networkId={networkId} />}
 
         {currentTab === 'credentials' && (
           <CredentialPanel

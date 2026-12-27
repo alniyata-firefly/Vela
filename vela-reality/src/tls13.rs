@@ -248,7 +248,9 @@ fn parse_server_hello(hs: &[u8]) -> Result<(Tls13CipherSuite, [u8; 32], Vec<u8>)
     let sid_len = body[pos] as usize;
     pos += 1;
     if body.len() < pos + sid_len + 3 {
-        return Err(RealityError::Protocol("short ServerHello session_id".into()));
+        return Err(RealityError::Protocol(
+            "short ServerHello session_id".into(),
+        ));
     }
     let sid = body[pos..pos + sid_len].to_vec();
     pos += sid_len;
@@ -288,7 +290,9 @@ fn parse_server_hello(hs: &[u8]) -> Result<(Tls13CipherSuite, [u8; 32], Vec<u8>)
         }
     }
     if !is_tls13 {
-        return Err(RealityError::Protocol("server did not negotiate TLS 1.3".into()));
+        return Err(RealityError::Protocol(
+            "server did not negotiate TLS 1.3".into(),
+        ));
     }
     let key = server_x25519
         .ok_or_else(|| RealityError::Protocol("ServerHello missing X25519 key_share".into()))?;
@@ -390,8 +394,10 @@ where
     let ch_sh_hash = transcript.current_hash();
 
     let hs_keys = derive_handshake_keys(suite, shared.as_bytes(), &ch_sh_hash)?;
-    let mut server_hs_cipher = TrafficCipher::from_traffic_secret(suite, &hs_keys.server_hs_secret)?;
-    let mut client_hs_cipher = TrafficCipher::from_traffic_secret(suite, &hs_keys.client_hs_secret)?;
+    let mut server_hs_cipher =
+        TrafficCipher::from_traffic_secret(suite, &hs_keys.server_hs_secret)?;
+    let mut client_hs_cipher =
+        TrafficCipher::from_traffic_secret(suite, &hs_keys.client_hs_secret)?;
 
     let mut hs_reassembly = BytesMut::new();
     let mut got_ee = false;
@@ -442,7 +448,9 @@ where
                                 )
                             })?;
                             if body.len() < 4 {
-                                return Err(RealityError::Protocol("short CertificateVerify".into()));
+                                return Err(RealityError::Protocol(
+                                    "short CertificateVerify".into(),
+                                ));
                             }
                             let sig_scheme = u16::from_be_bytes([body[0], body[1]]);
                             let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
@@ -497,7 +505,8 @@ where
     // Send middlebox compatibility ChangeCipherSpec + client Finished.
     let client_vd = compute_finished_verify_data(suite, &hs_keys.client_hs_secret, &ch_sf_hash)?;
     let client_fin = wrap_handshake_msg(HS_FINISHED, &client_vd);
-    let client_fin_rec = build_encrypted_record(&mut client_hs_cipher, CONTENT_HANDSHAKE, &client_fin, 0)?;
+    let client_fin_rec =
+        build_encrypted_record(&mut client_hs_cipher, CONTENT_HANDSHAKE, &client_fin, 0)?;
 
     let mut flight = Vec::with_capacity(6 + client_fin_rec.len());
     flight.extend_from_slice(&[CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
@@ -507,7 +516,12 @@ where
 
     let read_cipher = TrafficCipher::from_traffic_secret(suite, &app_keys.server_app_secret)?;
     let write_cipher = TrafficCipher::from_traffic_secret(suite, &app_keys.client_app_secret)?;
-    Ok(RealityStream::new(stream, read_cipher, write_cipher, cfg.padding))
+    Ok(RealityStream::new(
+        stream,
+        read_cipher,
+        write_cipher,
+        cfg.padding,
+    ))
 }
 
 pub enum RealityServerAccept<S> {
@@ -689,8 +703,10 @@ where
     let ch_sh_hash = transcript.current_hash();
 
     let hs_keys = derive_handshake_keys(suite, shared.as_bytes(), &ch_sh_hash)?;
-    let mut server_hs_cipher = TrafficCipher::from_traffic_secret(suite, &hs_keys.server_hs_secret)?;
-    let mut client_hs_cipher = TrafficCipher::from_traffic_secret(suite, &hs_keys.client_hs_secret)?;
+    let mut server_hs_cipher =
+        TrafficCipher::from_traffic_secret(suite, &hs_keys.server_hs_secret)?;
+    let mut client_hs_cipher =
+        TrafficCipher::from_traffic_secret(suite, &hs_keys.client_hs_secret)?;
 
     let negotiated_alpn = parsed.alpn.iter().find(|p| *p == "h2").map(String::as_str);
     let ee_msg = build_encrypted_extensions(negotiated_alpn);
@@ -705,14 +721,16 @@ where
     let cv_msg = build_certificate_verify_msg(&cv_sig);
     transcript.update(&cv_msg);
 
-    let sf_vd = compute_finished_verify_data(suite, &hs_keys.server_hs_secret, &transcript.current_hash())?;
+    let sf_vd =
+        compute_finished_verify_data(suite, &hs_keys.server_hs_secret, &transcript.current_hash())?;
     let sf_msg = wrap_handshake_msg(HS_FINISHED, &sf_vd);
     transcript.update(&sf_msg);
 
     let ch_sf_hash = transcript.current_hash();
     let app_keys = derive_app_keys(suite, &hs_keys.handshake_secret, &ch_sf_hash)?;
 
-    let mut enc_hs = Vec::with_capacity(ee_msg.len() + cert_msg.len() + cv_msg.len() + sf_msg.len());
+    let mut enc_hs =
+        Vec::with_capacity(ee_msg.len() + cert_msg.len() + cv_msg.len() + sf_msg.len());
     enc_hs.extend_from_slice(&ee_msg);
     enc_hs.extend_from_slice(&cert_msg);
     enc_hs.extend_from_slice(&cv_msg);
@@ -1027,10 +1045,7 @@ impl<S> RealityStream<S> {
         }
     }
 
-    fn flush_raw_out(
-        self: &mut Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>>
+    fn flush_raw_out(self: &mut Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>>
     where
         S: AsyncWrite + Unpin,
     {
@@ -1288,7 +1303,8 @@ mod tests {
                     let mut buf = [0u8; 1024];
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     if n > 0 {
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nDECOY_SITE");
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nDECOY_SITE");
                         let _ = s.write_all(resp.as_bytes()).await;
                     }
                 });
@@ -1488,10 +1504,7 @@ mod tests {
                 let mut off1 = 0;
                 let mut off2 = 0;
                 while off1 < c1.len() || off2 < c2.len() {
-                    let slices = [
-                        IoSlice::new(&c1[off1..]),
-                        IoSlice::new(&c2[off2..]),
-                    ];
+                    let slices = [IoSlice::new(&c1[off1..]), IoSlice::new(&c2[off2..])];
                     let n = c_stream.write_vectored(&slices).await.unwrap();
                     assert!(n > 0);
                     let take1 = n.min(c1.len() - off1);

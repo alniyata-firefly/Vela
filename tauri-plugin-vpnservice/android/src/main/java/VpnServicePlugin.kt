@@ -32,9 +32,13 @@ class StartVpnArgs {
     var ipv4Addrs: Array<String> = emptyArray()
     var routes: Array<String> = emptyArray()
     var excludedRoutes: Array<String> = emptyArray()
+    var legacyRoutes: Array<String> = emptyArray()
     var dns: String? = null
     var disallowedApplications: Array<String> = emptyArray()
     var mtu: Int? = null
+    var httpProxyHost: String? = null
+    var httpProxyPort: Int? = null
+    var httpProxyBypassList: Array<String> = emptyArray()
 }
 
 @InvokeArg
@@ -155,9 +159,19 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 intent.putExtra(TauriVpnService.IPV4_ADDRS, args.ipv4Addrs)
                 intent.putExtra(TauriVpnService.ROUTES, args.routes)
                 intent.putExtra(TauriVpnService.EXCLUDED_ROUTES, args.excludedRoutes)
+                intent.putExtra(TauriVpnService.LEGACY_ROUTES, args.legacyRoutes)
                 intent.putExtra(TauriVpnService.DNS, args.dns)
                 intent.putExtra(TauriVpnService.DISALLOWED_APPLICATIONS, args.disallowedApplications)
                 intent.putExtra(TauriVpnService.MTU, args.mtu)
+                args.httpProxyHost?.let { host ->
+                    intent.putExtra(TauriVpnService.HTTP_PROXY_HOST, host)
+                }
+                args.httpProxyPort?.let { port ->
+                    intent.putExtra(TauriVpnService.HTTP_PROXY_PORT, port)
+                }
+                if (args.httpProxyBypassList.isNotEmpty()) {
+                    intent.putExtra(TauriVpnService.HTTP_PROXY_BYPASS_LIST, args.httpProxyBypassList)
+                }
 
                 try {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -213,5 +227,58 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
         val ret = JSObject()
         ret.put("action", EasyTierVpnTileService.consumePendingAction(activity))
         invoke.resolve(ret)
+    }
+
+    @Command
+    fun listInstalledApps(invoke: Invoke) {
+        Thread {
+            try {
+                val pm = activity.packageManager
+                val selfPkg = activity.packageName
+                val apps = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    pm.getInstalledApplications(android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getInstalledApplications(0)
+                }
+                data class Entry(
+                    val packageName: String,
+                    val label: String,
+                    val isSystem: Boolean,
+                    val hasLauncher: Boolean,
+                )
+                val entries = apps.mapNotNull { info ->
+                    val pkg = info.packageName ?: return@mapNotNull null
+                    if (pkg == selfPkg) return@mapNotNull null
+                    val flags = info.flags
+                    val isSystem = (flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                        (flags and android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                    val hasLauncher = pm.getLaunchIntentForPackage(pkg) != null
+                    val label = try {
+                        pm.getApplicationLabel(info)?.toString()?.trim().takeUnless { it.isNullOrEmpty() } ?: pkg
+                    } catch (_: Exception) {
+                        pkg
+                    }
+                    Entry(pkg, label, isSystem, hasLauncher)
+                }.sortedWith(
+                    compareBy<Entry>({ !it.hasLauncher }, { it.isSystem }, { it.label.lowercase() }, { it.packageName })
+                )
+
+                val arr = JSONArray()
+                for (entry in entries) {
+                    val obj = JSObject()
+                    obj.put("packageName", entry.packageName)
+                    obj.put("label", entry.label)
+                    obj.put("isSystem", entry.isSystem)
+                    obj.put("hasLauncher", entry.hasLauncher)
+                    arr.put(obj)
+                }
+                val ret = JSObject()
+                ret.put("apps", arr)
+                invoke.resolve(ret)
+            } catch (e: Exception) {
+                invoke.reject("Failed to list installed apps: ${e.message}")
+            }
+        }.start()
     }
 }

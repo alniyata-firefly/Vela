@@ -161,15 +161,21 @@ type NavigationEntry = {
   icon: string;
 };
 
+type NavigationSection = {
+  id: string;
+  label?: string;
+  items: NavigationEntry[];
+};
+
 function PrimaryNavigation({
   active,
-  entries,
+  sections,
   onNavigate,
   account,
   showBrand = true,
 }: {
   active: string;
-  entries: NavigationEntry[];
+  sections: NavigationSection[];
   onNavigate?: () => void;
   account: ReactNode;
   showBrand?: boolean;
@@ -184,19 +190,24 @@ function PrimaryNavigation({
         </a>
       ) : null}
       <nav className="navigation-items" aria-label={t('nav.primary')}>
-        {entries.map(item => (
-          <a
-            key={item.id}
-            href={`#${item.path}`}
-            className={`navigation-link ${active === item.id ? 'selected' : ''}`}
-            aria-current={active === item.id ? 'page' : undefined}
-            onClick={onNavigate}
-          >
-            <span className="navigation-icon">
-              <Icon name={item.icon} size={18} />
-            </span>
-            <span>{item.label}</span>
-          </a>
+        {sections.map(group => (
+          <div key={group.id} className="navigation-group">
+            {group.label ? <div className="navigation-group-label">{group.label}</div> : null}
+            {group.items.map(item => (
+              <a
+                key={item.id}
+                href={`#${item.path}`}
+                className={`navigation-link ${active === item.id ? 'selected' : ''}`}
+                aria-current={active === item.id ? 'page' : undefined}
+                onClick={onNavigate}
+              >
+                <span className="navigation-icon">
+                  <Icon name={item.icon} size={18} />
+                </span>
+                <span>{item.label}</span>
+              </a>
+            ))}
+          </div>
         ))}
       </nav>
       <footer className="navigation-footer">{account}</footer>
@@ -336,6 +347,9 @@ function Console() {
     { id: 'logs', path: '/h/logs', label: t('nav.logs'), icon: 'clock' },
   ].filter(item => !info.webhook_auth || !['networks', 'tokens'].includes(item.id));
 
+  const navSections: NavigationSection[] = [{ id: 'primary', items: entries }];
+
+  const parts = route.split('/').filter(Boolean);
   const requestedActive = route.startsWith('/h/networks')
     ? 'networks'
     : route.startsWith('/h/deviceList')
@@ -346,7 +360,6 @@ function Console() {
           ? 'logs'
           : 'overview';
   const active = entries.some(item => item.id === requestedActive) ? requestedActive : 'overview';
-  const parts = route.split('/').filter(Boolean);
   let page: ReactNode = <OverviewPage api={api} consoleInfo={info} />;
   const title = entries.find(entry => entry.id === active)?.label ?? t('nav.overview');
 
@@ -448,7 +461,7 @@ function Console() {
       </a>
       {!mobile ? (
         <aside className="primary-navigation" id="console-navigation">
-          <PrimaryNavigation entries={entries} active={active} account={account} />
+          <PrimaryNavigation sections={navSections} active={active} account={account} />
         </aside>
       ) : null}
       <div className="shell-main">
@@ -524,7 +537,7 @@ function Console() {
         <Dialog open={navOpen} title={t('nav.title')} onClose={closeNavigation}>
           <div id="console-navigation" className="mobile-navigation">
             <PrimaryNavigation
-              entries={entries}
+              sections={navSections}
               active={active}
               account={account}
               showBrand={false}

@@ -3,7 +3,7 @@ license-file = "../../LICENSE"
 homepage = "https://github.com/alniyata-firefly/Vela"
 repository = "https://github.com/alniyata-firefly/Vela"
 name = "vela-gui"
-version = "3.0.0"
+version = "3.0.1"
 description = "Vela GUI"
 authors = ["alniyata-firefly"]
 edition.workspace = true
@@ -30,11 +30,16 @@ serde_json.workspace = true
 
 vela = { workspace = true, default-features = true }
 vela-core = { workspace = true, default-features = true }
+vela-proxy-compat = { workspace = true, default-features = false }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { workspace = true, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
 tokio = { workspace = true, default-features = true, features = ["full"] }
 anyhow.workspace = true
 
 once_cell.workspace = true
 dashmap.workspace = true
+mimalloc.workspace = true
 
 
 tauri-plugin-shell = "2.3.6"

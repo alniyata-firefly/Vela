@@ -1,5 +1,15 @@
-import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
+import {
+  initWebClient,
+  queryProxyRuntime,
+  runNetworkInstance,
+  selectProxyGroupTarget,
+  setCompatTunMtu,
+  stopLocalMeshInstances,
+  syncLocalProxyPolicy,
+  type GuiProxyRuntimeSnapshot,
+} from '../native/backend';
 import {
   Api,
   copyText,
@@ -8,10 +18,21 @@ import {
   NativeSession,
   NetworkTypes,
   saveLastNetworkInstanceId,
+  syncMobileVpnService,
   updateDesktopTray,
   Utils,
 } from '../native/bridge';
+import {
+  buildLocalProxyInstanceConfig,
+  compileLocalProxyBundle,
+  loadLocalProxyConfig,
+  LOCAL_PROXY_INSTANCE_ID,
+  LOCAL_PROXY_NETWORK_NAME,
+  saveLocalProxyConfig,
+  type LocalProxyConfig,
+} from '../native/local_proxy';
 import { normalizeVpnFailureCode } from '../native/types';
+import { ProxyWorkspace } from './components/ProxyWorkspace';
 import { RuntimePanel } from './components/RuntimePanel';
 import {
   Alert,
@@ -49,6 +70,11 @@ interface NetworkRow {
   meta: Api.NetworkMeta;
 }
 
+function isProxyPlaneRow(row: NetworkRow): boolean {
+  const name = row.meta.network_name.toLowerCase();
+  return row.id === LOCAL_PROXY_INSTANCE_ID || name === LOCAL_PROXY_NETWORK_NAME || name.startsWith('vela-proxy');
+}
+
 export function App() {
   const { t, i18n } = useTranslation('client');
   const notice = useNotice();
@@ -59,15 +85,17 @@ export function App() {
   const localAndroid = snapshot.platform === 'android' && snapshot.mode.mode === 'normal';
   const vpnFailureCode = localAndroid ? normalizeVpnFailureCode(snapshot.vpnFailureCode) : undefined;
   const retryDisconnect = snapshot.vpnStopIncomplete || snapshot.errorCode === 'client_stop_failed';
-  const disconnectVpn = retryDisconnect || !snapshot.clientPaused;
   const canManageConfigs = snapshot.connected || snapshot.mode.mode === 'normal';
   const configurationScope = JSON.stringify(snapshot.mode);
 
-  const [page, setPage] = useState('networks');
+  const [page, setPage] = useState<'networks' | 'proxy' | 'settings'>('networks');
+  const [settingsSection, setSettingsSection] = useState<'general' | 'proxy'>('general');
   const [networks, setNetworks] = useState<NetworkRow[]>([]);
   const [selected, setSelected] = useState<string>(() => loadLastNetworkInstanceId() ?? '');
   const [info, setInfo] = useState<NetworkTypes.NetworkInstanceRunningInfo>();
   const [runtimes, setRuntimes] = useState<Record<string, NetworkTypes.NetworkInstanceRunningInfo>>({});
+  const [localProxyConfig, setLocalProxyConfig] = useState<LocalProxyConfig>(() => loadLocalProxyConfig());
+  const [proxyRuntime, setProxyRuntime] = useState<GuiProxyRuntimeSnapshot>();
   const [loadingError, setLoadingError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -83,6 +111,14 @@ export function App() {
   const rpcContextRef = useRef<string | undefined>(undefined);
   selectedRef.current = selected;
   busyRef.current = busy || snapshot.busy;
+
+  const meshNetworks = networks.filter(item => !isProxyPlaneRow(item));
+  const proxyPlaneRow = networks.find(item => isProxyPlaneRow(item));
+  const activeProxyInstanceId = proxyPlaneRow?.id ?? LOCAL_PROXY_INSTANCE_ID;
+  const meshRunningCount = meshNetworks.filter(item => item.running).length;
+  const meshEnabled = meshRunningCount > 0 && !(localAndroid && snapshot.clientPaused);
+  const controllableMesh = meshNetworks.filter(item => !Api.isManagedNetwork(item.meta));
+  const proxyEnabled = localProxyConfig.enabled && !(localAndroid && snapshot.clientPaused);
 
   const connectionStatus = clientConnectionStatus(
     snapshot,
@@ -106,7 +142,7 @@ export function App() {
   useEffect(() => {
     if (snapshot.version) {
       void initializeDesktopTray(snapshot.version, {
-        show: i18n.t('tray.show', { ns: 'devices', defaultValue: 'EasyTier' }),
+        show: i18n.t('tray.show', { ns: 'devices', defaultValue: 'Vela' }),
         exit: t('exit'),
       }).catch(() => {});
     }
@@ -115,8 +151,8 @@ export function App() {
   useEffect(() => {
     if (snapshot.platform !== 'android') {
       void updateDesktopTray(
-        { show: 'EasyTier', exit: t('exit') },
-        networks
+        { show: 'Vela', exit: t('exit') },
+        meshNetworks
           .filter(item => item.running)
           .map(item => item.meta.network_name)
           .join(', '),
@@ -128,11 +164,81 @@ export function App() {
     if (selected) saveLastNetworkInstanceId(selected);
   }, [selected]);
 
+  const refreshProxyState = useCallback(async (rows: NetworkRow[], includeConnections = false) => {
+    const target = rows.find(item => isProxyPlaneRow(item) && item.running);
+    if (!target) {
+      setProxyRuntime(undefined);
+      return;
+    }
+    const snap = await queryProxyRuntime(target.id, includeConnections);
+    setProxyRuntime(snap);
+  }, []);
+
+  const applyLocalProxyToCore = useCallback(
+    async (nextConfig: LocalProxyConfig, currentRows: NetworkRow[]) => {
+      saveLocalProxyConfig(nextConfig);
+      setLocalProxyConfig(nextConfig);
+      const bundleJson = JSON.stringify(
+        compileLocalProxyBundle(nextConfig, {
+          enableAndroidSystemHttpProxy: localAndroid,
+        }),
+      );
+      const existing = currentRows.find(item => isProxyPlaneRow(item));
+      const targetId = existing?.id ?? LOCAL_PROXY_INSTANCE_ID;
+
+      if (nextConfig.enabled) {
+        if (localAndroid) {
+          const hasRunningMesh = currentRows.some(item => !isProxyPlaneRow(item) && item.running);
+          const configuredMtu = nextConfig.network.tunMtu || 9000;
+          await setCompatTunMtu(hasRunningMesh ? Math.min(configuredMtu, 1300) : configuredMtu).catch(() => {});
+        }
+        if (localAndroid && snapshot.clientPaused) {
+          await session.ensureLocalClientResumed();
+        }
+        if (!existing) {
+          await client
+            .run_network(buildLocalProxyInstanceConfig(), false)
+            .catch(() => runNetworkInstance(buildLocalProxyInstanceConfig(), false).catch(() => {}));
+        } else if (!existing.running) {
+          await client.update_network_instance_state(existing.id, false).catch(() => {});
+        }
+        await syncLocalProxyPolicy(targetId, bundleJson).catch(() => {});
+        await selectProxyGroupTarget(targetId, '', '', 'enable').catch(() => {});
+        if (localAndroid) {
+          await syncMobileVpnService().catch(() => {});
+          await session.refreshVpnState();
+        }
+      } else {
+        if (existing?.running) {
+          await syncLocalProxyPolicy(targetId, bundleJson).catch(() => {});
+          await selectProxyGroupTarget(targetId, '', '', 'disable').catch(() => {});
+          if (existing.id === LOCAL_PROXY_INSTANCE_ID) {
+            await client.update_network_instance_state(existing.id, true).catch(() => {});
+          }
+        }
+        if (localAndroid) {
+          const hasRunningMesh = currentRows.some(item => !isProxyPlaneRow(item) && item.running);
+          if (!hasRunningMesh && !snapshot.clientPaused) {
+            await session.stopLocalClient();
+          } else if (existing?.running) {
+            await syncMobileVpnService().catch(() => {});
+            await session.refreshVpnState();
+          }
+        }
+      }
+
+      const snap = await queryProxyRuntime(targetId, false);
+      if (snap) setProxyRuntime(snap);
+    },
+    [client, localAndroid, session, snapshot.clientPaused],
+  );
+
   useEffect(() => {
     if (rpcContextRef.current !== configurationScope) {
       setNetworks([]);
       setRuntimes({});
       setInfo(undefined);
+      setProxyRuntime(undefined);
       setEditor(undefined);
       setRemoving(undefined);
       setExported(undefined);
@@ -145,6 +251,7 @@ export function App() {
       setNetworks([]);
       setRuntimes({});
       setInfo(undefined);
+      setProxyRuntime(undefined);
       return;
     }
     let alive = true;
@@ -169,7 +276,8 @@ export function App() {
           setNetworks(rows);
           setRuntimes(currentRuntimes);
           setLoadingError(false);
-          const nextId = all.includes(selectedRef.current) ? selectedRef.current : (all[0] ?? '');
+          const meshIds = rows.filter(item => !isProxyPlaneRow(item)).map(item => item.id);
+          const nextId = meshIds.includes(selectedRef.current) ? selectedRef.current : (meshIds[0] ?? '');
           if (nextId !== selectedRef.current) {
             selectedRef.current = nextId;
             setSelected(nextId);
@@ -180,6 +288,7 @@ export function App() {
           } else if (alive) {
             setInfo(undefined);
           }
+          void refreshProxyState(rows);
         } catch {
           if (alive) {
             setLoadingError(true);
@@ -195,7 +304,7 @@ export function App() {
       alive = false;
       clearTimeout(timer);
     };
-  }, [canManageConfigs, configurationScope, snapshot.connected, snapshot.revision, refreshKey, client]);
+  }, [canManageConfigs, configurationScope, snapshot.connected, snapshot.revision, refreshKey, client, refreshProxyState]);
 
   const refresh = () => setRefreshKey(key => key + 1);
 
@@ -211,7 +320,81 @@ export function App() {
     }
   };
 
-  const row = networks.find(item => item.id === selected);
+  const handleToggleMeshPlane = async () => {
+    const nextRunning = !meshEnabled;
+    if (nextRunning && controllableMesh.length === 0 && !snapshot.mode.config_server_url) {
+      setPage('networks');
+      notice(t('vpnNoNetwork'), 'info');
+      return;
+    }
+    await runMutation(async () => {
+      if (nextRunning) {
+        const keepProxyDisabled =
+          !localProxyConfig.enabled || (localAndroid && snapshot.clientPaused && !proxyPlaneRow?.running);
+        if (keepProxyDisabled && localProxyConfig.enabled) {
+          const disabledProxy = { ...localProxyConfig, enabled: false };
+          saveLocalProxyConfig(disabledProxy);
+          setLocalProxyConfig(disabledProxy);
+        }
+        if (localAndroid && snapshot.clientPaused) {
+          await session.startLocalClient();
+          return;
+        }
+        if (localAndroid && controllableMesh.length === 0 && snapshot.mode.config_server_url) {
+          // Proxy kept clientPaused=false while Mesh was previously stopped; re-sync the
+          // management web client so controller-assigned Mesh instances come back online.
+          await initWebClient(snapshot.mode.config_server_url, snapshot.mode.config_server_public_key).catch(() => {});
+        }
+        for (const item of controllableMesh) {
+          if (!item.running) {
+            await client.update_network_instance_state(item.id, false);
+          }
+        }
+        // Keep local proxy plane stopped if the user explicitly left Proxy disabled.
+        if (keepProxyDisabled && proxyPlaneRow) {
+          await client.update_network_instance_state(activeProxyInstanceId, true).catch(() => {});
+        }
+        if (localAndroid) {
+          await syncMobileVpnService().catch(() => {});
+          await session.refreshVpnState();
+        }
+      } else {
+        const keepProxyId = localProxyConfig.enabled && proxyPlaneRow?.running ? activeProxyInstanceId : undefined;
+        if (localAndroid && !keepProxyId) {
+          await session.stopLocalClient();
+          return;
+        }
+        for (const item of controllableMesh) {
+          if (item.running) {
+            await client.update_network_instance_state(item.id, true);
+          }
+        }
+        const hasManagedRunning = meshNetworks.some(item => item.running && Api.isManagedNetwork(item.meta));
+        if (hasManagedRunning) {
+          await stopLocalMeshInstances(keepProxyId).catch(() => {});
+        }
+        if (localAndroid) {
+          await syncMobileVpnService(keepProxyId ? { preferredInstanceId: keepProxyId } : {}).catch(() => {});
+          await session.refreshVpnState();
+        }
+      }
+    });
+  };
+
+  const handleLocalProxyConfigChange = async (nextConfig: LocalProxyConfig) => {
+    await runMutation(async () => {
+      await applyLocalProxyToCore(nextConfig, networks);
+    });
+  };
+
+  const handleToggleProxyPlane = async (forcedNext?: boolean) => {
+    const nextEnabled = forcedNext ?? !proxyEnabled;
+    await runMutation(async () => {
+      await applyLocalProxyToCore({ ...localProxyConfig, enabled: nextEnabled }, networks);
+    });
+  };
+
+  const row = meshNetworks.find(item => item.id === selected);
   const permission = row?.meta.config_permission ?? 3;
   const canEdit =
     !!row && !loadingError && !Api.isManagedNetwork(row.meta) && Api.ConfigFilePermission.isEditable(permission);
@@ -292,7 +475,7 @@ export function App() {
           <span className="brand-mark">
             <BrandMark size={24} />
           </span>
-          EasyTier
+          Vela
         </a>
         <span className="desktop-version">{snapshot.version}</span>
         <div className="client-topbar-actions">
@@ -302,13 +485,44 @@ export function App() {
         </div>
       </header>
 
-      <nav className="client-navigation" aria-label="EasyTier">
-        <Button icon="network" tone={page === 'networks' ? 'primary' : 'ghost'} onClick={() => setPage('networks')}>
-          {t('networks')}
-        </Button>
-        <Button icon="settings" tone={page === 'settings' ? 'primary' : 'ghost'} onClick={() => setPage('settings')}>
-          {t('settings')}
-        </Button>
+      <nav className="client-navigation" aria-label="Vela">
+        <div className="client-nav-tabs">
+          <Button icon="network" tone={page === 'networks' ? 'primary' : 'ghost'} onClick={() => setPage('networks')}>
+            {t('networks')}
+          </Button>
+          <Button icon="globe" tone={page === 'proxy' ? 'primary' : 'ghost'} onClick={() => setPage('proxy')}>
+            {t('proxy')}
+          </Button>
+          <Button icon="settings" tone={page === 'settings' ? 'primary' : 'ghost'} onClick={() => setPage('settings')}>
+            {t('settings')}
+          </Button>
+        </div>
+        <div className="plane-switches" role="group" aria-label="Vela">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={meshEnabled}
+            className={`plane-switch-btn ${meshEnabled ? 'active' : ''}`}
+            disabled={!canManageConfigs || busy || snapshot.busy || (localAndroid && retryDisconnect)}
+            onClick={() => void handleToggleMeshPlane()}
+          >
+            <span className="plane-switch-dot" aria-hidden="true" />
+            <span>{t('meshSwitch')}</span>
+            <span className="plane-switch-state">{t(meshEnabled ? 'switchOn' : 'switchOff')}</span>
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={proxyEnabled}
+            className={`plane-switch-btn ${proxyEnabled ? 'active' : ''}`}
+            disabled={!canManageConfigs || busy || snapshot.busy}
+            onClick={() => void handleToggleProxyPlane()}
+          >
+            <span className="plane-switch-dot" aria-hidden="true" />
+            <span>{t('proxySwitch')}</span>
+            <span className="plane-switch-state">{t(proxyEnabled ? 'switchOn' : 'switchOff')}</span>
+          </button>
+        </div>
       </nav>
 
       <main className="client-workspace">
@@ -326,29 +540,65 @@ export function App() {
 
         {page === 'settings' ? (
           <Suspense fallback={<div className="loading">{t('common:busy')}</div>}>
-            <SettingsPanel session={session} snapshot={snapshot} />
+            <SettingsPanel
+              session={session}
+              snapshot={snapshot}
+              localProxyConfig={localProxyConfig}
+              proxyBusy={busy || snapshot.busy}
+              onProxyConfigChange={handleLocalProxyConfigChange}
+              initialSection={settingsSection}
+            />
           </Suspense>
+        ) : page === 'proxy' ? (
+          <>
+            <div className="page-heading page-heading-inline">
+              <h1>{t('proxy')}</h1>
+              <div className="actions">
+                <Button
+                  icon="refresh"
+                  tone="ghost"
+                  aria-label={t('refresh')}
+                  busy={busy || snapshot.busy}
+                  onClick={refresh}
+                />
+              </div>
+            </div>
+            <ProxyWorkspace
+              instanceId={activeProxyInstanceId}
+              config={localProxyConfig}
+              runtime={proxyRuntime}
+              busy={busy || snapshot.busy}
+              onConfigChange={handleLocalProxyConfigChange}
+              onRefreshRuntime={includeConnections => refreshProxyState(networks, includeConnections)}
+            />
+          </>
         ) : (
           <>
-            <div className="page-heading">
-              <h1>{t('networks')}</h1>
+            <div className="page-heading page-heading-networks">
+              <div className="page-heading-title-row">
+                <h1>{t('networks')}</h1>
+                <Button
+                  icon="refresh"
+                  tone="ghost"
+                  aria-label={t('refresh')}
+                  busy={busy || snapshot.busy}
+                  onClick={refresh}
+                />
+              </div>
               <div className="actions">
-                {localAndroid && (
+                {localAndroid && retryDisconnect && (
                   <Button
-                    icon={disconnectVpn ? 'pause' : 'play'}
-                    busy={snapshot.busy}
-                    onClick={() =>
-                      void (disconnectVpn ? session.stopLocalClient() : session.startLocalClient()).catch(() => {})
-                    }
+                    icon="pause"
+                    tone="danger"
+                    busy={busy || snapshot.busy}
+                    onClick={() => void session.stopLocalClient().catch(() => {})}
                   >
-                    {t(retryDisconnect ? 'retryStopClient' : disconnectVpn ? 'stopClient' : 'startClient')}
+                    {t('retryStopClient')}
                   </Button>
                 )}
-                <Button icon="refresh" busy={busy || snapshot.busy} onClick={refresh}>
-                  {t('refresh')}
-                </Button>
                 <Button
                   icon="download"
+                  tone="ghost"
                   disabled={!canManageConfigs || busy || snapshot.busy}
                   onClick={() => {
                     setImporting(true);
@@ -359,6 +609,7 @@ export function App() {
                 </Button>
                 <Button
                   icon="plus"
+                  tone="primary"
                   disabled={!canManageConfigs || busy || snapshot.busy}
                   onClick={() => void openEditor()}
                 >
@@ -393,12 +644,12 @@ export function App() {
                 />
               </Panel>
             ) : (
-              <div className="client-network-layout">
+              <div className={`client-network-layout ${meshNetworks.length === 0 ? 'empty-only' : ''}`}>
                 <Panel className="network-list-panel">
                   {loadingError && <Alert tone="error">{t('refreshError')}</Alert>}
-                  {networks.length ? (
+                  {meshNetworks.length ? (
                     <div className="client-network-list">
-                      {networks.map(item => (
+                      {meshNetworks.map(item => (
                         <button
                           type="button"
                           className={`client-network-item ${selected === item.id ? 'selected' : ''}`}
@@ -425,6 +676,7 @@ export function App() {
                     <Empty title={t('noNetworks')} />
                   )}
                 </Panel>
+                {meshNetworks.length > 0 && (
                 <Panel
                   title={row?.meta.network_name ?? t('noSelection')}
                   action={
@@ -433,22 +685,52 @@ export function App() {
                         {canControl && (
                           <Button
                             icon={row.running ? 'pause' : 'play'}
-                            disabled={
-                              !snapshot.connected ||
-                              (localAndroid && snapshot.clientPaused) ||
-                              loadingError ||
-                              busy ||
-                              snapshot.busy
+                            tone={row.running ? 'ghost' : 'primary'}
+                            disabled={!snapshot.connected || loadingError || busy || snapshot.busy || (localAndroid && snapshot.clientPaused)}
+                            onClick={() =>
+                              void runMutation(async () => {
+                                if (!row.running) {
+                                  if (localAndroid && snapshot.clientPaused) {
+                                    if (localProxyConfig.enabled && !proxyPlaneRow?.running) {
+                                      const disabledProxy = { ...localProxyConfig, enabled: false };
+                                      saveLocalProxyConfig(disabledProxy);
+                                      setLocalProxyConfig(disabledProxy);
+                                    }
+                                    await session.ensureLocalClientResumed();
+                                  }
+                                  await client.update_network_instance_state(row.id, false);
+                                  if (localAndroid) {
+                                    await syncMobileVpnService().catch(() => {});
+                                    await session.refreshVpnState();
+                                  }
+                                } else {
+                                  await client.update_network_instance_state(row.id, true);
+                                  if (localAndroid) {
+                                    const hasOtherRunning = networks.some(item => item.id !== row.id && item.running);
+                                    if (!hasOtherRunning) {
+                                      await session.stopLocalClient();
+                                    } else {
+                                      const keepProxyId =
+                                        localProxyConfig.enabled && proxyPlaneRow?.running
+                                          ? activeProxyInstanceId
+                                          : undefined;
+                                      await syncMobileVpnService(
+                                        keepProxyId ? { preferredInstanceId: keepProxyId } : {},
+                                      ).catch(() => {});
+                                      await session.refreshVpnState();
+                                    }
+                                  }
+                                }
+                              })
                             }
-                            onClick={() => void runMutation(() => client.update_network_instance_state(row.id, row.running))}
                           >
                             {t(row.running ? 'stop' : 'start')}
                           </Button>
                         )}
-                        <Button icon="edit" disabled={!canEdit || busy} onClick={() => void openEditor(row.id)}>
+                        <Button icon="edit" tone="ghost" disabled={!canEdit || busy} onClick={() => void openEditor(row.id)}>
                           {t('editNetwork')}
                         </Button>
-                        <Button icon="download" disabled={busy || loadingError} onClick={() => void handleExport()}>
+                        <Button icon="download" tone="ghost" disabled={busy || loadingError} onClick={() => void handleExport()}>
                           {t('export')}
                         </Button>
                         <Button
@@ -475,6 +757,7 @@ export function App() {
                     <Empty title={t('noSelection')} />
                   )}
                 </Panel>
+                )}
               </div>
             )}
           </>
@@ -622,7 +905,17 @@ export function App() {
               busy={busy}
               onClick={() =>
                 void runMutation(async () => {
-                  if (removing) await client.delete_network(removing);
+                  if (removing) {
+                    const wasRunning = networks.find(item => item.id === removing)?.running;
+                    const hasOtherRunning = networks.some(item => item.id !== removing && item.running);
+                    await client.delete_network(removing);
+                    if (localAndroid && wasRunning && !hasOtherRunning && !snapshot.clientPaused) {
+                      await session.stopLocalClient();
+                    } else if (localAndroid && wasRunning) {
+                      await syncMobileVpnService().catch(() => {});
+                      await session.refreshVpnState();
+                    }
+                  }
                   setRemoving(undefined);
                   notice(t('deleted'));
                 })
@@ -635,6 +928,32 @@ export function App() {
       >
         <p>{t('confirmDelete')}</p>
       </Dialog>
+      <nav className="mobile-bottom-dock" aria-label="Vela Mobile">
+        <button
+          type="button"
+          className={`mobile-dock-btn ${page === 'networks' ? 'active' : ''}`}
+          onClick={() => setPage('networks')}
+        >
+          <Icon name="network" size={18} />
+          <span>{t('networks')}</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-dock-btn ${page === 'proxy' ? 'active' : ''}`}
+          onClick={() => setPage('proxy')}
+        >
+          <Icon name="globe" size={18} />
+          <span>{t('proxy')}</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-dock-btn ${page === 'settings' ? 'active' : ''}`}
+          onClick={() => setPage('settings')}
+        >
+          <Icon name="settings" size={18} />
+          <span>{t('settings')}</span>
+        </button>
+      </nav>
     </div>
   );
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::Semaphore;
 
 use crate::model::OutboundEndpointSpec;
 use crate::policy_router::{EndpointRuntimeSnapshot, PolicyRouter};
@@ -27,10 +28,16 @@ pub trait EndpointProber: Send + Sync + 'static {
     ) -> ProbeResult;
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const DEFAULT_MAX_CONCURRENT_PROBES: usize = 12;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const DEFAULT_MAX_CONCURRENT_PROBES: usize = 24;
+
 pub struct ProbeScheduler {
     router: Arc<PolicyRouter>,
     prober: Arc<dyn EndpointProber>,
     timeout: Duration,
+    max_concurrency: usize,
 }
 
 impl ProbeScheduler {
@@ -38,7 +45,8 @@ impl ProbeScheduler {
         Self {
             router,
             prober,
-            timeout: Duration::from_secs(5),
+            timeout: Duration::from_secs(3),
+            max_concurrency: DEFAULT_MAX_CONCURRENT_PROBES,
         }
     }
 
@@ -47,7 +55,12 @@ impl ProbeScheduler {
         self
     }
 
-    /// Execute an immediate concurrent probe pass for all matching endpoints and update `PolicyRouter`.
+    pub fn with_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    /// Execute an immediate bounded-concurrency probe pass for all matching endpoints and update `PolicyRouter`.
     pub async fn probe_now(
         &self,
         group_filter: Option<&str>,
@@ -67,12 +80,17 @@ impl ProbeScheduler {
             .filter(|ep| endpoint_filter.is_none_or(|id| ep.id == id))
             .collect();
 
+        let sem = Arc::new(Semaphore::new(self.max_concurrency));
         let mut tasks = FuturesUnordered::new();
         for ep in targets {
             let prober = self.prober.clone();
             let url = probe_url.clone();
             let timeout = self.timeout;
-            tasks.push(async move { prober.probe(&ep, &url, timeout).await });
+            let sem = sem.clone();
+            tasks.push(async move {
+                let _permit = sem.acquire_owned().await;
+                prober.probe(&ep, &url, timeout).await
+            });
         }
 
         while let Some(res) = tasks.next().await {

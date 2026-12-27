@@ -112,7 +112,17 @@ impl ListenerRuntimeConfig {
     }
 
     pub(crate) fn request(&self, self_id: uuid::Uuid) -> ListenerPlanRequest {
-        ListenerPlanRequest::new(self_id, self.urls.clone(), self.enable_ipv6)
+        // Standalone pure-L3 REALITY exit listeners (`reality://...?mode=l3`) are owned
+        // directly by `ProxyPlaneRuntime::NativeL3ExitServer`, not by mesh `PeerManager`.
+        let urls = self
+            .urls
+            .iter()
+            .filter(|u| {
+                !(u.scheme() == "reality" && u.query_pairs().any(|(k, v)| k == "mode" && v == "l3"))
+            })
+            .cloned()
+            .collect();
+        ListenerPlanRequest::new(self_id, urls, self.enable_ipv6)
     }
 }
 

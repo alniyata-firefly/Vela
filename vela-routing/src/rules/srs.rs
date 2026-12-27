@@ -325,7 +325,8 @@ fn decode_succinct_domains(
                 let mut rev = buf.clone();
                 rev.reverse();
                 if let Ok(s) = std::str::from_utf8(&rev) {
-                    out.domain_suffixes.push(normalize_domain(s.trim_start_matches('.')));
+                    out.domain_suffixes
+                        .push(normalize_domain(s.trim_start_matches('.')));
                 }
                 continue;
             }
@@ -411,7 +412,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u8(&mut self) -> anyhow::Result<u8> {
-        let b = *self.buf.get(self.pos).context("unexpected EOF reading u8")?;
+        let b = *self
+            .buf
+            .get(self.pos)
+            .context("unexpected EOF reading u8")?;
         self.pos += 1;
         Ok(b)
     }
@@ -541,7 +545,10 @@ mod tests {
 
         let parsed = parse_srs_binary(&srs).unwrap();
         assert_eq!(parsed.domain_suffixes, vec!["github.com"]);
-        assert_eq!(parsed.ip_cidrs, vec!["1.1.1.0/24".parse::<IpCidr>().unwrap()]);
+        assert_eq!(
+            parsed.ip_cidrs,
+            vec!["1.1.1.0/24".parse::<IpCidr>().unwrap()]
+        );
         assert_eq!(parsed.ports, vec![443]);
     }
 }

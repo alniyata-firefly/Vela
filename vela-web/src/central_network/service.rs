@@ -29,7 +29,7 @@ use super::model::{
 pub use super::temporary_peers::TemporaryPeerInfo;
 use crate::{
     client_manager::{ClientManager, session::Session},
-    db::{CentralIntentError, Db, ExternalProxyProviderRecord, UserIdInDb},
+    db::{CentralIntentError, Db, ExternalProxyProviderRecord, ProxyExitRecord, UserIdInDb},
 };
 
 const TEMPORARY_MEMBER_DEFAULT_TTL_SECONDS: u32 = 7 * 24 * 3600;
@@ -132,6 +132,8 @@ pub struct ProxyExitUpdateReq {
     pub disable_inner_encryption_on_tls: Option<bool>,
     #[serde(default)]
     pub rotate_reality_keys: bool,
+    pub restrict_to_allowed_members: Option<bool>,
+    pub allowed_member_device_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -145,6 +147,8 @@ pub struct ProxyExitView {
     pub reality_listen_port: u16,
     pub parallel_lanes: u32,
     pub disable_inner_encryption_on_tls: bool,
+    pub restrict_to_allowed_members: bool,
+    pub allowed_member_device_ids: Vec<String>,
 }
 
 impl From<&ProxyExitSpec> for ProxyExitView {
@@ -159,6 +163,8 @@ impl From<&ProxyExitSpec> for ProxyExitView {
             reality_listen_port: spec.reality_listen_port,
             parallel_lanes: spec.parallel_lanes,
             disable_inner_encryption_on_tls: spec.disable_inner_encryption_on_tls,
+            restrict_to_allowed_members: spec.restrict_to_allowed_members,
+            allowed_member_device_ids: spec.allowed_member_device_ids.clone(),
         }
     }
 }
@@ -329,6 +335,22 @@ pub struct ProxyGroupRuntimeDto {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProxyConnectionSummaryDto {
+    pub id: String,
+    pub protocol: String,
+    pub src_addr: String,
+    pub dst_host: String,
+    pub dst_ip: String,
+    pub dst_port: u32,
+    pub matched_rule: String,
+    pub outbound_id: String,
+    pub outbound_kind: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub started_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProxyRuntimeView {
     pub enabled: bool,
     pub mode: String,
@@ -336,6 +358,8 @@ pub struct ProxyRuntimeView {
     pub proxy_compat_supported: bool,
     pub groups: Vec<ProxyGroupRuntimeDto>,
     pub endpoints: Vec<ProxyEndpointRuntimeDto>,
+    #[serde(default)]
+    pub connections: Vec<ProxyConnectionSummaryDto>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -352,6 +376,55 @@ pub struct TriggerProxyProbeReq {
     pub group_name: Option<String>,
     pub endpoint_id: Option<String>,
     pub device_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StandaloneProxyExitView {
+    pub device_id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub virtual_ipv4: String,
+    pub online: bool,
+    pub enabled: bool,
+    pub proxy_exit: ProxyExitView,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct UpsertProxyExitReq {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub proxy_exit: ProxyExitUpdateReq,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct UpdateProxyExitReq {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub proxy_exit: Option<ProxyExitUpdateReq>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProxyClientDeviceView {
+    pub device_id: String,
+    pub label: String,
+    pub hostname: String,
+    pub alias: String,
+    pub device_os: String,
+    pub online: bool,
+    pub is_proxy_exit: bool,
+    pub proxy_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_ipv4: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SetProxyClientReq {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -487,6 +560,9 @@ impl CentralNetworkService {
             r#"
             SELECT user_id FROM networks
             UNION SELECT user_id FROM devices
+            UNION SELECT user_id FROM proxy_plane_configs
+            UNION SELECT user_id FROM proxy_exits
+            UNION SELECT user_id FROM proxy_clients
             UNION SELECT user_id FROM managed_config_revisions
                 WHERE config_revision LIKE 'central:%'
             "#,
@@ -1016,6 +1092,16 @@ impl CentralNetworkService {
                     spec.reality_public_key.clear();
                     spec.reality_short_id.clear();
                 }
+                if let Some(restrict) = patch.restrict_to_allowed_members {
+                    spec.restrict_to_allowed_members = restrict;
+                }
+                if let Some(allowed) = patch.allowed_member_device_ids {
+                    spec.allowed_member_device_ids = allowed
+                        .into_iter()
+                        .map(|id| id.trim().to_owned())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                }
             }
             spec.ensure_generated_keys();
             intent.members[position].proxy_exit = Some(spec);
@@ -1026,7 +1112,6 @@ impl CentralNetworkService {
             }
         }
         self.persist(intent).await?;
-        let _ = self.push_effective_proxy_policy(user_id, network_id).await;
         self.member_info(user_id, network_id, device_id).await
     }
 
@@ -1709,10 +1794,14 @@ impl CentralNetworkService {
             r#"
             SELECT machine_id FROM devices WHERE user_id = ?
             UNION SELECT device_id FROM network_members WHERE user_id = ?
+            UNION SELECT device_id FROM proxy_exits WHERE user_id = ?
+            UNION SELECT device_id FROM proxy_clients WHERE user_id = ?
             UNION SELECT device_id FROM managed_config_revisions
                 WHERE user_id = ? AND config_revision LIKE 'central:%'
             "#,
         )
+        .bind(user_id)
+        .bind(user_id)
         .bind(user_id)
         .bind(user_id)
         .bind(user_id)
@@ -1748,6 +1837,35 @@ impl CentralNetworkService {
             }
             intents.push(intent);
         }
+
+        // Compile standalone tenant-level proxy plane (decoupled from all user mesh networks).
+        let proxy_exits = self.db.list_proxy_exits(user_id).await?;
+        let proxy_clients = self.db.list_proxy_clients(user_id).await?;
+        if proxy_exits.iter().any(|e| e.enabled) || proxy_clients.iter().any(|c| c.enabled) {
+            let plane = self
+                .db
+                .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+                .await?;
+            let compiled_proxy = super::compiler::compile_standalone_proxy_plane(
+                &plane,
+                &proxy_exits,
+                &proxy_clients,
+            )
+            .map_err(|error| CentralNetworkServiceError::Invalid(error.to_string()))?;
+            for member in compiled_proxy.members {
+                let device_id = Uuid::parse_str(&member.device_id)
+                    .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
+                configs_by_device.entry(device_id).or_default().push(
+                    crate::webhook::ManagedNetworkConfig {
+                        instance_id: plane.plane_instance_id.to_string(),
+                        network_config: serde_json::to_value(member.network_config).map_err(
+                            |error| CentralNetworkServiceError::Database(error.to_string()),
+                        )?,
+                    },
+                );
+            }
+        }
+
         if let Some(instances) = &self.network_instances {
             let gateway_ids = intents
                 .iter()
@@ -1807,29 +1925,23 @@ impl CentralNetworkService {
         Ok(())
     }
 
-    /// Build the effective `ProxyPolicyBundle` merging saved user policy, live `ProxyExit` members,
-    /// and cached external provider endpoints.
+    /// Build the effective tenant-level `ProxyPolicyBundle` merging saved policy, standalone
+    /// native `proxy_exits`, and cached external provider endpoints (requires ZERO mesh networks).
     pub async fn get_proxy_policy(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
     ) -> Result<ProxyPolicyView, CentralNetworkServiceError> {
-        let intent = self.load(user_id, network_id).await?;
-        let (mut bundle, _) = self
+        let mut plane = self
             .db
-            .load_network_proxy_policy(user_id, network_id)
-            .await?
-            .unwrap_or_else(|| (default_network_proxy_policy(), String::new()));
-
-        let providers = self
-            .db
-            .list_external_proxy_providers(user_id, network_id)
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
             .await?;
+        let exits = self.db.list_proxy_exits(user_id).await?;
+        let providers = self.db.list_proxy_providers(user_id).await?;
 
-        merge_dynamic_endpoints(&intent, &providers, &mut bundle);
-        let revision_sha256 = bundle.revision_sha256();
+        merge_dynamic_endpoints(&exits, &providers, &mut plane.policy);
+        let revision_sha256 = plane.policy.revision_sha256();
         Ok(ProxyPolicyView {
-            policy: bundle,
+            policy: plane.policy,
             revision_sha256,
             proxy_compat_enabled: cfg!(feature = "proxy-compat"),
         })
@@ -1838,23 +1950,16 @@ impl CentralNetworkService {
     pub async fn update_proxy_policy(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         mut policy: ProxyPolicyBundle,
     ) -> Result<ProxyPolicyView, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
-        let intent = self.load(user_id, network_id).await?;
-        let providers = self
-            .db
-            .list_external_proxy_providers(user_id, network_id)
-            .await?;
-        merge_dynamic_endpoints(&intent, &providers, &mut policy);
-        let revision_sha256 = self
-            .db
-            .save_network_proxy_policy(user_id, network_id, &policy)
-            .await?;
+        let exits = self.db.list_proxy_exits(user_id).await?;
+        let providers = self.db.list_proxy_providers(user_id).await?;
+        merge_dynamic_endpoints(&exits, &providers, &mut policy);
+        let revision_sha256 = self.db.save_proxy_plane_policy(user_id, &policy).await?;
         drop(_mutation);
 
-        let _ = self.push_effective_proxy_policy(user_id, network_id).await;
+        let _ = self.push_effective_proxy_policy(user_id).await;
         Ok(ProxyPolicyView {
             policy,
             revision_sha256,
@@ -1862,13 +1967,275 @@ impl CentralNetworkService {
         })
     }
 
+    pub async fn list_proxy_exits(
+        &self,
+        user_id: UserIdInDb,
+    ) -> Result<Vec<StandaloneProxyExitView>, CentralNetworkServiceError> {
+        let exits = self.db.list_proxy_exits(user_id).await?;
+        let devices = self.db.list_devices(user_id).await?;
+        let dev_map: BTreeMap<String, _> = devices
+            .into_iter()
+            .map(|d| (d.machine_id.clone(), d))
+            .collect();
+        let online: BTreeSet<String> = self
+            .client_manager
+            .list_sessions_by_user_id(user_id)
+            .await
+            .into_iter()
+            .map(|t| t.machine_id.to_string())
+            .collect();
+
+        Ok(exits
+            .into_iter()
+            .map(|e| {
+                let dev = dev_map.get(&e.device_id);
+                StandaloneProxyExitView {
+                    online: online.contains(&e.device_id),
+                    hostname: dev.map(|d| d.hostname.clone()).filter(|s| !s.is_empty()),
+                    alias: dev.map(|d| d.alias.clone()).filter(|s| !s.is_empty()),
+                    proxy_exit: ProxyExitView::from(&e.spec),
+                    device_id: e.device_id,
+                    name: e.name,
+                    virtual_ipv4: e.virtual_ipv4,
+                    enabled: e.enabled,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn upsert_proxy_exit(
+        &self,
+        user_id: UserIdInDb,
+        req: UpsertProxyExitReq,
+    ) -> Result<StandaloneProxyExitView, CentralNetworkServiceError> {
+        let device_uuid = Uuid::parse_str(req.device_id.trim())
+            .map_err(|_| CentralNetworkServiceError::Invalid("invalid device_id UUID".into()))?;
+        let device_id = device_uuid.to_string();
+        let devices = self.db.list_devices(user_id).await?;
+        let dev = devices
+            .into_iter()
+            .find(|d| d.machine_id == device_id)
+            .ok_or_else(|| CentralNetworkServiceError::NotFound(format!("device {device_id}")))?;
+
+        let _mutation = self.mutation_lock.lock().await;
+        let _ = self
+            .db
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+            .await?;
+        let existing = self.db.get_proxy_exit(user_id, &device_id).await?;
+        let virtual_ipv4 = match &existing {
+            Some(e) => e.virtual_ipv4.clone(),
+            None => self.db.allocate_proxy_exit_ipv4(user_id).await?,
+        };
+        let mut spec = existing
+            .as_ref()
+            .map(|e| e.spec.clone())
+            .unwrap_or_default();
+        apply_proxy_exit_patch(&mut spec, req.proxy_exit);
+        spec.ensure_generated_keys();
+
+        let fallback_name = if !dev.alias.trim().is_empty() {
+            dev.alias.clone()
+        } else if !dev.hostname.trim().is_empty() {
+            dev.hostname.clone()
+        } else {
+            format!("exit-{}", &device_id[..8])
+        };
+        let name = req
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .unwrap_or(fallback_name);
+        let enabled = req
+            .enabled
+            .or_else(|| existing.as_ref().map(|e| e.enabled))
+            .unwrap_or(true);
+
+        let record = ProxyExitRecord {
+            device_id: device_id.clone(),
+            name: name.clone(),
+            region: spec.region.clone(),
+            virtual_ipv4: virtual_ipv4.clone(),
+            spec: spec.clone(),
+            enabled,
+        };
+        self.db.upsert_proxy_exit(user_id, &record).await?;
+        self.publish_user(user_id).await;
+        drop(_mutation);
+
+        let _ = self.push_effective_proxy_policy(user_id).await;
+        let online = self
+            .authorized_member_session(user_id, &device_uuid)
+            .await
+            .is_some();
+        Ok(StandaloneProxyExitView {
+            device_id,
+            name,
+            hostname: (!dev.hostname.is_empty()).then_some(dev.hostname),
+            alias: (!dev.alias.is_empty()).then_some(dev.alias),
+            virtual_ipv4,
+            online,
+            enabled,
+            proxy_exit: ProxyExitView::from(&spec),
+        })
+    }
+
+    pub async fn update_proxy_exit(
+        &self,
+        user_id: UserIdInDb,
+        device_id: Uuid,
+        req: UpdateProxyExitReq,
+    ) -> Result<StandaloneProxyExitView, CentralNetworkServiceError> {
+        let device_str = device_id.to_string();
+        let existing = self
+            .db
+            .get_proxy_exit(user_id, &device_str)
+            .await?
+            .ok_or_else(|| {
+                CentralNetworkServiceError::NotFound(format!("proxy_exit {device_str}"))
+            })?;
+        self.upsert_proxy_exit(
+            user_id,
+            UpsertProxyExitReq {
+                device_id: device_str,
+                name: req.name.or(Some(existing.name)),
+                enabled: req.enabled.or(Some(existing.enabled)),
+                proxy_exit: req.proxy_exit.unwrap_or_default(),
+            },
+        )
+        .await
+    }
+
+    pub async fn delete_proxy_exit(
+        &self,
+        user_id: UserIdInDb,
+        device_id: Uuid,
+    ) -> Result<(), CentralNetworkServiceError> {
+        let _mutation = self.mutation_lock.lock().await;
+        if !self
+            .db
+            .delete_proxy_exit(user_id, &device_id.to_string())
+            .await?
+        {
+            return Err(CentralNetworkServiceError::NotFound(device_id.to_string()));
+        }
+        self.publish_user(user_id).await;
+        drop(_mutation);
+
+        let _ = self.push_effective_proxy_policy(user_id).await;
+        Ok(())
+    }
+
+    pub async fn list_proxy_clients(
+        &self,
+        user_id: UserIdInDb,
+    ) -> Result<Vec<ProxyClientDeviceView>, CentralNetworkServiceError> {
+        let devices = self.db.list_devices(user_id).await?;
+        let exits: BTreeSet<String> = self
+            .db
+            .list_proxy_exits(user_id)
+            .await?
+            .into_iter()
+            .map(|e| e.device_id)
+            .collect();
+        let clients: BTreeMap<String, _> = self
+            .db
+            .list_proxy_clients(user_id)
+            .await?
+            .into_iter()
+            .map(|c| (c.device_id.clone(), c))
+            .collect();
+        let online: BTreeSet<String> = self
+            .client_manager
+            .list_sessions_by_user_id(user_id)
+            .await
+            .into_iter()
+            .map(|t| t.machine_id.to_string())
+            .collect();
+
+        Ok(devices
+            .into_iter()
+            .map(|dev| {
+                let is_exit = exits.contains(&dev.machine_id);
+                let client = clients.get(&dev.machine_id);
+                let label = if !dev.alias.trim().is_empty() {
+                    dev.alias.clone()
+                } else if !dev.hostname.trim().is_empty() {
+                    dev.hostname.clone()
+                } else {
+                    dev.machine_id.clone()
+                };
+                ProxyClientDeviceView {
+                    online: online.contains(&dev.machine_id),
+                    is_proxy_exit: is_exit,
+                    proxy_enabled: !is_exit && client.is_some_and(|c| c.enabled),
+                    virtual_ipv4: client.map(|c| c.virtual_ipv4.clone()),
+                    device_id: dev.machine_id,
+                    label,
+                    hostname: dev.hostname,
+                    alias: dev.alias,
+                    device_os: dev.device_os,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn set_proxy_client_enabled(
+        &self,
+        user_id: UserIdInDb,
+        device_id: Uuid,
+        enabled: bool,
+    ) -> Result<ProxyClientDeviceView, CentralNetworkServiceError> {
+        let device_str = device_id.to_string();
+        let devices = self.db.list_devices(user_id).await?;
+        if !devices.iter().any(|d| d.machine_id == device_str) {
+            return Err(CentralNetworkServiceError::NotFound(format!(
+                "device {device_str}"
+            )));
+        }
+        if enabled
+            && self
+                .db
+                .get_proxy_exit(user_id, &device_str)
+                .await?
+                .is_some()
+        {
+            return Err(CentralNetworkServiceError::Conflict(
+                "device is currently configured as a proxy exit; remove exit role first".into(),
+            ));
+        }
+
+        let _mutation = self.mutation_lock.lock().await;
+        let _ = self
+            .db
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+            .await?;
+        let _ = self
+            .db
+            .set_proxy_client_enabled(user_id, &device_str, enabled)
+            .await?;
+        self.publish_user(user_id).await;
+        drop(_mutation);
+
+        let _ = self.push_effective_proxy_policy(user_id).await;
+        self.list_proxy_clients(user_id)
+            .await?
+            .into_iter()
+            .find(|c| c.device_id == device_str)
+            .ok_or_else(|| CentralNetworkServiceError::NotFound(device_str))
+    }
+
     pub async fn push_effective_proxy_policy(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
     ) -> Result<usize, CentralNetworkServiceError> {
-        let view = self.get_proxy_policy(user_id, network_id).await?;
-        let intent = self.load(user_id, network_id).await?;
+        let plane = self
+            .db
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+            .await?;
+        let view = self.get_proxy_policy(user_id).await?;
+        let clients = self.db.list_proxy_clients(user_id).await?;
         let full_payload = serde_json::to_vec(&view.policy)
             .map_err(|e| CentralNetworkServiceError::Invalid(e.to_string()))?;
         let mut native_only_bundle = view.policy.clone();
@@ -1880,11 +2247,8 @@ impl CentralNetworkService {
             .map_err(|e| CentralNetworkServiceError::Invalid(e.to_string()))?;
 
         let mut pushed = 0usize;
-        for member in &intent.members {
-            if member.role == MemberRole::ProxyExit {
-                continue;
-            }
-            let Ok(device_id) = Uuid::parse_str(&member.device_id) else {
+        for client_rec in clients.into_iter().filter(|c| c.enabled) {
+            let Ok(device_id) = Uuid::parse_str(&client_rec.device_id) else {
                 continue;
             };
             let Some(session) = self.authorized_member_session(user_id, &device_id).await else {
@@ -1901,7 +2265,7 @@ impl CentralNetworkService {
             };
             let client = session.scoped_proxy_policy_client();
             let req = vela::proto::api::manage::SyncProxyPolicyRequest {
-                inst_id: Some(network_id.into()),
+                inst_id: Some(plane.plane_instance_id.into()),
                 policy_revision_sha256: rev.clone(),
                 policy_bundle_json: payload.clone(),
                 rule_sets: Vec::new(),
@@ -1921,21 +2285,22 @@ impl CentralNetworkService {
     pub async fn query_proxy_runtime(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         device_id: Option<Uuid>,
     ) -> Result<ProxyRuntimeView, CentralNetworkServiceError> {
-        let view = self.get_proxy_policy(user_id, network_id).await?;
-        let intent = self.load(user_id, network_id).await?;
+        let plane = self
+            .db
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+            .await?;
+        let view = self.get_proxy_policy(user_id).await?;
+        let clients = self.db.list_proxy_clients(user_id).await?;
 
-        // Query specified member or first online supporting member for live RTT & group selections.
         let candidate_devices: Vec<Uuid> = if let Some(dev) = device_id {
             vec![dev]
         } else {
-            intent
-                .members
-                .iter()
-                .filter(|m| m.role != MemberRole::ProxyExit)
-                .filter_map(|m| Uuid::parse_str(&m.device_id).ok())
+            clients
+                .into_iter()
+                .filter(|c| c.enabled)
+                .filter_map(|c| Uuid::parse_str(&c.device_id).ok())
                 .collect()
         };
         for dev in candidate_devices {
@@ -1945,8 +2310,8 @@ impl CentralNetworkService {
                 }
                 let client = session.scoped_proxy_policy_client();
                 let req = vela::proto::api::manage::QueryProxyRuntimeRequest {
-                    inst_id: Some(network_id.into()),
-                    include_connections: false,
+                    inst_id: Some(plane.plane_instance_id.into()),
+                    include_connections: true,
                 };
                 let ctrl = BaseController {
                     timeout_ms: 5_000,
@@ -1982,6 +2347,24 @@ impl CentralNetworkService {
                                 rtt_ms: e.rtt_ms,
                                 tx_bytes: e.tx_bytes,
                                 rx_bytes: e.rx_bytes,
+                            })
+                            .collect(),
+                        connections: resp
+                            .connections
+                            .into_iter()
+                            .map(|c| ProxyConnectionSummaryDto {
+                                id: c.id,
+                                protocol: c.protocol,
+                                src_addr: c.src_addr,
+                                dst_host: c.dst_host,
+                                dst_ip: c.dst_ip,
+                                dst_port: c.dst_port,
+                                matched_rule: c.matched_rule,
+                                outbound_id: c.outbound_id,
+                                outbound_kind: c.outbound_kind,
+                                tx_bytes: c.tx_bytes,
+                                rx_bytes: c.rx_bytes,
+                                started_unix_ms: c.started_unix_ms,
                             })
                             .collect(),
                     });
@@ -2024,25 +2407,28 @@ impl CentralNetworkService {
                     rx_bytes: e.rx_bytes,
                 })
                 .collect(),
+            connections: Vec::new(),
         })
     }
 
     pub async fn select_proxy_group_target(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         group_name: &str,
         request: SelectProxyGroupReq,
     ) -> Result<String, CentralNetworkServiceError> {
-        let intent = self.load(user_id, network_id).await?;
+        let plane = self
+            .db
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+            .await?;
+        let clients = self.db.list_proxy_clients(user_id).await?;
         let targets: Vec<Uuid> = if let Some(dev) = request.device_id {
             vec![dev]
         } else {
-            intent
-                .members
-                .iter()
-                .filter(|m| m.role != MemberRole::ProxyExit)
-                .filter_map(|m| Uuid::parse_str(&m.device_id).ok())
+            clients
+                .into_iter()
+                .filter(|c| c.enabled)
+                .filter_map(|c| Uuid::parse_str(&c.device_id).ok())
                 .collect()
         };
         for dev in targets {
@@ -2052,7 +2438,7 @@ impl CentralNetworkService {
                 }
                 let client = session.scoped_proxy_policy_client();
                 let req = vela::proto::api::manage::SelectProxyGroupTargetRequest {
-                    inst_id: Some(network_id.into()),
+                    inst_id: Some(plane.plane_instance_id.into()),
                     group_name: group_name.to_owned(),
                     target_id: request.target_id.clone(),
                     mode_override: request.mode_override.clone(),
@@ -2064,8 +2450,7 @@ impl CentralNetworkService {
                 let _ = client.select_proxy_group_target(ctrl, req).await;
             }
         }
-        // Also persist default_target / mode on controller policy so future reconnecting devices match.
-        let mut view = self.get_proxy_policy(user_id, network_id).await?;
+        let mut view = self.get_proxy_policy(user_id).await?;
         if let Some(group) = view.policy.groups.iter_mut().find(|g| g.name == group_name) {
             group.default_target = Some(request.target_id.clone());
         }
@@ -2074,28 +2459,27 @@ impl CentralNetworkService {
                 view.policy.mode = mode;
             }
         }
-        let _ = self
-            .db
-            .save_network_proxy_policy(user_id, network_id, &view.policy)
-            .await;
+        let _ = self.db.save_proxy_plane_policy(user_id, &view.policy).await;
         Ok(request.target_id)
     }
 
     pub async fn trigger_proxy_probe(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         request: TriggerProxyProbeReq,
     ) -> Result<Vec<ProxyEndpointRuntimeDto>, CentralNetworkServiceError> {
-        let intent = self.load(user_id, network_id).await?;
+        let plane = self
+            .db
+            .load_or_init_proxy_plane(user_id, default_network_proxy_policy)
+            .await?;
+        let clients = self.db.list_proxy_clients(user_id).await?;
         let targets: Vec<Uuid> = if let Some(dev) = request.device_id {
             vec![dev]
         } else {
-            intent
-                .members
-                .iter()
-                .filter(|m| m.role != MemberRole::ProxyExit)
-                .filter_map(|m| Uuid::parse_str(&m.device_id).ok())
+            clients
+                .into_iter()
+                .filter(|c| c.enabled)
+                .filter_map(|c| Uuid::parse_str(&c.device_id).ok())
                 .collect()
         };
         for dev in targets {
@@ -2105,7 +2489,7 @@ impl CentralNetworkService {
                 }
                 let client = session.scoped_proxy_policy_client();
                 let req = vela::proto::api::manage::TriggerProxyProbeRequest {
-                    inst_id: Some(network_id.into()),
+                    inst_id: Some(plane.plane_instance_id.into()),
                     group_name: request.group_name.clone(),
                     endpoint_id: request.endpoint_id.clone(),
                 };
@@ -2138,22 +2522,15 @@ impl CentralNetworkService {
     pub async fn list_external_providers(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
     ) -> Result<Vec<ExternalProxyProviderRecord>, CentralNetworkServiceError> {
-        let _ = self.load(user_id, network_id).await?;
-        Ok(self
-            .db
-            .list_external_proxy_providers(user_id, network_id)
-            .await?)
+        Ok(self.db.list_proxy_providers(user_id).await?)
     }
 
     pub async fn upsert_external_provider(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         mut provider: ExternalProxyProviderRecord,
     ) -> Result<ExternalProxyProviderRecord, CentralNetworkServiceError> {
-        let _ = self.load(user_id, network_id).await?;
         if provider.id.trim().is_empty() {
             provider.id = format!("prov-{}", Uuid::new_v4());
         }
@@ -2162,42 +2539,29 @@ impl CentralNetworkService {
                 "provider name and url must not be empty".into(),
             ));
         }
-        self.db
-            .upsert_external_proxy_provider(user_id, network_id, &provider)
-            .await?;
-        let _ = self.push_effective_proxy_policy(user_id, network_id).await;
+        self.db.upsert_proxy_provider(user_id, &provider).await?;
+        let _ = self.push_effective_proxy_policy(user_id).await;
         Ok(provider)
     }
 
     pub async fn delete_external_provider(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         provider_id: &str,
     ) -> Result<(), CentralNetworkServiceError> {
-        let _ = self.load(user_id, network_id).await?;
-        if !self
-            .db
-            .delete_external_proxy_provider(user_id, network_id, provider_id)
-            .await?
-        {
+        if !self.db.delete_proxy_provider(user_id, provider_id).await? {
             return Err(CentralNetworkServiceError::NotFound(provider_id.to_owned()));
         }
-        let _ = self.push_effective_proxy_policy(user_id, network_id).await;
+        let _ = self.push_effective_proxy_policy(user_id).await;
         Ok(())
     }
 
     pub async fn sync_external_provider(
         &self,
         user_id: UserIdInDb,
-        network_id: Uuid,
         provider_id: &str,
     ) -> Result<ExternalProxyProviderRecord, CentralNetworkServiceError> {
-        let _ = self.load(user_id, network_id).await?;
-        let providers = self
-            .db
-            .list_external_proxy_providers(user_id, network_id)
-            .await?;
+        let providers = self.db.list_proxy_providers(user_id).await?;
         #[cfg(not(feature = "proxy-compat"))]
         {
             let _ = providers
@@ -2247,16 +2611,50 @@ impl CentralNetworkService {
                     provider.last_error = None;
                 }
                 Err(err) => {
-                    // Retain last known good cached_endpoints on fetch/parse error.
                     provider.last_error = Some(err.to_string());
                 }
             }
-            self.db
-                .upsert_external_proxy_provider(user_id, network_id, &provider)
-                .await?;
-            let _ = self.push_effective_proxy_policy(user_id, network_id).await;
+            self.db.upsert_proxy_provider(user_id, &provider).await?;
+            let _ = self.push_effective_proxy_policy(user_id).await;
             Ok(provider)
         }
+    }
+}
+
+fn apply_proxy_exit_patch(spec: &mut ProxyExitSpec, patch: ProxyExitUpdateReq) {
+    if let Some(region) = patch.region {
+        spec.region = region.trim().to_ascii_uppercase();
+    }
+    if let Some(endpoints) = patch.public_endpoints {
+        spec.public_endpoints = endpoints
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(isolation) = patch.isolation {
+        spec.isolation = isolation;
+    }
+    if let Some(sni) = patch.reality_sni {
+        if !sni.trim().is_empty() {
+            spec.reality_sni = sni.trim().to_owned();
+        }
+    }
+    if let Some(port) = patch.reality_listen_port {
+        if port > 0 {
+            spec.reality_listen_port = port;
+        }
+    }
+    if let Some(lanes) = patch.parallel_lanes {
+        spec.parallel_lanes = lanes.clamp(1, 8);
+    }
+    if let Some(cleartext) = patch.disable_inner_encryption_on_tls {
+        spec.disable_inner_encryption_on_tls = cleartext;
+    }
+    if patch.rotate_reality_keys {
+        spec.reality_private_key.clear();
+        spec.reality_public_key.clear();
+        spec.reality_short_id.clear();
     }
 }
 
@@ -2289,51 +2687,58 @@ fn default_network_proxy_policy() -> ProxyPolicyBundle {
 }
 
 fn merge_dynamic_endpoints(
-    intent: &CentralNetworkIntent,
+    exits: &[ProxyExitRecord],
     providers: &[ExternalProxyProviderRecord],
     bundle: &mut ProxyPolicyBundle,
 ) {
-    // Keep manually added external endpoints (not generated from native members or providers),
-    // and rebuild native `proxy_exit` + provider-sourced endpoints cleanly.
     bundle.endpoints.retain(|ep| {
         ep.kind == vela_routing::OutboundKind::External
             && !ep.id.starts_with("native:")
             && !ep.id.starts_with("provider:")
     });
 
-    for member in &intent.members {
-        if member.role != MemberRole::ProxyExit {
-            continue;
-        }
-        let region = member
-            .proxy_exit
-            .as_ref()
-            .map(|p| p.region.clone())
-            .unwrap_or_default();
-        let peer_ip = member
-            .virtual_ipv4
-            .as_deref()
-            .or(member.allocated_ipv4.as_deref())
-            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
-        let name = member
-            .hostname
-            .clone()
-            .unwrap_or_else(|| format!("exit-{}", &member.device_id[..8.min(member.device_id.len())]));
+    for exit in exits {
+        let peer_ip = exit.virtual_ipv4.parse::<std::net::IpAddr>().ok();
         let mut tags = vec!["vela-native".to_owned()];
-        if !region.is_empty() {
-            tags.push(region.to_ascii_lowercase());
+        if !exit.region.is_empty() {
+            tags.push(exit.region.to_ascii_lowercase());
         }
+        let native_l3 = if !exit.spec.public_endpoints.is_empty()
+            && !exit.spec.reality_public_key.is_empty()
+            && !exit.spec.reality_short_id.is_empty()
+        {
+            Some(vela_routing::NativeL3OutboundConfig {
+                public_endpoints: exit.spec.public_endpoints.clone(),
+                reality_public_key: exit.spec.reality_public_key.clone(),
+                reality_short_id: exit.spec.reality_short_id.clone(),
+                reality_sni: if exit.spec.reality_sni.is_empty() {
+                    "www.microsoft.com".to_owned()
+                } else {
+                    exit.spec.reality_sni.clone()
+                },
+                reality_listen_port: if exit.spec.reality_listen_port == 0 {
+                    443
+                } else {
+                    exit.spec.reality_listen_port
+                },
+                parallel_lanes: exit.spec.parallel_lanes.clamp(1, 8),
+                fingerprint: Some("chrome".to_owned()),
+            })
+        } else {
+            None
+        };
         bundle.endpoints.push(vela_routing::OutboundEndpointSpec {
-            id: format!("native:{}", member.id),
-            name,
+            id: format!("native:{}", exit.device_id),
+            name: exit.name.clone(),
             kind: vela_routing::OutboundKind::VelaNative,
-            region,
+            region: exit.region.clone(),
             tags,
             native_peer_ip: peer_ip,
-            native_member_id: Some(member.id.to_string()),
+            native_member_id: Some(exit.device_id.clone()),
+            native_l3,
             external: None,
             weight: 1,
-            enabled: true,
+            enabled: exit.enabled,
         });
     }
 
@@ -5364,82 +5769,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_exit_role_and_proxy_policy_lifecycle_work_end_to_end() {
+    async fn standalone_proxy_plane_works_without_any_mesh_network() {
         let (service, user_id, _) = service().await;
         let client_dev = Uuid::new_v4();
         let exit_dev = Uuid::new_v4();
         register_device(&service, user_id, client_dev).await;
         register_device(&service, user_id, exit_dev).await;
 
-        let network = service
-            .create_network(user_id, standalone_settings(), None)
-            .await
-            .unwrap();
-        let network_id = Uuid::parse_str(&network.network_id).unwrap();
-        service
-            .add_members(
-                user_id,
-                network_id,
-                AddMembersReq {
-                    device_ids: vec![client_dev.to_string(), exit_dev.to_string()],
-                    temporary: false,
-                    ttl_seconds: None,
-                },
-            )
-            .await
-            .unwrap();
+        assert!(service.list_networks(user_id).await.unwrap().is_empty());
 
-        // Promote exit_dev to ProxyExit with minimal 3-field input (keys auto-generated).
-        let updated = service
-            .update_member(
+        // 1. Declare exit_dev as a standalone proxy exit (no mesh network membership!).
+        let created_exit = service
+            .upsert_proxy_exit(
                 user_id,
-                network_id,
-                exit_dev,
-                UpdateMemberReq {
-                    hostname_override: Some("tw-exit".to_owned()),
-                    virtual_ipv4: None,
-                    proxy_cidrs: None,
-                    role: Some(MemberRole::ProxyExit),
-                    proxy_exit: Some(ProxyExitUpdateReq {
+                UpsertProxyExitReq {
+                    device_id: exit_dev.to_string(),
+                    name: Some("tw-exit".to_owned()),
+                    enabled: Some(true),
+                    proxy_exit: ProxyExitUpdateReq {
                         region: Some("TW".to_owned()),
                         public_endpoints: Some(vec!["203.0.113.10:443".to_owned()]),
                         isolation: Some(ProxyIsolationMode::ProxyOnly),
                         ..Default::default()
-                    }),
+                    },
                 },
             )
             .await
             .unwrap();
-        assert_eq!(updated.role, MemberRole::ProxyExit);
-        let exit_view = updated.proxy_exit.expect("proxy_exit populated");
-        assert!(!exit_view.reality_public_key.is_empty());
-        assert!(!exit_view.reality_short_id.is_empty());
-        let stored_intent = service.load(user_id, network_id).await.unwrap();
-        let stored_exit = stored_intent
-            .members
-            .iter()
-            .find(|m| m.device_id == exit_dev.to_string())
-            .and_then(|m| m.proxy_exit.as_ref())
-            .expect("stored proxy_exit");
-        assert!(!stored_exit.reality_private_key.is_empty());
+        assert_eq!(created_exit.virtual_ipv4, "100.127.0.10");
+        assert!(!created_exit.proxy_exit.reality_public_key.is_empty());
+        assert!(!created_exit.proxy_exit.reality_short_id.is_empty());
 
-        // Enable unified proxy policy and verify dynamic native endpoint injection + runtime view.
-        let mut view = service.get_proxy_policy(user_id, network_id).await.unwrap();
+        // 2. Enable client_dev as a standalone proxy client (still 0 mesh networks!).
+        let enabled_client = service
+            .set_proxy_client_enabled(user_id, client_dev, true)
+            .await
+            .unwrap();
+        assert!(enabled_client.proxy_enabled);
+        assert_eq!(enabled_client.virtual_ipv4.as_deref(), Some("100.127.1.1"));
+
+        // Confirm exit_dev cannot simultaneously become a proxy client.
+        assert!(
+            service
+                .set_proxy_client_enabled(user_id, exit_dev, true)
+                .await
+                .is_err()
+        );
+
+        // Verify standalone proxy plane configs were published to BOTH devices despite 0 mesh networks!
+        use vela_core::management::remote_client::{ListNetworkProps, Storage as _};
+        let exit_cfgs = service
+            .db
+            .list_network_configs((user_id, exit_dev), ListNetworkProps::All)
+            .await
+            .unwrap();
+        assert_eq!(exit_cfgs.len(), 1);
+        let client_cfgs = service
+            .db
+            .list_network_configs((user_id, client_dev), ListNetworkProps::All)
+            .await
+            .unwrap();
+        assert_eq!(client_cfgs.len(), 1);
+
+        // 3. Verify tenant-level proxy policy auto-merges standalone native exit + external provider.
+        let mut view = service.get_proxy_policy(user_id).await.unwrap();
         assert!(!view.policy.enabled);
         assert!(view.policy.endpoints.iter().any(|e| {
-            e.kind == vela_routing::OutboundKind::VelaNative && e.region == "TW"
+            e.kind == vela_routing::OutboundKind::VelaNative
+                && e.region == "TW"
+                && e.native_peer_ip == Some("100.127.0.10".parse().unwrap())
         }));
 
         view.policy.enabled = true;
         view.policy.mode = vela_routing::RoutingMode::SmartRule;
         let saved = service
-            .update_proxy_policy(user_id, network_id, view.policy)
+            .update_proxy_policy(user_id, view.policy)
             .await
             .unwrap();
         assert!(saved.policy.enabled);
         assert!(!saved.revision_sha256.is_empty());
 
-        // Add external provider with cached endpoint and verify merged policy + runtime snapshot.
         let mut prov = ExternalProxyProviderRecord {
             id: "prov-test".to_owned(),
             name: "test-sub".to_owned(),
@@ -5460,25 +5869,39 @@ mod tests {
                 tags: vec!["hk".to_owned()],
                 native_peer_ip: None,
                 native_member_id: None,
+                native_l3: None,
                 external: None,
                 weight: 1,
                 enabled: true,
             }],
         };
         prov = service
-            .upsert_external_provider(user_id, network_id, prov)
+            .upsert_external_provider(user_id, prov)
             .await
             .unwrap();
         assert_eq!(prov.id, "prov-test");
 
-        let runtime = service
-            .query_proxy_runtime(user_id, network_id, None)
-            .await
-            .unwrap();
+        let runtime = service.query_proxy_runtime(user_id, None).await.unwrap();
         assert!(runtime.enabled);
         assert_eq!(runtime.mode, "smart_rule");
-        assert!(runtime.endpoints.iter().any(|e| e.kind == "vela_native" && e.region == "TW"));
-        assert!(runtime.endpoints.iter().any(|e| e.kind == "external" && e.region == "HK"));
-        assert!(runtime.groups.iter().any(|g| g.name == "PROXY" && g.candidates.len() == 2));
+        assert!(
+            runtime
+                .endpoints
+                .iter()
+                .any(|e| e.kind == "vela_native" && e.region == "TW")
+        );
+        assert!(
+            runtime
+                .endpoints
+                .iter()
+                .any(|e| e.kind == "external" && e.region == "HK")
+        );
+        assert!(
+            runtime
+                .groups
+                .iter()
+                .any(|g| g.name == "PROXY" && g.candidates.len() == 2)
+        );
+        assert!(service.list_networks(user_id).await.unwrap().is_empty());
     }
 }

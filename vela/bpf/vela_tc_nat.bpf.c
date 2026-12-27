@@ -224,12 +224,16 @@ static __always_inline __be16 alloc_or_get_nat4(
         };
         struct vela_nat4_ingress_val *iv = bpf_map_lookup_elem(&nat4_ingress_map, &ik);
         if (iv && iv->orig_ip == src_ip && iv->orig_port == src_port) {
-            ev->last_seen_ns = now;
-            iv->last_seen_ns = now;
+            if (now > ev->last_seen_ns && (now - ev->last_seen_ns) > 1000000000ULL)
+                ev->last_seen_ns = now;
+            if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > 1000000000ULL)
+                iv->last_seen_ns = now;
             if (is_closing) {
-                iv->closing = 1;
+                if (!iv->closing)
+                    iv->closing = 1;
             } else if (is_syn) {
-                iv->closing = 0;
+                if (iv->closing)
+                    iv->closing = 0;
             }
             return ev->nat_port;
         }
@@ -303,12 +307,16 @@ static __always_inline __be16 alloc_or_get_nat6(
         };
         struct vela_nat6_ingress_val *iv = bpf_map_lookup_elem(&nat6_ingress_map, &ik);
         if (iv && v6_eq(iv->orig_ip, src_ip) && iv->orig_port == src_port) {
-            ev->last_seen_ns = now;
-            iv->last_seen_ns = now;
+            if (now > ev->last_seen_ns && (now - ev->last_seen_ns) > 1000000000ULL)
+                ev->last_seen_ns = now;
+            if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > 1000000000ULL)
+                iv->last_seen_ns = now;
             if (is_closing) {
-                iv->closing = 1;
+                if (!iv->closing)
+                    iv->closing = 1;
             } else if (is_syn) {
-                iv->closing = 0;
+                if (iv->closing)
+                    iv->closing = 0;
             }
             return ev->nat_port;
         }
@@ -1015,8 +1023,9 @@ static __always_inline int do_dnat_v4(
     __u64 now = bpf_ktime_get_ns();
     if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > entry_ttl_ns(proto, iv->closing))
         return TC_ACT_OK;
-    iv->last_seen_ns = now;
-    if (is_closing)
+    if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > 1000000000ULL)
+        iv->last_seen_ns = now;
+    if (is_closing && !iv->closing)
         iv->closing = 1;
     __be32 orig_ip = iv->orig_ip;
     __be16 orig_port = iv->orig_port;
@@ -1125,8 +1134,9 @@ static __always_inline int do_dnat_v6(
     __u64 now = bpf_ktime_get_ns();
     if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > entry_ttl_ns(proto, iv->closing))
         return TC_ACT_OK;
-    iv->last_seen_ns = now;
-    if (is_closing)
+    if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > 1000000000ULL)
+        iv->last_seen_ns = now;
+    if (is_closing && !iv->closing)
         iv->closing = 1;
     __u32 orig_ip[4];
     __builtin_memcpy(orig_ip, iv->orig_ip, 16);

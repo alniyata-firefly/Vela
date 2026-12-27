@@ -14,13 +14,14 @@ use crate::instance::shared_virtual_nic::ArcSharedVirtualNicRegistry;
 
 mod bpf_relay;
 mod dhcp;
+pub(crate) mod dns_upstream;
 mod event_journal;
 mod implementation;
 #[cfg(feature = "tun")]
 mod magic_dns;
+mod proxy_plane;
 #[cfg(all(target_os = "linux", not(mobile)))]
 pub(crate) mod resources;
-mod proxy_plane;
 mod tc_nat;
 #[cfg(feature = "tun")]
 mod tun_common;
@@ -33,6 +34,7 @@ mod tun_runtime;
 #[cfg(all(feature = "tun", mobile))]
 #[path = "runtime_host/tun_mobile.rs"]
 mod tun_runtime;
+pub(crate) mod udp_direct;
 
 use super::runtime_executor::NativeInstanceExecutor;
 use bpf_relay::BpfRelayRuntime;
@@ -84,7 +86,8 @@ impl NativeInstanceRuntimeHost {
         let event_journal = EventJournal::new(&global_ctx);
         let bpf_relay = BpfRelayRuntime::new(global_ctx.clone(), cancel.clone());
         let tc_nat = Arc::new(TcNatRuntime::new(global_ctx.clone(), cancel.clone()));
-        let proxy_plane = ProxyPlaneRuntime::new(global_ctx.clone(), cancel.clone(), tc_nat.clone());
+        let proxy_plane =
+            ProxyPlaneRuntime::new(global_ctx.clone(), cancel.clone(), tc_nat.clone());
         Arc::new(Self {
             global_ctx,
             event_journal,
@@ -209,14 +212,45 @@ impl NativeInstanceRuntimeHost {
         crate::instance::shared_virtual_nic::SharedIfConfigClaims,
         Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
         bool,
+        bool,
+        Vec<String>,
+        Vec<String>,
     ) {
-        (
+        let mut claims =
             crate::instance::virtual_nic::NicCtx::mobile_tun_claims(&self.global_ctx, packet_plane)
-                .await,
+                .await;
+        let proxy_enabled = self.proxy_plane.is_enabled();
+        let proxy_dns = proxy_enabled && self.proxy_plane.hijack_port_53();
+        if proxy_enabled {
+            claims
+                .ipv4_routes
+                .insert(crate::instance::shared_virtual_nic::SharedIpv4Route::new(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                    0,
+                    None,
+                ));
+            claims
+                .ipv6_routes
+                .insert(crate::instance::shared_virtual_nic::SharedIpv6Route::new(
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                    0,
+                    None,
+                ));
+            if claims.ipv6_addresses.is_empty() {
+                if let Ok(v6_ula) = "fdfe:dcba:9876::1/126".parse() {
+                    claims.ipv6_addresses.insert(v6_ula);
+                }
+            }
+        }
+        (
+            claims,
             self.tun.current_mobile_tun_claims().await,
             cfg!(feature = "magic-dns")
                 && self.global_ctx.get_flags().accept_dns
                 && self.global_ctx.get_ipv4().is_some(),
+            proxy_dns,
+            self.proxy_plane.direct_bypass_cidrs(),
+            self.proxy_plane.disallowed_applications(),
         )
     }
 

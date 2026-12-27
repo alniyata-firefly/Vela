@@ -83,9 +83,14 @@ export function NetworkMembers({
     deviceInfos.find(device => device.machine_id === editingMember?.device_id)?.device_os?.os_type,
   );
 
+  const regularMembers = useMemo(
+    () => members.filter(member => member.role !== 'proxy_exit'),
+    [members],
+  );
+
   const filteredMembers = useMemo(() => {
     const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
-    return members
+    return regularMembers
       .filter(member => {
         const address =
           member.runtime_virtual_ipv4 ?? member.virtual_ipv4 ?? member.allocated_ipv4 ?? '';
@@ -97,7 +102,7 @@ export function NetworkMembers({
           Number(right.online) - Number(left.online) ||
           memberName(left).localeCompare(memberName(right)),
       );
-  }, [members, searchQuery]);
+  }, [regularMembers, searchQuery]);
 
   const externalPeers = temporaryPeers.filter(
     peer =>
@@ -175,7 +180,7 @@ export function NetworkMembers({
 
   const onlineMemberCount = managementUnknown
     ? '—'
-    : members.filter(member => member.online).length;
+    : regularMembers.filter(member => member.online).length;
 
   return (
     <>
@@ -199,14 +204,14 @@ export function NetworkMembers({
             />
           </label>
           <span className="muted">
-            {t('list.online', { online: onlineMemberCount, total: members.length })}
+            {t('list.online', { online: onlineMemberCount, total: regularMembers.length })}
           </span>
           <Button tone="ghost" busy={loading} icon="refresh" onClick={onChanged}>
             {t('actions.refresh')}
           </Button>
         </div>
 
-        {members.length === 0 ? (
+        {regularMembers.length === 0 ? (
           <Empty
             title={t('members.emptyTitle')}
             action={<Button onClick={handleOpenAddDialog}>{t('members.add')}</Button>}
@@ -257,11 +262,7 @@ export function NetworkMembers({
                         {t(`common:managementStatus.${connectionState}`)}
                         {' · '}
                         {t(runningStatusKey)}
-                        {member.role === 'proxy_exit'
-                          ? ` · ${member.proxy_exit?.region ? `${member.proxy_exit.region} ` : ''}${t('roles.proxy_exit')}`
-                          : member.role === 'gateway'
-                            ? ` · ${t('roles.gateway')}`
-                            : ''}
+                        {member.role === 'gateway' ? ` · ${t('roles.gateway')}` : ''}
                         {member.temporary ? ` · ${t('members.credentialMember')}` : ''}
                       </small>
                     </span>

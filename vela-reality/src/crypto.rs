@@ -1,10 +1,10 @@
 use aes_gcm::{
-    Aes128Gcm, Aes256Gcm, Nonce, Tag as AesTag,
-    aead::{Aead, AeadInPlace, KeyInit, Payload},
+    Aes128Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
 };
-use chacha20poly1305::{ChaCha20Poly1305, Tag as ChaChaTag};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
+use ring::aead::{self as ring_aead, Aad as RingAad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -224,12 +224,6 @@ pub fn derive_app_keys(
     })
 }
 
-enum AeadCipher {
-    Aes128(Box<Aes128Gcm>),
-    Aes256(Box<Aes256Gcm>),
-    ChaCha20(Box<ChaCha20Poly1305>),
-}
-
 /// Exported TLS 1.3 traffic key material for Linux kernel TLS (kTLS) offload.
 #[derive(Clone)]
 pub struct KtlsCryptoMaterial {
@@ -241,7 +235,7 @@ pub struct KtlsCryptoMaterial {
 
 pub struct TrafficCipher {
     suite: Tls13CipherSuite,
-    cipher: AeadCipher,
+    key: LessSafeKey,
     raw_key: Vec<u8>,
     iv: [u8; 12],
     seq: u64,
@@ -249,32 +243,23 @@ pub struct TrafficCipher {
 
 impl TrafficCipher {
     pub fn from_traffic_secret(suite: Tls13CipherSuite, secret: &[u8]) -> Result<Self> {
-        let key = hkdf_expand_label(suite, secret, b"key", b"", suite.key_len())?;
+        let key_bytes = hkdf_expand_label(suite, secret, b"key", b"", suite.key_len())?;
         let iv_vec = hkdf_expand_label(suite, secret, b"iv", b"", 12)?;
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&iv_vec);
 
-        let cipher = match suite {
-            Tls13CipherSuite::Aes128GcmSha256 => {
-                AeadCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key).map_err(|_| {
-                    RealityError::Crypto("aes128 key init failed".into())
-                })?))
-            }
-            Tls13CipherSuite::Aes256GcmSha384 => {
-                AeadCipher::Aes256(Box::new(Aes256Gcm::new_from_slice(&key).map_err(|_| {
-                    RealityError::Crypto("aes256 key init failed".into())
-                })?))
-            }
-            Tls13CipherSuite::ChaCha20Poly1305Sha256 => AeadCipher::ChaCha20(Box::new(
-                ChaCha20Poly1305::new_from_slice(&key)
-                    .map_err(|_| RealityError::Crypto("chacha20 key init failed".into()))?,
-            )),
+        let alg = match suite {
+            Tls13CipherSuite::Aes128GcmSha256 => &ring_aead::AES_128_GCM,
+            Tls13CipherSuite::Aes256GcmSha384 => &ring_aead::AES_256_GCM,
+            Tls13CipherSuite::ChaCha20Poly1305Sha256 => &ring_aead::CHACHA20_POLY1305,
         };
+        let unbound = UnboundKey::new(alg, &key_bytes)
+            .map_err(|_| RealityError::Crypto("ring AEAD key init failed".into()))?;
 
         Ok(Self {
             suite,
-            cipher,
-            raw_key: key,
+            key: LessSafeKey::new(unbound),
+            raw_key: key_bytes,
             iv,
             seq: 0,
         })
@@ -291,7 +276,9 @@ impl TrafficCipher {
 
     fn next_nonce(&mut self) -> Result<[u8; 12]> {
         if self.seq == u64::MAX {
-            return Err(RealityError::Crypto("TLS 1.3 sequence number overflow".into()));
+            return Err(RealityError::Crypto(
+                "TLS 1.3 sequence number overflow".into(),
+            ));
         }
         let mut nonce = self.iv;
         let seq_bytes = self.seq.to_be_bytes();
@@ -312,27 +299,16 @@ impl TrafficCipher {
 
     pub fn encrypt_in_place(&mut self, buf: &mut [u8], aad: &[u8; 5]) -> Result<[u8; 16]> {
         let nonce_bytes = self.next_nonce()?;
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(nonce_bytes),
+                RingAad::from(aad),
+                buf,
+            )
+            .map_err(|_| RealityError::Crypto("TLS 1.3 record encryption failed".into()))?;
         let mut tag_out = [0u8; 16];
-        match &self.cipher {
-            AeadCipher::Aes128(c) => {
-                let tag = c
-                    .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), aad, buf)
-                    .map_err(|_| RealityError::Crypto("TLS 1.3 record encryption failed".into()))?;
-                tag_out.copy_from_slice(&tag);
-            }
-            AeadCipher::Aes256(c) => {
-                let tag = c
-                    .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), aad, buf)
-                    .map_err(|_| RealityError::Crypto("TLS 1.3 record encryption failed".into()))?;
-                tag_out.copy_from_slice(&tag);
-            }
-            AeadCipher::ChaCha20(c) => {
-                let tag = c
-                    .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), aad, buf)
-                    .map_err(|_| RealityError::Crypto("TLS 1.3 record encryption failed".into()))?;
-                tag_out.copy_from_slice(&tag);
-            }
-        }
+        tag_out.copy_from_slice(tag.as_ref());
         Ok(tag_out)
     }
 
@@ -343,46 +319,28 @@ impl TrafficCipher {
         Ok(buf)
     }
 
-    pub fn decrypt_in_place(&mut self, ciphertext_and_tag: &mut [u8], aad: &[u8; 5]) -> Result<usize> {
+    pub fn decrypt_in_place(
+        &mut self,
+        ciphertext_and_tag: &mut [u8],
+        aad: &[u8; 5],
+    ) -> Result<usize> {
         if ciphertext_and_tag.len() < 16 {
-            return Err(RealityError::Protocol("TLS 1.3 ciphertext shorter than tag".into()));
+            return Err(RealityError::Protocol(
+                "TLS 1.3 ciphertext shorter than tag".into(),
+            ));
         }
         let nonce_bytes = self.next_nonce()?;
-        let pt_len = ciphertext_and_tag.len() - 16;
-        let (buf, tag_slice) = ciphertext_and_tag.split_at_mut(pt_len);
-        match &self.cipher {
-            AeadCipher::Aes128(c) => c
-                .decrypt_in_place_detached(
-                    Nonce::from_slice(&nonce_bytes),
-                    aad,
-                    buf,
-                    AesTag::from_slice(tag_slice),
-                )
-                .map_err(|_| {
-                    RealityError::Protocol("TLS 1.3 record decryption / tag verification failed".into())
-                })?,
-            AeadCipher::Aes256(c) => c
-                .decrypt_in_place_detached(
-                    Nonce::from_slice(&nonce_bytes),
-                    aad,
-                    buf,
-                    AesTag::from_slice(tag_slice),
-                )
-                .map_err(|_| {
-                    RealityError::Protocol("TLS 1.3 record decryption / tag verification failed".into())
-                })?,
-            AeadCipher::ChaCha20(c) => c
-                .decrypt_in_place_detached(
-                    Nonce::from_slice(&nonce_bytes),
-                    aad,
-                    buf,
-                    ChaChaTag::from_slice(tag_slice),
-                )
-                .map_err(|_| {
-                    RealityError::Protocol("TLS 1.3 record decryption / tag verification failed".into())
-                })?,
-        }
-        Ok(pt_len)
+        let plain = self
+            .key
+            .open_in_place(
+                RingNonce::assume_unique_for_key(nonce_bytes),
+                RingAad::from(aad),
+                ciphertext_and_tag,
+            )
+            .map_err(|_| {
+                RealityError::Protocol("TLS 1.3 record decryption / tag verification failed".into())
+            })?;
+        Ok(plain.len())
     }
 }
 
@@ -396,7 +354,9 @@ pub fn derive_reality_auth_key(
     let peer_pub = PublicKey::from(*remote_pub);
     let shared = secret.diffie_hellman(&peer_pub);
     if shared.as_bytes().iter().all(|&b| b == 0) {
-        return Err(RealityError::AuthFailed("all-zero X25519 shared secret".into()));
+        return Err(RealityError::AuthFailed(
+            "all-zero X25519 shared secret".into(),
+        ));
     }
     let hk = Hkdf::<Sha256>::new(Some(&client_random[0..20]), shared.as_bytes());
     let mut auth_key = [0u8; 32];
@@ -613,7 +573,9 @@ fn read_der_tlv(data: &[u8]) -> Result<(u8, &[u8], &[u8])> {
 pub fn verify_reality_temp_cert(cert_der: &[u8], auth_key: &[u8; 32]) -> Result<[u8; 32]> {
     let (tag, cert_seq, rem) = read_der_tlv(cert_der)?;
     if tag != 0x30 || !rem.is_empty() {
-        return Err(RealityError::AuthFailed("invalid X.509 outer SEQUENCE".into()));
+        return Err(RealityError::AuthFailed(
+            "invalid X.509 outer SEQUENCE".into(),
+        ));
     }
     let (tbs_tag, mut tbs, rest) = read_der_tlv(cert_seq)?;
     if tbs_tag != 0x30 {
@@ -621,7 +583,9 @@ pub fn verify_reality_temp_cert(cert_der: &[u8], auth_key: &[u8; 32]) -> Result<
     }
     let (alg_tag, _, rest) = read_der_tlv(rest)?;
     if alg_tag != 0x30 {
-        return Err(RealityError::AuthFailed("invalid signatureAlgorithm".into()));
+        return Err(RealityError::AuthFailed(
+            "invalid signatureAlgorithm".into(),
+        ));
     }
     let (sig_tag, sig_bits, _) = read_der_tlv(rest)?;
     if sig_tag != 0x03 || sig_bits.len() != 65 || sig_bits[0] != 0x00 {
@@ -708,12 +672,18 @@ mod tests {
         let client_random = [0x42u8; 32];
         let aad = b"sample-client-hello-with-zero-session-id";
 
-        let c_auth =
-            derive_reality_auth_key(&client_kp.private_key, &server_kp.public_key, &client_random)
-                .unwrap();
-        let s_auth =
-            derive_reality_auth_key(&server_kp.private_key, &client_kp.public_key, &client_random)
-                .unwrap();
+        let c_auth = derive_reality_auth_key(
+            &client_kp.private_key,
+            &server_kp.public_key,
+            &client_random,
+        )
+        .unwrap();
+        let s_auth = derive_reality_auth_key(
+            &server_kp.private_key,
+            &client_kp.public_key,
+            &client_random,
+        )
+        .unwrap();
         assert_eq!(c_auth, s_auth);
 
         let payload = RealityAuthPayload {

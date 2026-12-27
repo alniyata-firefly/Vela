@@ -4,17 +4,20 @@
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, aead::AeadInPlace};
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use base64::Engine as _;
-use chacha20poly1305::ChaCha20Poly1305;
+use bytes::{Buf, BufMut, BytesMut};
+use dashmap::DashMap;
 use hkdf::Hkdf;
 use md5::Md5;
+use once_cell::sync::Lazy;
 use rand::RngCore;
+use ring::aead::{self as ring_aead, Aad as RingAad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use sha1::Sha1;
 use sha2::{Digest as Sha2Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -26,7 +29,7 @@ use vela_routing::{
 };
 
 use crate::blake3_mini;
-use crate::transport::{BoxedTransport, TransportDialer};
+use crate::transport::{BoxedTransport, TransportDialer, shared_tls_connector};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetAddr {
@@ -65,7 +68,7 @@ impl ExternalOutboundDialer {
         cfg: &ExternalOutboundConfig,
         target: &TargetAddr,
     ) -> anyhow::Result<BoxedTransport> {
-        let mut transport = TransportDialer::connect(&cfg.server, cfg.port, &cfg.transport).await?;
+        let transport = TransportDialer::connect(&cfg.server, cfg.port, &cfg.transport).await?;
         match &cfg.protocol {
             ProtocolSpec::Vless { uuid, .. } => {
                 let id = Uuid::parse_str(uuid).context("invalid VLESS UUID")?;
@@ -76,10 +79,11 @@ impl ExternalOutboundDialer {
                 hdr.push(0x01); // command = TCP
                 hdr.extend_from_slice(&target.port().to_be_bytes());
                 encode_vless_addr(target, &mut hdr)?;
-                transport.write_all(&hdr).await?;
-                transport.flush().await?;
                 Ok(Box::new(VlessClientStream {
                     inner: transport,
+                    pending_hdr: BytesMut::from(hdr.as_slice()),
+                    tx_buf: BytesMut::new(),
+                    tx_plain_len: 0,
                     resp_hdr_parsed: false,
                 }))
             }
@@ -91,9 +95,12 @@ impl ExternalOutboundDialer {
                 hdr.push(0x01); // CMD_CONNECT
                 encode_socks5_addr(target, &mut hdr)?;
                 hdr.extend_from_slice(b"\r\n");
-                transport.write_all(&hdr).await?;
-                transport.flush().await?;
-                Ok(transport)
+                Ok(Box::new(CoalescedPrefixStream {
+                    inner: transport,
+                    pending_hdr: BytesMut::from(hdr.as_slice()),
+                    tx_buf: BytesMut::new(),
+                    tx_plain_len: 0,
+                }))
             }
             ProtocolSpec::Shadowsocks { method, password } => {
                 let mut addr_hdr = Vec::with_capacity(64);
@@ -162,6 +169,9 @@ fn encode_socks5_addr(target: &TargetAddr, out: &mut Vec<u8>) -> anyhow::Result<
 
 struct VlessClientStream {
     inner: BoxedTransport,
+    pending_hdr: BytesMut,
+    tx_buf: BytesMut,
+    tx_plain_len: usize,
     resp_hdr_parsed: bool,
 }
 
@@ -211,17 +221,146 @@ impl AsyncRead for VlessClientStream {
     }
 }
 
+fn poll_coalesced_write(
+    inner: &mut BoxedTransport,
+    pending_hdr: &mut BytesMut,
+    tx_buf: &mut BytesMut,
+    tx_plain_len: &mut usize,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    if tx_buf.is_empty() {
+        if pending_hdr.is_empty() {
+            return Pin::new(inner).poll_write(cx, buf);
+        }
+        tx_buf.reserve(pending_hdr.len() + buf.len());
+        tx_buf.extend_from_slice(pending_hdr);
+        pending_hdr.clear();
+        tx_buf.extend_from_slice(buf);
+        *tx_plain_len = buf.len();
+    }
+    while !tx_buf.is_empty() {
+        match Pin::new(&mut *inner).poll_write(cx, tx_buf) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "coalesced header write zero",
+                )));
+            }
+            Poll::Ready(Ok(n)) => tx_buf.advance(n),
+        }
+    }
+    let written = *tx_plain_len;
+    *tx_plain_len = 0;
+    Poll::Ready(Ok(written))
+}
+
+fn poll_coalesced_flush(
+    inner: &mut BoxedTransport,
+    pending_hdr: &mut BytesMut,
+    tx_buf: &mut BytesMut,
+    tx_plain_len: &mut usize,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    if tx_buf.is_empty() && !pending_hdr.is_empty() {
+        tx_buf.extend_from_slice(pending_hdr);
+        pending_hdr.clear();
+        *tx_plain_len = 0;
+    }
+    while !tx_buf.is_empty() {
+        match Pin::new(&mut *inner).poll_write(cx, tx_buf) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "coalesced flush write zero",
+                )));
+            }
+            Poll::Ready(Ok(n)) => tx_buf.advance(n),
+        }
+    }
+    Pin::new(inner).poll_flush(cx)
+}
+
 impl AsyncWrite for VlessClientStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = self.as_mut().get_mut();
+        poll_coalesced_write(
+            &mut this.inner,
+            &mut this.pending_hdr,
+            &mut this.tx_buf,
+            &mut this.tx_plain_len,
+            cx,
+            buf,
+        )
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = self.as_mut().get_mut();
+        poll_coalesced_flush(
+            &mut this.inner,
+            &mut this.pending_hdr,
+            &mut this.tx_buf,
+            &mut this.tx_plain_len,
+            cx,
+        )
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct CoalescedPrefixStream {
+    inner: BoxedTransport,
+    pending_hdr: BytesMut,
+    tx_buf: BytesMut,
+    tx_plain_len: usize,
+}
+
+impl AsyncRead for CoalescedPrefixStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CoalescedPrefixStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        poll_coalesced_write(
+            &mut this.inner,
+            &mut this.pending_hdr,
+            &mut this.tx_buf,
+            &mut this.tx_plain_len,
+            cx,
+            buf,
+        )
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        poll_coalesced_flush(
+            &mut this.inner,
+            &mut this.pending_hdr,
+            &mut this.tx_buf,
+            &mut this.tx_plain_len,
+            cx,
+        )
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -302,74 +441,135 @@ fn derive_subkey(kind: SsCipherKind, psk: &[u8], salt: &[u8]) -> anyhow::Result<
     }
 }
 
-fn aead_seal(kind: SsCipherKind, key: &[u8], nonce_counter: u64, buf: &mut Vec<u8>) -> io::Result<()> {
-    let mut nonce = [0u8; 12];
-    nonce[..8].copy_from_slice(&nonce_counter.to_le_bytes());
-    let tag = match kind {
-        SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => Aes128Gcm::new_from_slice(key)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad key"))?
-            .encrypt_in_place_detached((&nonce).into(), b"", buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "aead seal failed"))?
-            .to_vec(),
-        SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => Aes256Gcm::new_from_slice(key)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad key"))?
-            .encrypt_in_place_detached((&nonce).into(), b"", buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "aead seal failed"))?
-            .to_vec(),
+fn make_ring_key(kind: SsCipherKind, key: &[u8]) -> io::Result<LessSafeKey> {
+    let alg = match kind {
+        SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => &ring_aead::AES_128_GCM,
+        SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => &ring_aead::AES_256_GCM,
         SsCipherKind::ChaCha20Poly1305 | SsCipherKind::Blake3ChaCha20Poly1305 => {
-            ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad key"))?
-                .encrypt_in_place_detached((&nonce).into(), b"", buf)
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "aead seal failed"))?
-                .to_vec()
+            &ring_aead::CHACHA20_POLY1305
         }
     };
+    let unbound = UnboundKey::new(alg, key)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad aead key"))?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+#[inline]
+fn ss_nonce(counter: u64) -> RingNonce {
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(&counter.to_le_bytes());
+    RingNonce::assume_unique_for_key(nonce)
+}
+
+#[inline]
+fn ring_seal_in_place(
+    key: &LessSafeKey,
+    nonce_counter: u64,
+    buf: &mut [u8],
+) -> io::Result<[u8; 16]> {
+    let tag = key
+        .seal_in_place_separate_tag(ss_nonce(nonce_counter), RingAad::empty(), buf)
+        .map_err(|_| io::Error::other("aead seal failed"))?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(tag.as_ref());
+    Ok(out)
+}
+
+#[inline]
+fn ring_open_in_place<'a>(
+    key: &LessSafeKey,
+    nonce_counter: u64,
+    buf: &'a mut [u8],
+) -> io::Result<&'a mut [u8]> {
+    key.open_in_place(ss_nonce(nonce_counter), RingAad::empty(), buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aead open failed"))
+}
+
+#[cfg(test)]
+fn aead_seal(
+    kind: SsCipherKind,
+    key: &[u8],
+    nonce_counter: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let ring_key = make_ring_key(kind, key)?;
+    let tag = ring_seal_in_place(&ring_key, nonce_counter, buf)?;
     buf.extend_from_slice(&tag);
     Ok(())
 }
 
-fn aead_open(kind: SsCipherKind, key: &[u8], nonce_counter: u64, buf: &mut Vec<u8>) -> io::Result<()> {
+#[cfg(test)]
+fn aead_open(
+    kind: SsCipherKind,
+    key: &[u8],
+    nonce_counter: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
     if buf.len() < 16 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short aead chunk"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short aead chunk",
+        ));
     }
-    let tag_pos = buf.len() - 16;
-    let tag = buf.split_off(tag_pos);
-    let mut nonce = [0u8; 12];
-    nonce[..8].copy_from_slice(&nonce_counter.to_le_bytes());
-    match kind {
-        SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => Aes128Gcm::new_from_slice(key)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad key"))?
-            .decrypt_in_place_detached((&nonce).into(), b"", buf, tag.as_slice().into())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aead open failed")),
-        SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => Aes256Gcm::new_from_slice(key)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad key"))?
-            .decrypt_in_place_detached((&nonce).into(), b"", buf, tag.as_slice().into())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aead open failed")),
-        SsCipherKind::ChaCha20Poly1305 | SsCipherKind::Blake3ChaCha20Poly1305 => {
-            ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad key"))?
-                .decrypt_in_place_detached((&nonce).into(), b"", buf, tag.as_slice().into())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "aead open failed"))
+    let ring_key = make_ring_key(kind, key)?;
+    let plain_len = ring_open_in_place(&ring_key, nonce_counter, buf)?.len();
+    buf.truncate(plain_len);
+    Ok(())
+}
+
+static SS_PSK_CACHE: Lazy<DashMap<(u8, String), Arc<[u8]>>> = Lazy::new(DashMap::new);
+
+fn cached_ss_psk(kind: SsCipherKind, password: &str) -> anyhow::Result<Arc<[u8]>> {
+    let kind_id = match kind {
+        SsCipherKind::Aes128Gcm => 1,
+        SsCipherKind::Aes256Gcm => 2,
+        SsCipherKind::ChaCha20Poly1305 => 3,
+        SsCipherKind::Blake3Aes128Gcm => 4,
+        SsCipherKind::Blake3Aes256Gcm => 5,
+        SsCipherKind::Blake3ChaCha20Poly1305 => 6,
+    };
+    let key = (kind_id, password.to_owned());
+    if let Some(existing) = SS_PSK_CACHE.get(&key) {
+        return Ok(Arc::clone(existing.value()));
+    }
+    let psk = if kind.is_2022() {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(password.trim())
+            .context("SS-2022 password must be base64 PSK")?;
+        if decoded.len() != kind.key_len() {
+            bail!(
+                "SS-2022 PSK length mismatch: expected {}, got {}",
+                kind.key_len(),
+                decoded.len()
+            );
         }
+        decoded
+    } else {
+        evp_bytes_to_key(password.as_bytes(), kind.key_len())
+    };
+    let shared: Arc<[u8]> = Arc::from(psk.into_boxed_slice());
+    if SS_PSK_CACHE.len() >= 512 {
+        SS_PSK_CACHE.clear();
     }
+    SS_PSK_CACHE.insert(key, Arc::clone(&shared));
+    Ok(shared)
 }
 
 pub struct ShadowsocksStream {
     inner: BoxedTransport,
     kind: SsCipherKind,
-    psk: Vec<u8>,
-    tx_subkey: Vec<u8>,
+    psk: Arc<[u8]>,
+    tx_key: LessSafeKey,
     tx_salt: Option<Vec<u8>>,
     tx_prefix: Option<Vec<u8>>,
     tx_nonce: u64,
-    tx_pending: Vec<u8>,
-    tx_pos: usize,
+    tx_pending: BytesMut,
     tx_plain_len: usize,
-    rx_subkey: Option<Vec<u8>>,
+    rx_key: Option<LessSafeKey>,
     rx_nonce: u64,
-    rx_plain: Vec<u8>,
-    rx_pos: usize,
-    rx_raw: Vec<u8>,
+    rx_pending_payload_len: Option<usize>,
+    rx_plain: BytesMut,
+    rx_raw: BytesMut,
     rx_eof: bool,
 }
 
@@ -385,42 +585,64 @@ impl ShadowsocksStream {
         tx_prefix: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let kind = SsCipherKind::parse(method)?;
-        let psk = if kind.is_2022() {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(password.trim())
-                .context("SS-2022 password must be base64 PSK")?;
-            if decoded.len() != kind.key_len() {
-                bail!(
-                    "SS-2022 PSK length mismatch: expected {}, got {}",
-                    kind.key_len(),
-                    decoded.len()
-                );
-            }
-            decoded
-        } else {
-            evp_bytes_to_key(password.as_bytes(), kind.key_len())
-        };
+        let psk = cached_ss_psk(kind, password)?;
         let mut salt = vec![0u8; kind.key_len()];
         rand::thread_rng().fill_bytes(&mut salt);
         let tx_subkey = derive_subkey(kind, &psk, &salt)?;
+        let tx_key = make_ring_key(kind, &tx_subkey)?;
         Ok(Self {
             inner,
             kind,
             psk,
-            tx_subkey,
+            tx_key,
             tx_salt: Some(salt),
             tx_prefix,
             tx_nonce: 0,
-            tx_pending: Vec::new(),
-            tx_pos: 0,
+            tx_pending: BytesMut::with_capacity(0x4000 + 128),
             tx_plain_len: 0,
-            rx_subkey: None,
+            rx_key: None,
             rx_nonce: 0,
-            rx_plain: Vec::new(),
-            rx_pos: 0,
-            rx_raw: Vec::new(),
+            rx_pending_payload_len: None,
+            rx_plain: BytesMut::with_capacity(0x4000),
+            rx_raw: BytesMut::with_capacity(32 * 1024),
             rx_eof: false,
         })
+    }
+
+    fn encode_tx_chunk(&mut self, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
+        let combined_len = prefix.len() + payload.len();
+        self.tx_pending.clear();
+        self.tx_pending.reserve(combined_len + 96);
+        if let Some(salt) = self.tx_salt.take() {
+            self.tx_pending.extend_from_slice(&salt);
+        }
+
+        // 1. Encrypt 2-byte big-endian payload length in-place inside `tx_pending`.
+        let len_start = self.tx_pending.len();
+        self.tx_pending
+            .extend_from_slice(&(combined_len as u16).to_be_bytes());
+        let len_tag = ring_seal_in_place(
+            &self.tx_key,
+            self.tx_nonce,
+            &mut self.tx_pending[len_start..len_start + 2],
+        )?;
+        self.tx_nonce += 1;
+        self.tx_pending.extend_from_slice(&len_tag);
+
+        // 2. Encrypt payload in-place inside `tx_pending` (zero intermediate Vec allocations).
+        let body_start = self.tx_pending.len();
+        if !prefix.is_empty() {
+            self.tx_pending.extend_from_slice(prefix);
+        }
+        self.tx_pending.extend_from_slice(payload);
+        let body_tag = ring_seal_in_place(
+            &self.tx_key,
+            self.tx_nonce,
+            &mut self.tx_pending[body_start..body_start + combined_len],
+        )?;
+        self.tx_nonce += 1;
+        self.tx_pending.extend_from_slice(&body_tag);
+        Ok(())
     }
 }
 
@@ -430,41 +652,20 @@ impl AsyncWrite for ShadowsocksStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.tx_pending.is_empty() {
-            if buf.is_empty() && self.tx_prefix.is_none() {
+        let this = self.as_mut().get_mut();
+        if this.tx_pending.is_empty() {
+            if buf.is_empty() && this.tx_prefix.is_none() {
                 return Poll::Ready(Ok(0));
             }
-            let prefix = self.tx_prefix.take().unwrap_or_default();
+            let prefix = this.tx_prefix.take().unwrap_or_default();
             let max_payload = 0x3fffusize.saturating_sub(prefix.len());
             let chunk_len = buf.len().min(max_payload);
-            let combined_len = prefix.len() + chunk_len;
-            let mut frame = Vec::with_capacity(combined_len + 64);
-            if let Some(salt) = self.tx_salt.take() {
-                frame.extend_from_slice(&salt);
-            }
-            let mut len_block = (combined_len as u16).to_be_bytes().to_vec();
-            let nonce0 = self.tx_nonce;
-            aead_seal(self.kind, &self.tx_subkey, nonce0, &mut len_block)?;
-            self.tx_nonce += 1;
-            frame.extend_from_slice(&len_block);
-
-            let mut payload = Vec::with_capacity(combined_len + 16);
-            payload.extend_from_slice(&prefix);
-            payload.extend_from_slice(&buf[..chunk_len]);
-            let nonce1 = self.tx_nonce;
-            aead_seal(self.kind, &self.tx_subkey, nonce1, &mut payload)?;
-            self.tx_nonce += 1;
-            frame.extend_from_slice(&payload);
-
-            self.tx_pending = frame;
-            self.tx_pos = 0;
-            self.tx_plain_len = chunk_len;
+            this.encode_tx_chunk(&prefix, &buf[..chunk_len])?;
+            this.tx_plain_len = chunk_len;
         }
 
-        while self.tx_pos < self.tx_pending.len() {
-            let pos = self.tx_pos;
-            let slice = self.tx_pending[pos..].to_vec();
-            match Pin::new(&mut self.inner).poll_write(cx, &slice) {
+        while !this.tx_pending.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_pending) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
@@ -473,42 +674,24 @@ impl AsyncWrite for ShadowsocksStream {
                         "ss write zero",
                     )));
                 }
-                Poll::Ready(Ok(n)) => self.tx_pos += n,
+                Poll::Ready(Ok(n)) => this.tx_pending.advance(n),
             }
         }
-        let written = self.tx_plain_len;
-        self.tx_pending.clear();
-        self.tx_pos = 0;
-        self.tx_plain_len = 0;
+        let written = this.tx_plain_len;
+        this.tx_plain_len = 0;
         Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.tx_pending.is_empty() {
-            if let Some(prefix) = self.tx_prefix.take() {
-                let mut frame = Vec::with_capacity(prefix.len() + 64);
-                if let Some(salt) = self.tx_salt.take() {
-                    frame.extend_from_slice(&salt);
-                }
-                let mut len_block = (prefix.len() as u16).to_be_bytes().to_vec();
-                let nonce0 = self.tx_nonce;
-                aead_seal(self.kind, &self.tx_subkey, nonce0, &mut len_block)?;
-                self.tx_nonce += 1;
-                frame.extend_from_slice(&len_block);
-                let mut payload = prefix;
-                let nonce1 = self.tx_nonce;
-                aead_seal(self.kind, &self.tx_subkey, nonce1, &mut payload)?;
-                self.tx_nonce += 1;
-                frame.extend_from_slice(&payload);
-                self.tx_pending = frame;
-                self.tx_pos = 0;
-                self.tx_plain_len = 0;
+        let this = self.as_mut().get_mut();
+        if this.tx_pending.is_empty() {
+            if let Some(prefix) = this.tx_prefix.take() {
+                this.encode_tx_chunk(&prefix, &[])?;
+                this.tx_plain_len = 0;
             }
         }
-        while self.tx_pos < self.tx_pending.len() {
-            let pos = self.tx_pos;
-            let slice = self.tx_pending[pos..].to_vec();
-            match Pin::new(&mut self.inner).poll_write(cx, &slice) {
+        while !this.tx_pending.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_pending) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
@@ -517,13 +700,11 @@ impl AsyncWrite for ShadowsocksStream {
                         "ss flush write zero",
                     )));
                 }
-                Poll::Ready(Ok(n)) => self.tx_pos += n,
+                Poll::Ready(Ok(n)) => this.tx_pending.advance(n),
             }
         }
-        self.tx_pending.clear();
-        self.tx_pos = 0;
-        self.tx_plain_len = 0;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        this.tx_plain_len = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -537,52 +718,54 @@ impl AsyncRead for ShadowsocksStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
         loop {
-            if self.rx_pos < self.rx_plain.len() {
-                let avail = &self.rx_plain[self.rx_pos..];
-                let n = avail.len().min(buf.remaining());
-                buf.put_slice(&avail[..n]);
-                self.rx_pos += n;
-                if self.rx_pos == self.rx_plain.len() {
-                    self.rx_plain.clear();
-                    self.rx_pos = 0;
-                }
+            if !this.rx_plain.is_empty() {
+                let n = this.rx_plain.len().min(buf.remaining());
+                buf.put_slice(&this.rx_plain.split_to(n));
                 return Poll::Ready(Ok(()));
             }
 
-            // 1. Always attempt to decode complete AEAD chunks already buffered in `rx_raw`
-            // BEFORE reading from `inner` to prevent deadlocks when multiple chunks coalesce.
-            if self.rx_subkey.is_none() {
-                let klen = self.kind.key_len();
-                if self.rx_raw.len() >= klen {
-                    let salt: Vec<u8> = self.rx_raw.drain(..klen).collect();
-                    let subkey = derive_subkey(self.kind, &self.psk, &salt)
+            // 1. Decode salt once.
+            if this.rx_key.is_none() {
+                let klen = this.kind.key_len();
+                if this.rx_raw.len() >= klen {
+                    let salt = this.rx_raw.split_to(klen);
+                    let subkey = derive_subkey(this.kind, &this.psk, &salt)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    self.rx_subkey = Some(subkey);
+                    this.rx_key = Some(make_ring_key(this.kind, &subkey)?);
                 }
             }
 
-            if let Some(subkey) = self.rx_subkey.clone() {
-                if self.rx_raw.len() >= 18 {
-                    let mut len_block = self.rx_raw[..18].to_vec();
-                    aead_open(self.kind, &subkey, self.rx_nonce, &mut len_block)?;
-                    let payload_len =
-                        (u16::from_be_bytes([len_block[0], len_block[1]]) & 0x3fff) as usize;
-                    if self.rx_raw.len() >= 18 + payload_len + 16 {
-                        self.rx_raw.drain(..18);
-                        self.rx_nonce += 1;
-                        let mut payload: Vec<u8> = self.rx_raw.drain(..payload_len + 16).collect();
-                        aead_open(self.kind, &subkey, self.rx_nonce, &mut payload)?;
-                        self.rx_nonce += 1;
-                        self.rx_plain = payload;
-                        self.rx_pos = 0;
+            // 2. Decode length header ONCE per frame, then decrypt payload in-place once complete.
+            if let Some(rx_key) = &this.rx_key {
+                if this.rx_pending_payload_len.is_none() && this.rx_raw.len() >= 18 {
+                    let mut len_block = this.rx_raw.split_to(18);
+                    let plain_len_bytes =
+                        ring_open_in_place(rx_key, this.rx_nonce, &mut len_block)?;
+                    this.rx_nonce += 1;
+                    let payload_len = (u16::from_be_bytes([plain_len_bytes[0], plain_len_bytes[1]])
+                        & 0x3fff) as usize;
+                    this.rx_pending_payload_len = Some(payload_len);
+                }
+
+                if let Some(payload_len) = this.rx_pending_payload_len {
+                    let needed = payload_len + 16;
+                    if this.rx_raw.len() >= needed {
+                        let mut frame = this.rx_raw.split_to(needed);
+                        let plain_len =
+                            ring_open_in_place(rx_key, this.rx_nonce, &mut frame)?.len();
+                        this.rx_nonce += 1;
+                        this.rx_pending_payload_len = None;
+                        frame.truncate(plain_len);
+                        this.rx_plain = frame;
                         continue;
                     }
                 }
             }
 
-            if self.rx_eof {
-                if self.rx_raw.is_empty() {
+            if this.rx_eof {
+                if this.rx_raw.is_empty() && this.rx_pending_payload_len.is_none() {
                     return Poll::Ready(Ok(()));
                 }
                 return Poll::Ready(Err(io::Error::new(
@@ -591,20 +774,28 @@ impl AsyncRead for ShadowsocksStream {
                 )));
             }
 
-            // 2. Need more ciphertext from underlying transport.
-            let mut tmp = [0u8; 8192];
-            let mut rbuf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
+            // 3. Read ciphertext directly into `rx_raw` spare capacity (32 KiB chunks, zero stack copy).
+            if this.rx_raw.capacity() - this.rx_raw.len() < 16 * 1024 {
+                this.rx_raw.reserve(32 * 1024);
+            }
+            let spare_len = (this.rx_raw.capacity() - this.rx_raw.len()).min(32 * 1024);
+            let spare = &mut this.rx_raw.spare_capacity_mut()[..spare_len];
+            let mut rbuf = ReadBuf::uninit(spare);
+            let res = Pin::new(&mut this.inner).poll_read(cx, &mut rbuf);
+            let n = rbuf.filled().len();
+            match res {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {
-                    if rbuf.filled().is_empty() {
-                        self.rx_eof = true;
-                        if self.rx_raw.is_empty() {
+                    if n == 0 {
+                        this.rx_eof = true;
+                        if this.rx_raw.is_empty() && this.rx_pending_payload_len.is_none() {
                             return Poll::Ready(Ok(()));
                         }
                     } else {
-                        self.rx_raw.extend_from_slice(rbuf.filled());
+                        unsafe {
+                            this.rx_raw.advance_mut(n);
+                        }
                     }
                 }
             }
@@ -625,7 +816,10 @@ impl EndpointProber for CompatEndpointProber {
     ) -> ProbeResult {
         let fut = async {
             let parsed = url::Url::parse(probe_url)?;
-            let host = parsed.host_str().context("probe url missing host")?.to_owned();
+            let host = parsed
+                .host_str()
+                .context("probe url missing host")?
+                .to_owned();
             let is_https = parsed.scheme() == "https";
             let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
             let path = parsed.path();
@@ -665,16 +859,7 @@ impl EndpointProber for CompatEndpointProber {
             } else {
                 // Clash `unified-delay` style for HTTPS: establish proxy tunnel + TLS 1.3 first,
                 // then measure ONLY the steady-state 1-RTT HTTPS HEAD -> 204 round-trip.
-                let roots = rustls::RootCertStore {
-                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                };
-                let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
+                let connector = shared_tls_connector(false, &[])?;
                 let sni = rustls::pki_types::ServerName::try_from(host.clone())?;
                 let mut tls = connector.connect(sni, stream).await?;
 
@@ -728,7 +913,11 @@ mod tests {
     #[test]
     fn encodes_ipv4_ipv6_and_domain_headers() {
         let mut buf = Vec::new();
-        encode_socks5_addr(&TargetAddr::Domain("www.google.com".to_owned(), 443), &mut buf).unwrap();
+        encode_socks5_addr(
+            &TargetAddr::Domain("www.google.com".to_owned(), 443),
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(buf[0], 0x03);
         assert_eq!(buf[1], 14);
         assert_eq!(&buf[2..16], b"www.google.com");
@@ -769,8 +958,10 @@ mod tests {
     #[tokio::test]
     async fn shadowsocks_stream_handles_multi_chunk_coalesced_reads() {
         let (a, b) = tokio::io::duplex(64 * 1024);
-        let mut client = ShadowsocksStream::connect(Box::new(a), "aes-256-gcm", "test-pass").unwrap();
-        let mut server = ShadowsocksStream::connect(Box::new(b), "aes-256-gcm", "test-pass").unwrap();
+        let mut client =
+            ShadowsocksStream::connect(Box::new(a), "aes-256-gcm", "test-pass").unwrap();
+        let mut server =
+            ShadowsocksStream::connect(Box::new(b), "aes-256-gcm", "test-pass").unwrap();
 
         // Write 3 separate chunks before reading so ciphertext chunks coalesce on the wire.
         client.write_all(b"chunk-one|").await.unwrap();
@@ -796,8 +987,8 @@ mod tests {
             PolicyGroupSpec, PolicyRouter, ProbeScheduler, ProxyPolicyBundle, RoutingMode,
         };
 
-        let path = std::env::var("VELA_TEST_SUB_FILE")
-            .expect("set VELA_TEST_SUB_FILE=/path/to/sub.yaml");
+        let path =
+            std::env::var("VELA_TEST_SUB_FILE").expect("set VELA_TEST_SUB_FILE=/path/to/sub.yaml");
         let exclude = std::env::var("VELA_TEST_EXCLUDE_REGEX")
             .ok()
             .or_else(|| Some("免费|过期".to_owned()));
@@ -899,7 +1090,8 @@ mod tests {
         };
         router.apply_bundle(bundle, &std::collections::HashMap::new());
 
-        let scheduler = ProbeScheduler::new(router.clone(), std::sync::Arc::new(CompatEndpointProber));
+        let scheduler =
+            ProbeScheduler::new(router.clone(), std::sync::Arc::new(CompatEndpointProber));
         let results = scheduler.probe_now(Some("PROXY"), None).await;
         let alive_count = results.iter().filter(|r| r.alive).count();
         for r in &results {
@@ -926,7 +1118,11 @@ mod tests {
             other => panic!("expected Endpoint decision, got {other:?}"),
         };
         let ext = selected.external.as_ref().expect("external config");
-        let clean_sel: String = selected.name.chars().filter(|&c| (c as u32) < 0x1F000).collect();
+        let clean_sel: String = selected
+            .name
+            .chars()
+            .filter(|&c| (c as u32) < 0x1F000)
+            .collect();
         println!(
             "SELECTED_PRIMARY region={} name={}",
             selected.region,
@@ -934,12 +1130,10 @@ mod tests {
         );
 
         // Live IPv4 HTTP/1.1 check via proxy (1.1.1.1:80)
-        let mut s4 = ExternalOutboundDialer::dial_tcp(
-            ext,
-            &TargetAddr::Ip("1.1.1.1".parse().unwrap(), 80),
-        )
-        .await
-        .expect("dial IPv4 target via external proxy");
+        let mut s4 =
+            ExternalOutboundDialer::dial_tcp(ext, &TargetAddr::Ip("1.1.1.1".parse().unwrap(), 80))
+                .await
+                .expect("dial IPv4 target via external proxy");
         s4.write_all(b"HEAD /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
@@ -955,7 +1149,10 @@ mod tests {
             .unwrap_or("")
             .to_owned();
         println!("PROXY_IPV4_HTTP: {line4}");
-        assert!(line4.starts_with("HTTP/"), "unexpected IPv4 response: {line4}");
+        assert!(
+            line4.starts_with("HTTP/"),
+            "unexpected IPv4 response: {line4}"
+        );
 
         // Live Domain HTTPS TLS check via proxy (www.google.com:443)
         let s_dom = ExternalOutboundDialer::dial_tcp(
@@ -976,12 +1173,17 @@ mod tests {
         .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_cfg));
         let mut tls = connector
-            .connect(rustls::pki_types::ServerName::try_from("www.google.com").unwrap(), s_dom)
+            .connect(
+                rustls::pki_types::ServerName::try_from("www.google.com").unwrap(),
+                s_dom,
+            )
             .await
             .expect("TLS handshake over external proxy");
-        tls.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        tls.write_all(
+            b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
         tls.flush().await.unwrap();
         let mut resp_tls = vec![0u8; 256];
         let n_tls = tokio::time::timeout(Duration::from_secs(8), tls.read(&mut resp_tls))
@@ -994,7 +1196,10 @@ mod tests {
             .unwrap_or("")
             .to_owned();
         println!("PROXY_DOMAIN_HTTPS: {line_tls}");
-        assert!(line_tls.contains("204"), "expected 204 from google, got: {line_tls}");
+        assert!(
+            line_tls.contains("204"),
+            "expected 204 from google, got: {line_tls}"
+        );
 
         // Live IPv6 target check via proxy ([2606:4700:4700::1111]:80) — best-effort report if exit node has IPv6
         match tokio::time::timeout(
@@ -1012,7 +1217,9 @@ mod tests {
                     .await;
                 let _ = s6.flush().await;
                 let mut resp6 = vec![0u8; 256];
-                if let Ok(Ok(n6)) = tokio::time::timeout(Duration::from_secs(6), s6.read(&mut resp6)).await {
+                if let Ok(Ok(n6)) =
+                    tokio::time::timeout(Duration::from_secs(6), s6.read(&mut resp6)).await
+                {
                     let line6 = String::from_utf8_lossy(&resp6[..n6])
                         .lines()
                         .next()
