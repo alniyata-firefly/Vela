@@ -94,6 +94,11 @@ static WEB_CLIENT: once_cell::sync::Lazy<RwLock<Option<WebClient>>> =
 static LOCAL_CLIENT_LIFECYCLE: local_client_lifecycle::LocalClientLifecycle =
     local_client_lifecycle::LocalClientLifecycle::new();
 
+// 独立的托管组网暂停门控：与本地代理平面解耦，开启代理时不会被动拉起托管组网，
+// 代理运行期间也可随时独立关闭组网并由心跳即时告知控制器暂停下发。
+static MANAGED_MESH_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(target_os = "android"));
+
 #[cfg(target_os = "android")]
 async fn stop_current_android_networks() -> Result<(), String> {
     if let Some(lease) = ANDROID_TUN_LEASES.current() {
@@ -128,15 +133,31 @@ async fn stop_current_android_networks() -> Result<(), String> {
 async fn stop_local_client() -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        LOCAL_CLIENT_LIFECYCLE
+        MANAGED_MESH_PAUSED.store(true, std::sync::atomic::Ordering::Release);
+        let result = LOCAL_CLIENT_LIFECYCLE
             .stop(
                 std::time::Duration::from_secs(15),
                 stop_current_android_networks(),
             )
-            .await
+            .await;
+        if let Some(manager) = INSTANCE_MANAGER.read().await.clone() {
+            manager.notify_runtime_control_changed();
+        }
+        result
     }
     #[cfg(not(target_os = "android"))]
     Err("local client suspension is only supported on Android".to_owned())
+}
+
+#[tauri::command]
+async fn set_managed_mesh_paused(paused: bool) -> Result<(), String> {
+    let previous = MANAGED_MESH_PAUSED.swap(paused, std::sync::atomic::Ordering::AcqRel);
+    if previous != paused {
+        if let Some(manager) = INSTANCE_MANAGER.read().await.clone() {
+            manager.notify_runtime_control_changed();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -504,6 +525,7 @@ async fn sync_local_proxy_policy(
 
 #[tauri::command]
 async fn stop_local_mesh_instances(keep_instance_id: Option<String>) -> Result<(), String> {
+    MANAGED_MESH_PAUSED.store(true, std::sync::atomic::Ordering::Release);
     let keep_uuid = keep_instance_id
         .as_deref()
         .map(str::trim)
@@ -519,11 +541,13 @@ async fn stop_local_mesh_instances(keep_instance_id: Option<String>) -> Result<(
         .into_iter()
         .filter(|id| manager.instance(*id).is_some())
         .collect();
-    manager
+    let result = manager
         .retain_network_instances(&keep)
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    manager.notify_runtime_control_changed();
+    result
 }
 
 #[tauri::command]
@@ -1733,7 +1757,7 @@ mod manager {
     impl WebClientHooks for GuiHooks {
         fn runtime_control(&self) -> Option<vela::proto::web::RuntimeControl> {
             Some(vela::proto::web::RuntimeControl {
-                paused: cfg!(target_os = "android") && local_runtime_paused(),
+                paused: managed_mesh_paused(),
                 ..Default::default()
             })
         }
@@ -1742,7 +1766,7 @@ mod manager {
             &self,
             cfg: &vela::common::config::TomlConfigLoader,
         ) -> Result<(), String> {
-            if local_runtime_paused() {
+            if managed_mesh_paused() {
                 return Err("CLIENT_RUNTIME_PAUSED".to_owned());
             }
             let client_manager = get_client_manager!()?;
@@ -1778,14 +1802,15 @@ mod manager {
         }
     }
 
-    fn local_runtime_paused() -> bool {
+    fn managed_mesh_paused() -> bool {
         #[cfg(target_os = "android")]
         {
             super::LOCAL_CLIENT_LIFECYCLE.is_paused()
+                || super::MANAGED_MESH_PAUSED.load(std::sync::atomic::Ordering::Acquire)
         }
         #[cfg(not(target_os = "android"))]
         {
-            false
+            super::MANAGED_MESH_PAUSED.load(std::sync::atomic::Ordering::Acquire)
         }
     }
 }
@@ -2092,6 +2117,7 @@ pub fn run_gui() -> std::process::ExitCode {
             remove_network_instance,
             update_network_config_state,
             stop_local_client,
+            set_managed_mesh_paused,
             resume_local_client,
             is_local_client_enabled,
             is_local_vpn_connected,

@@ -456,6 +456,10 @@ impl<F: InstanceFactory> InstanceManager<F> {
         }
     }
 
+    pub fn notify_runtime_control_changed(&self) {
+        self.instance_state_changes.mark_changed();
+    }
+
     pub(crate) fn instance_state_generation(&self) -> usize {
         self.instance_state_changes.generation()
     }

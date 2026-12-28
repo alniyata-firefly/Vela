@@ -157,12 +157,7 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
     await exported.getByRole('button', { name: '复制', exact: true }).click();
     assert.match(await page.evaluate(() => window.__MOCK_CLIPBOARD__), /network_name = "Local lab"/);
     await exported.getByRole('button', { name: '关闭弹窗' }).click();
-    await page.getByRole('tab', { name: 'VPN Portal', exact: true }).click(); await page.getByText('mock-phone', { exact: true }).waitFor();
-    await page.getByRole('button', { name: '客户端配置' }).click();
-    const portal = page.getByRole('dialog', { name: '客户端配置' }); await portal.locator('img').waitFor();
-    await portal.getByRole('button', { name: '复制', exact: true }).click();
-    assert.match(await page.evaluate(() => window.__MOCK_CLIPBOARD__), /Endpoint = 192\.0\.2\.10:22022/);
-    await portal.getByRole('button', { name: '关闭弹窗' }).click();
+    assert.equal(await page.getByRole('tab', { name: 'VPN Portal', exact: true }).count(), 0);
     if (scenario.platform === 'android') {
       await page.evaluate(() => { window.__MOCK_IMPORTED_CONFIG__ = { ...window.__MOCK_CONFIGS__['11111111-1111-4111-8111-111111111111'],
         network_name: 'Imported desktop config', bind_device: true, uplink: { mode: 'manual', interfaces: ['legacy-eth0'] } }; });

@@ -1,11 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  initWebClient,
   queryProxyRuntime,
   runNetworkInstance,
   selectProxyGroupTarget,
   setCompatTunMtu,
+  setManagedMeshPaused,
   stopLocalMeshInstances,
   syncLocalProxyPolicy,
   type GuiProxyRuntimeSnapshot,
@@ -106,6 +106,7 @@ export function App() {
   const [importing, setImporting] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState(false);
+  const [meshRequested, setMeshRequested] = useState(false);
 
   const selectedRef = useRef(selected);
   const busyRef = useRef(false);
@@ -121,6 +122,7 @@ export function App() {
   const proxyEnabled = localProxyConfig.enabled && !(localAndroid && snapshot.clientPaused);
   const meshEnabled =
     (meshRunningCount > 0 && !(localAndroid && snapshot.clientPaused)) ||
+    (meshRequested && !(localAndroid && snapshot.clientPaused)) ||
     (localAndroid &&
       !snapshot.clientPaused &&
       !proxyEnabled &&
@@ -165,6 +167,12 @@ export function App() {
       ).catch(() => {});
     }
   }, [networks, snapshot.platform, t]);
+
+  useEffect(() => {
+    if (localAndroid && snapshot.clientPaused && meshRequested) {
+      setMeshRequested(false);
+    }
+  }, [localAndroid, snapshot.clientPaused, meshRequested]);
 
   useEffect(() => {
     if (selected) saveLastNetworkInstanceId(selected);
@@ -222,9 +230,10 @@ export function App() {
             await client.update_network_instance_state(existing.id, true).catch(() => {});
           }
         }
+        saveEnabledNetworks(loadEnabledNetworks().filter(id => id !== LOCAL_PROXY_INSTANCE_ID));
         if (localAndroid) {
           const hasRunningMesh = currentRows.some(item => !isProxyPlaneRow(item) && item.running);
-          if (!hasRunningMesh && !snapshot.clientPaused) {
+          if (!hasRunningMesh && !meshRequested && !snapshot.clientPaused) {
             await session.stopLocalClient();
           } else if (existing?.running) {
             await syncMobileVpnService().catch(() => {});
@@ -236,7 +245,7 @@ export function App() {
       const snap = await queryProxyRuntime(targetId, false);
       if (snap) setProxyRuntime(snap);
     },
-    [client, localAndroid, session, snapshot.clientPaused],
+    [client, localAndroid, meshRequested, session, snapshot.clientPaused],
   );
 
   useEffect(() => {
@@ -335,6 +344,7 @@ export function App() {
     }
     await runMutation(async () => {
       if (nextRunning) {
+        setMeshRequested(true);
         const keepProxyDisabled =
           !localProxyConfig.enabled || (localAndroid && snapshot.clientPaused && !proxyPlaneRow?.running);
         if (keepProxyDisabled && localProxyConfig.enabled) {
@@ -345,16 +355,16 @@ export function App() {
         if (keepProxyDisabled) {
           saveEnabledNetworks(loadEnabledNetworks().filter(id => id !== activeProxyInstanceId));
         }
+        if (localAndroid && !keepProxyDisabled) {
+          const configuredMtu = localProxyConfig.network.tunMtu || 9000;
+          await setCompatTunMtu(Math.min(configuredMtu, 1300)).catch(() => {});
+        }
+        await setManagedMeshPaused(false);
         if (localAndroid && snapshot.clientPaused) {
           await session.startLocalClient({
             excludeInstanceIds: keepProxyDisabled ? [activeProxyInstanceId] : undefined,
           });
           return;
-        }
-        if (localAndroid && controllableMesh.length === 0 && snapshot.mode.config_server_url) {
-          // Proxy kept clientPaused=false while Mesh was previously stopped; re-sync the
-          // management web client so controller-assigned Mesh instances come back online.
-          await initWebClient(snapshot.mode.config_server_url, snapshot.mode.config_server_public_key).catch(() => {});
         }
         for (const item of controllableMesh) {
           if (!item.running) {
@@ -370,6 +380,8 @@ export function App() {
           await session.refreshVpnState();
         }
       } else {
+        setMeshRequested(false);
+        await setManagedMeshPaused(true);
         const keepProxyId = localProxyConfig.enabled && proxyPlaneRow?.running ? activeProxyInstanceId : undefined;
         if (localAndroid && !keepProxyId) {
           await session.stopLocalClient();
@@ -381,10 +393,14 @@ export function App() {
           }
         }
         const hasManagedRunning = meshNetworks.some(item => item.running && Api.isManagedNetwork(item.meta));
-        if (hasManagedRunning) {
+        if (hasManagedRunning || snapshot.mode.config_server_url) {
           await stopLocalMeshInstances(keepProxyId).catch(() => {});
         }
         if (localAndroid) {
+          if (keepProxyId) {
+            const configuredMtu = localProxyConfig.network.tunMtu || 9000;
+            await setCompatTunMtu(configuredMtu).catch(() => {});
+          }
           await syncMobileVpnService(keepProxyId ? { preferredInstanceId: keepProxyId } : {}).catch(() => {});
           await session.refreshVpnState();
         }
@@ -708,8 +724,6 @@ export function App() {
                       id={row.id}
                       info={info}
                       running={row.running}
-                      client={client}
-                      readOnly={!canEdit}
                     />
                   ) : (
                     <Empty title={t('noSelection')} />

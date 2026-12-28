@@ -4,7 +4,6 @@ import type { UplinkInventoryLoader } from '../../../../vela-web/frontend-lib/sr
 import {
   ENCRYPTION_ALGORITHMS,
   isConfigRecord,
-  MAX_VPN_PORTAL_CLIENTS,
   NODE_BOOLEAN_FLAGS,
   NODE_PROTOCOLS,
   nodeList,
@@ -142,20 +141,6 @@ function OptionalListField({
   );
 }
 
-function buildEnabledPortal(current: unknown): NodeConfigRecord {
-  const portal = patchNodeRecord(current, { enabled: true });
-  if (!portal.wireguard_listen) portal.wireguard_listen = '0.0.0.0:22022';
-  if (!Array.isArray(portal.clients)) portal.clients = [];
-  if (!portal.wireguard_private_key) {
-    // 按 RFC 7748 对 Curve25519 私钥做位裁剪后再编码为 Base64。
-    const key = crypto.getRandomValues(new Uint8Array(32));
-    key[0] &= 248;
-    key[31] = (key[31] & 127) | 64;
-    portal.wireguard_private_key = btoa(String.fromCharCode(...key));
-  }
-  return portal;
-}
-
 export function NodeParameters({
   mode,
   value,
@@ -287,11 +272,6 @@ export function NodeParameters({
   const uplink = isConfigRecord(value.uplink) ? value.uplink : undefined;
   const uplinkMode = uplink?.mode === 'manual' ? 'manual' : 'auto';
   const forwards = Array.isArray(value.port_forwards) ? value.port_forwards : [];
-  const portal = isConfigRecord(value.vpn_portal_config) ? value.vpn_portal_config : undefined;
-  const clients = Array.isArray(portal?.clients) ? portal.clients : [];
-  const patchPortal = (patch: NodeConfigRecord) => onPatch({ vpn_portal_config: patchNodeRecord(portal, patch) });
-  const patchClient = (index: number, patch: NodeConfigRecord) =>
-    patchPortal({ clients: patchNodeRow(clients, index, patch) });
 
   return (
     <div className="node-parameters form-stack">
@@ -585,109 +565,6 @@ export function NodeParameters({
             {t('actions.addForward')}
           </Button>
         </div>
-      </fieldset>
-
-      <fieldset className="node-parameter-section form-stack" disabled={busy}>
-        <legend>{t('sections.portal')}</legend>
-        {errorAt('vpn_portal_config') && (
-          <p role="alert" className="field-error">
-            {errorAt('vpn_portal_config')}
-          </p>
-        )}
-        <label className="check-row">
-          <input
-            type="checkbox"
-            checked={!!portal && portal.enabled !== false}
-            onChange={event =>
-              onPatch({
-                vpn_portal_config: event.target.checked
-                  ? buildEnabledPortal(portal)
-                  : patchNodeRecord(portal, { enabled: false }),
-              })
-            }
-          />
-          <span>{fieldLabel('vpn_portal_enabled')}</span>
-        </label>
-        {errorAt('vpn_portal_config.enabled') && (
-          <p role="alert" className="field-error">
-            {errorAt('vpn_portal_config.enabled')}
-          </p>
-        )}
-        {portal && (
-          <>
-            <Field label={fieldLabel('wireguard_listen')} error={errorAt('vpn_portal_config.wireguard_listen')}>
-              <TextDraft
-                label={fieldLabel('wireguard_listen')}
-                value={formatText(portal.wireguard_listen)}
-                busy={busy}
-                onChange={text => patchPortal({ wireguard_listen: text })}
-              />
-            </Field>
-            {errorAt('vpn_portal_config.clients') && (
-              <p role="alert" className="field-error">
-                {errorAt('vpn_portal_config.clients')}
-              </p>
-            )}
-            <div className="node-row-list">
-              {clients.map((item, index) => {
-                const row = isConfigRecord(item) ? item : {};
-                const path = `vpn_portal_config.clients.${index}`;
-                return (
-                  <fieldset key={index} className="node-parameter-row form-stack">
-                    <legend>{t('rows.client', { index: index + 1 })}</legend>
-                    {errorAt(path) && (
-                      <p role="alert" className="field-error">
-                        {errorAt(path)}
-                      </p>
-                    )}
-                    <div className="form-grid">
-                      {(['name', 'virtual_ip'] as const).map(key => (
-                        <Field key={key} label={fieldLabel(`client_${key}`)} error={errorAt(`${path}.${key}`)}>
-                          <TextDraft
-                            label={t('rows.field', { index: index + 1, field: fieldLabel(`client_${key}`) })}
-                            value={formatText(row[key])}
-                            busy={busy}
-                            onChange={text => patchClient(index, { [key]: text })}
-                          />
-                        </Field>
-                      ))}
-                    </div>
-                    <Field label={fieldLabel('client_groups')} error={errorAt(`${path}.groups`)}>
-                      <TextDraft
-                        label={t('rows.field', { index: index + 1, field: fieldLabel('client_groups') })}
-                        value={formatList(row.groups)}
-                        multiline
-                        busy={busy}
-                        onChange={text => patchClient(index, { groups: nodeList(text) })}
-                      />
-                    </Field>
-                    <div className="actions">
-                      <Button
-                        type="button"
-                        tone="danger"
-                        icon="trash"
-                        aria-label={t('actions.removeClient', { index: index + 1 })}
-                        onClick={() => patchPortal({ clients: clients.filter((_, rowIndex) => rowIndex !== index) })}
-                      >
-                        {t('actions.remove')}
-                      </Button>
-                    </div>
-                  </fieldset>
-                );
-              })}
-            </div>
-            <div className="actions">
-              <Button
-                type="button"
-                icon="plus"
-                disabled={clients.length >= MAX_VPN_PORTAL_CLIENTS}
-                onClick={() => patchPortal({ clients: [...clients, { name: '', virtual_ip: '', groups: [] }] })}
-              >
-                {t('actions.addClient')}
-              </Button>
-            </div>
-          </>
-        )}
       </fieldset>
     </div>
   );

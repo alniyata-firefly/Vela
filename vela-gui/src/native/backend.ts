@@ -237,6 +237,8 @@ export const isWebClientConnected = () => invoke<boolean>('is_web_client_connect
 export const getWebClientStatus = () => invoke<ManagementConnectionState>('get_web_client_status')
 export const getManagementDeviceId = () => invoke<string>('get_management_device_id')
 export const stopLocalClient = () => invoke<void>('stop_local_client')
+export const setManagedMeshPaused = (paused: boolean) =>
+  invoke<void>('set_managed_mesh_paused', { paused }).catch(() => undefined)
 export const stopLocalMeshInstances = (keepInstanceId?: string) =>
   invoke<void>('stop_local_mesh_instances', { keepInstanceId: keepInstanceId ?? null })
 export const resumeLocalClient = () => invoke<void>('resume_local_client')

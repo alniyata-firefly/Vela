@@ -1815,6 +1815,33 @@ describe('shared mobile TUN configuration', () => {
       expect(lastReq.mtu).toBe(1300)
       expect(lastReq.httpProxyHost).toBeUndefined()
       expect(lastReq.httpProxyPort).toBeUndefined()
+
+      // Passive Mesh start or DHCP update while Proxy already owns tun0 also reconciles shared TUN!
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID], rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'], dns: '172.19.0.2',
+      })
+      await vpn.syncMobileVpnService({ preferredInstanceId: LOCAL_PROXY_INSTANCE_ID })
+      expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+        instanceId: LOCAL_PROXY_INSTANCE_ID,
+        mtu: 9000,
+        httpProxyHost: '127.0.0.1',
+        httpProxyPort: 7890,
+      }))
+
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID], rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'], dns: '172.19.0.2',
+      })
+      await vpn.onNetworkInstanceChange('mesh-1', { passive: true })
+      const passiveReq = mocks.startVpn.mock.calls.at(-1)?.[0] as Record<string, unknown>
+      expect(passiveReq.instanceId).toBe(LOCAL_PROXY_INSTANCE_ID)
+      expect(passiveReq.mtu).toBe(1300)
+      expect(passiveReq.httpProxyHost).toBeUndefined()
     } finally {
       vi.unstubAllGlobals()
     }

@@ -416,4 +416,54 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });
+
+  await context.test('Android proxy and managed mesh switches stay completely independent across all 4 states', async () => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(10000);
+    const errors = []; page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.addInitScript(installMockTauri, { platform: 'android', managedOnly: true });
+      await page.addInitScript(() => {
+        localStorage.setItem('app_mode', JSON.stringify({ mode: 'normal', config_server_url: `udp://example.invalid:22020/${'A'.repeat(43)}` }));
+      });
+      await page.goto(address); await waitIdle(page);
+      const header = page.locator('.client-topbar .status');
+      await header.getByText('VPN 未连接', { exact: true }).waitFor();
+
+      // 1. Enable Proxy ONLY -> managed mesh must stay paused and OFF even after controller refresh
+      await nav(page, '代理').click();
+      await page.getByRole('button', { name: '开启代理', exact: true }).click();
+      await page.getByRole('button', { name: '关闭代理', exact: true }).waitFor();
+      await page.evaluate(() => window.__MOCK_CONTROLLER_REFRESH__({ rename: false }));
+      assert.equal(await page.evaluate(() => window.__MOCK_MANAGED_MESH_PAUSED__), true);
+      await nav(page, '网络').click();
+      await page.getByRole('button', { name: '连接', exact: true }).waitFor();
+
+      // 2. Enable Mesh while Proxy is ON -> both planes run together
+      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await page.getByRole('button', { name: '断开', exact: true }).waitFor();
+      await page.waitForFunction(() => window.__MOCK_MANAGED_MESH_PAUSED__ === false);
+      await page.waitForFunction(async () => {
+        const res = await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids');
+        return res.running_inst_ids.length >= 2;
+      });
+
+      // 3. Close Mesh independently while Proxy stays ON -> controller refresh must NOT revive Mesh!
+      await page.getByRole('button', { name: '断开', exact: true }).click();
+      await page.getByRole('button', { name: '连接', exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => window.__MOCK_MANAGED_MESH_PAUSED__), true);
+      await page.evaluate(() => window.__MOCK_CONTROLLER_REFRESH__({ rename: false }));
+      const afterMeshClose = await page.evaluate(async () =>
+        (await window.__TAURI_INTERNALS__.invoke('list_network_instance_ids')).running_inst_ids);
+      assert.equal(afterMeshClose.length, 1, 'only local proxy instance must remain running after closing mesh');
+      await nav(page, '代理').click();
+      await page.getByRole('button', { name: '关闭代理', exact: true }).waitFor();
+
+      // 4. Close Proxy -> clean full stop while management stays authenticated
+      await page.getByRole('button', { name: '关闭代理', exact: true }).click();
+      await page.getByRole('button', { name: '开启代理', exact: true }).waitFor();
+      await header.getByText('VPN 未连接', { exact: true }).waitFor();
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
 });

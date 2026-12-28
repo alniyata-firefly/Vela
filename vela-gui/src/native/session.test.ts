@@ -10,7 +10,7 @@ const fixture = vi.hoisted(() => ({
   vpnError: undefined as string | undefined,
   vpnFailure: undefined as string | undefined,
   cancelPendingMobileVpnStart: vi.fn(),
-  stopLocalClient: vi.fn(), resumeLocalClient: vi.fn(), suspendMobileVpnService: vi.fn(), resumeMobileVpnService: vi.fn(),
+  stopLocalClient: vi.fn(), setManagedMeshPaused: vi.fn(), resumeLocalClient: vi.fn(), suspendMobileVpnService: vi.fn(), resumeMobileVpnService: vi.fn(),
   consumePendingMobileVpnTileAction: vi.fn(), syncMobileVpnService: vi.fn(),
   initMobileManagementService: vi.fn(), observeMobileVpnService: vi.fn(),
   executeVpnTileAction: vi.fn(),
@@ -29,7 +29,7 @@ vi.mock('./backend', () => ({
   isClientRunning: fixture.isClientRunning, isWebClientConnected: async () => true,
   getWebClientStatus: async () => fixture.managementState,
   listNetworkInstanceIds: async () => ({ running_inst_ids: [], disabled_inst_ids: [] }),
-  stopLocalClient: fixture.stopLocalClient, resumeLocalClient: fixture.resumeLocalClient,
+  stopLocalClient: fixture.stopLocalClient, setManagedMeshPaused: fixture.setManagedMeshPaused, resumeLocalClient: fixture.resumeLocalClient,
   isLocalClientEnabled: async () => fixture.nativeEnabled,
 }))
 vi.mock('./storage', () => ({
@@ -790,6 +790,30 @@ describe('native client lifecycle boundaries', () => {
     expect(fixture.status).toBe('Stopped')
     expect(fixture.setServiceStatus).not.toHaveBeenCalledWith(true)
     expect(session.getSnapshot().connected).toBe(false)
+    session.dispose()
+  })
+
+  it('keeps managed mesh paused when resuming Android solely for proxy and unpauses it for mesh start', async () => {
+    fixture.platform = 'android'
+    fixture.mode = { mode: 'normal', config_server_url: `udp://192.0.2.10:22020/${'A'.repeat(43)}` }
+    fixture.nativeEnabled = false
+    fixture.paused = true
+    fixture.executeVpnTileAction.mockResolvedValue({ action: 'start', changed: false })
+    const { NativeSession } = await import('./session')
+    const session = new NativeSession()
+    await session.initialize()
+
+    const order: string[] = []
+    fixture.setManagedMeshPaused.mockImplementation(async (paused: boolean) => { order.push(`mesh_paused:${paused}`) })
+    fixture.resumeLocalClient.mockImplementation(async () => { order.push('resume') })
+
+    await session.ensureLocalClientResumed()
+    expect(order).toEqual(['mesh_paused:true', 'resume'])
+
+    order.length = 0
+    await session.stopLocalClient()
+    await session.startLocalClient({ excludeInstanceIds: ['00000000-0000-4000-8000-000000000001'] })
+    expect(order).toEqual(['mesh_paused:false', 'resume'])
     session.dispose()
   })
 })

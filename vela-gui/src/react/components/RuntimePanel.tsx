@@ -1,7 +1,6 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { latencyMs, lossRate } from '../../../../vela-web/frontend-lib/src/modules/statusDisplay';
-import type { GUIRemoteClient } from '../../native/bridge';
 import { runtimeIpv4Label, runtimeNextHopLabel } from '../lib/runtime-routes';
 import { NetworkTypes, RuntimeDisplay, Utils } from '../lib/shared';
 import { connectionTotal, TrafficHistory, type TrafficPoint } from '../lib/traffic-history';
@@ -9,11 +8,7 @@ import { FecStatus } from './FecStatus';
 import { TrafficChart } from './TrafficChart';
 import { Empty, Tabs } from './ui';
 
-const PortalPanel = lazy(() =>
-  import('./PortalPanel').then(module => ({ default: module.PortalPanel })),
-);
-
-const RUNTIME_TABS = ['overview', 'connections', 'routes', 'events', 'portal'] as const;
+const RUNTIME_TABS = ['overview', 'connections', 'routes', 'events'] as const;
 
 const CONNECTION_COLUMNS = [
   'hostname',
@@ -38,14 +33,10 @@ export function RuntimePanel({
   id,
   info,
   running,
-  client,
-  readOnly,
 }: {
   id: string;
   info?: NetworkTypes.NetworkInstanceRunningInfo;
   running: boolean;
-  client: GUIRemoteClient;
-  readOnly: boolean;
 }) {
   const { t } = useTranslation('client');
   const [activeTab, setActiveTab] = useState('overview');
@@ -262,12 +253,6 @@ export function RuntimePanel({
             <Empty title={t('resourceUnavailable')} />
           )}
         </div>
-      )}
-
-      {activeTab === 'portal' && (
-        <Suspense fallback={<div className="loading">{t('common:busy')}</div>}>
-          <PortalPanel id={id} info={info} client={client} readOnly={readOnly} />
-        </Suspense>
       )}
     </div>
   );

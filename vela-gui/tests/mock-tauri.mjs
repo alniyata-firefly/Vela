@@ -35,7 +35,9 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
   // Remembered configuration is independent from this native process's intent.
   if (localStorage.getItem('enabled_networks') === null) localStorage.setItem('enabled_networks', JSON.stringify(Object.keys(configs)));
   let nativeEnabled = initiallyEnabled, rpcReady = initiallyEnabled, nextTunFd = 10;
+  let managedMeshPaused = platform === 'android' && !warmNativeEnabled;
   window.__MOCK_LOCAL_CLIENT_PAUSED__ = !nativeEnabled;
+  window.__MOCK_MANAGED_MESH_PAUSED__ = managedMeshPaused;
   window.__MOCK_NATIVE_ENABLED__ = nativeEnabled;
   window.__MOCK_RPC_READY__ = rpcReady;
   window.__MOCK_MANAGEMENT_CONNECTED__ = initiallyEnabled;
@@ -73,7 +75,7 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
     if (!configs[managedId]) return;
     if (rename) configs[managedId] = { ...configs[managedId], network_name: 'Managed refresh while VPN disconnected' };
     const authorized = !window.__MOCK_MANAGEMENT_STATUS__ || window.__MOCK_MANAGEMENT_STATUS__ === 'authorized';
-    const runtimeAllowed = window.__MOCK_MANAGEMENT_CONNECTED__ && authorized && (platform !== 'android' || nativeEnabled);
+    const runtimeAllowed = window.__MOCK_MANAGEMENT_CONNECTED__ && authorized && !managedMeshPaused && (platform !== 'android' || nativeEnabled);
     if (runtimeAllowed) running.add(managedId);
     const updated = Object.values(configs).map(config => ({ config, source: sources[config.instance_id] || 'user' }));
     if (platform === 'android' && readAndroidSnapshot()) {
@@ -165,7 +167,11 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
       if (command === 'is_local_client_enabled') return nativeEnabled;
       if (command === 'is_local_vpn_connected') return vpnConnected();
       if (command === 'get_local_vpn_status') return vpnConnected() ? structuredClone(nativeVpn) : { running: false, state: 'stopped', established: false };
-      if (command === 'stop_local_client') { nativeEnabled = false; window.__MOCK_NATIVE_ENABLED__ = false; window.__MOCK_LOCAL_CLIENT_PAUSED__ = true; if (window.__MOCK_FAIL_CORE_STOP__) throw new Error('synthetic Core cleanup failure'); running.clear(); delete window.__MOCK_TUN_BINDING__; return; }
+      if (command === 'stop_local_client') { nativeEnabled = false; managedMeshPaused = true; window.__MOCK_MANAGED_MESH_PAUSED__ = true; window.__MOCK_NATIVE_ENABLED__ = false; window.__MOCK_LOCAL_CLIENT_PAUSED__ = true; if (window.__MOCK_FAIL_CORE_STOP__) throw new Error('synthetic Core cleanup failure'); running.clear(); delete window.__MOCK_TUN_BINDING__; return; }
+      if (command === 'set_managed_mesh_paused') { managedMeshPaused = !!args.paused; window.__MOCK_MANAGED_MESH_PAUSED__ = managedMeshPaused; if (!managedMeshPaused && (platform !== 'android' || nativeEnabled)) scheduleController(); return; }
+      if (command === 'stop_local_mesh_instances') { managedMeshPaused = true; window.__MOCK_MANAGED_MESH_PAUSED__ = true; const keep = args.keepInstanceId; for (const id of [...running]) if (id !== keep) running.delete(id); return; }
+      if (command === 'set_compat_tun_mtu' || command === 'sync_local_proxy_policy' || command === 'select_proxy_group_target') return { accepted: true };
+      if (command === 'query_proxy_runtime') return { enabled: running.has(args.instanceId), active_group: 'Proxy', active_node: 'HK-1', groups: [], connections: [] };
       if (command === 'resume_local_client') { nativeEnabled = true; window.__MOCK_NATIVE_ENABLED__ = true; window.__MOCK_LOCAL_CLIENT_PAUSED__ = false; scheduleController(); return; }
       if (command === 'is_client_running') return rpcReady;
       if (command === 'is_web_client_connected') return window.__MOCK_MANAGEMENT_CONNECTED__;
@@ -179,7 +185,7 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
         window.__MOCK_MANAGEMENT_CONNECTED__ = !!args.url;
         // Managed networks return through controller reconciliation, not the
         // local GUI's enabled-network restoration during load_configs.
-        if (args.url && (!window.__MOCK_MANAGEMENT_STATUS__ || window.__MOCK_MANAGEMENT_STATUS__ === 'authorized') && (platform !== 'android' || nativeEnabled))
+        if (args.url && (!window.__MOCK_MANAGEMENT_STATUS__ || window.__MOCK_MANAGEMENT_STATUS__ === 'authorized') && !managedMeshPaused && (platform !== 'android' || nativeEnabled))
           for (const [id, source] of Object.entries(sources)) if (source === 'web' && configs[id]) running.add(id);
         return;
       }

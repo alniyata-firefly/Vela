@@ -503,6 +503,8 @@ export class NativeSession {
     return this.serial(async () => {
       if (this.snapshot.platform !== 'android' || this.snapshot.mode.mode !== 'normal') return
       if (this.localStopIncomplete) await this.pauseLocalClient()
+      // 仅启动本地代理时保持托管组网暂停，防止控制器在恢复本地客户端后被动拉起组网。
+      await backend.setManagedMeshPaused(true)
       await backend.resumeLocalClient()
       await resumeMobileVpnService()
       if (!this.snapshot.connected) await this.connect(cloneMode(this.snapshot.mode))
@@ -545,6 +547,7 @@ export class NativeSession {
         assertIntent()
         this.vpnConnectionDeadline = Date.now() + VPN_CONNECTION_TIMEOUT_MS
         this.patch({ vpnTransition: 'connecting' })
+        await backend.setManagedMeshPaused(false)
         await backend.resumeLocalClient()
         assertIntent()
         await resumeMobileVpnService()

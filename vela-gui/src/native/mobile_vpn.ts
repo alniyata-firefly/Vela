@@ -938,7 +938,17 @@ export async function onNetworkInstanceChange(instanceId: string, options: { str
   if (vpnServiceSuspended) return
   // Core management can run several instances. A background post-run event
   // may refresh the chosen TUN, but cannot choose a different VPN owner.
-  if (options.passive && (!instanceId || (desiredVpnInstanceId !== instanceId && !(pendingVpnSelection && !desiredVpnInstanceId)))) return
+  if (options.passive && (!instanceId || (desiredVpnInstanceId !== instanceId && !(pendingVpnSelection && !desiredVpnInstanceId)))) {
+    if (
+      instanceId
+      && desiredVpnInstanceId === LOCAL_PROXY_INSTANCE_ID
+      && instanceId !== LOCAL_PROXY_INSTANCE_ID
+      && curVpnStatus.running
+    ) {
+      await onNetworkInstanceUpdate(desiredVpnInstanceId)
+    }
+    return
+  }
   if (options.passive && pendingVpnSelection && !desiredVpnInstanceId) {
     const generation = vpnReconcileGeneration
     if (await isNoTunEnabled(instanceId)) return
@@ -977,11 +987,17 @@ export async function onNetworkInstanceChange(instanceId: string, options: { str
 
 export async function onNetworkInstanceUpdate(instanceId: string) {
   if (vpnServiceSuspended) return
-  if (!instanceId || instanceId !== desiredVpnInstanceId)
+  if (!instanceId) return
+  const targetId = instanceId === desiredVpnInstanceId
+    ? instanceId
+    : desiredVpnInstanceId === LOCAL_PROXY_INSTANCE_ID && curVpnStatus.running
+      ? desiredVpnInstanceId
+      : undefined
+  if (!targetId)
     return
 
-  const generation = beginVpnReconcile(instanceId)
-  await enqueueVpnUpdate(instanceId, generation)
+  const generation = beginVpnReconcile(targetId)
+  await enqueueVpnUpdate(targetId, generation)
 }
 
 async function isNoTunEnabled(instanceId: string | undefined) {
