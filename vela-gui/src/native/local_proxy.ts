@@ -1,5 +1,6 @@
 import * as NetworkTypes from '../../../vela-web/frontend-lib/src/types/network'
 import { importLocalProxySubscription } from './backend'
+import { parseAuthorityUrl } from './url_compat'
 
 export const LOCAL_PROXY_STORAGE_KEY = 'vela.local_proxy.v1'
 export const LOCAL_PROXY_INSTANCE_ID = '00000000-0000-4000-8000-000000000001'
@@ -88,8 +89,11 @@ export interface LocalProxyRule {
   target: string
 }
 
+export type LocalDnsUpstreamStrategy = 'race' | 'fallback'
+
 export interface LocalProxyDnsConfig {
   mode: LocalDnsMode
+  upstreamStrategy: LocalDnsUpstreamStrategy
   domesticServer: string
   remoteServer: string
   fakeipV4Range: string
@@ -203,8 +207,9 @@ export function defaultLocalProxyConfig(): LocalProxyConfig {
     },
     dns: {
       mode: 'real_ip',
-      domesticServer: '223.5.5.5',
-      remoteServer: 'https://dns.google/dns-query',
+      upstreamStrategy: 'race',
+      domesticServer: '223.5.5.5\n119.29.29.29',
+      remoteServer: 'https://dns.google/dns-query\nhttps://1.1.1.1/dns-query',
       fakeipV4Range: '198.18.0.0/15',
       fakeipV6Range: 'fc00:f853:ccd:e793::/64',
       fakeipTtlSecs: 5,
@@ -261,6 +266,7 @@ export function normalizeLocalProxyConfig(parsed?: Partial<LocalProxyConfig> | n
     dns: {
       ...base.dns,
       ...(parsed.dns ?? {}),
+      upstreamStrategy: parsed.dns?.upstreamStrategy === 'fallback' ? 'fallback' : 'race',
       fakeipTtlSecs: Math.max(1, Math.min(300, Number(parsed.dns?.fakeipTtlSecs ?? base.dns.fakeipTtlSecs) || 5)),
     },
     probe: {
@@ -415,7 +421,7 @@ function parseDnsUpstreamSpec(tag: string, raw: string, detour?: string) {
   }
   if (value.startsWith('tls://')) {
     try {
-      const u = new URL(value)
+      const u = parseAuthorityUrl(value)
       return {
         type: 'tls',
         tag,
@@ -443,6 +449,59 @@ function parseDnsUpstreamSpec(tag: string, raw: string, detour?: string) {
     server_port,
     ...(detour ? { detour } : {}),
   }
+}
+
+export function parseDnsUpstreamList(raw: string, fallback = '223.5.5.5'): string[] {
+  const seen = new Set<string>()
+  const list: string[] = []
+  for (const part of raw.split(/[\r\n,;]+/)) {
+    const trimmed = part.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    list.push(trimmed)
+  }
+  return list.length > 0 ? list : [fallback]
+}
+
+export function toggleDnsUpstreamInText(raw: string, value: string): string {
+  const seen = new Set<string>()
+  const list: string[] = []
+  for (const part of raw.split(/[\r\n,;]+/)) {
+    const trimmed = part.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    list.push(trimmed)
+  }
+  const idx = list.indexOf(value)
+  if (idx >= 0) {
+    if (list.length > 1) list.splice(idx, 1)
+  } else {
+    list.push(value)
+  }
+  return list.join('\n')
+}
+
+function buildDnsUpstreamSpecs(
+  tag: string,
+  raw: string,
+  fallback: string,
+  strategy: LocalDnsUpstreamStrategy,
+  detour?: string,
+): Array<Record<string, unknown>> {
+  const list = parseDnsUpstreamList(raw, fallback)
+  if (list.length === 1) {
+    return [parseDnsUpstreamSpec(tag, list[0], detour)]
+  }
+  const memberTags = list.map((_, idx) => `${tag}-${idx}`)
+  return [
+    ...list.map((entry, idx) => parseDnsUpstreamSpec(memberTags[idx], entry, detour)),
+    {
+      type: 'group',
+      tag,
+      servers: memberTags,
+      strategy,
+    },
+  ]
 }
 
 export interface CompileLocalProxyBundleOptions {
@@ -606,8 +665,19 @@ export function compileLocalProxyBundle(
 
   const dnsServers = [
     { type: 'magic_dns', tag: 'magic-dns', accept_search_domain: true },
-    parseDnsUpstreamSpec('direct-dns', normalized.dns.domesticServer),
-    parseDnsUpstreamSpec('remote-dns', normalized.dns.remoteServer, compiledGroups[0]?.name ?? 'PROXY'),
+    ...buildDnsUpstreamSpecs(
+      'direct-dns',
+      normalized.dns.domesticServer,
+      '223.5.5.5',
+      normalized.dns.upstreamStrategy,
+    ),
+    ...buildDnsUpstreamSpecs(
+      'remote-dns',
+      normalized.dns.remoteServer,
+      'https://dns.google/dns-query',
+      normalized.dns.upstreamStrategy,
+      compiledGroups[0]?.name ?? 'PROXY',
+    ),
     {
       type: 'fake_ip',
       tag: 'fakeip',
@@ -764,9 +834,9 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
     }
   }
 
-  let url: URL
+  let url: ReturnType<typeof parseAuthorityUrl>
   try {
-    url = new URL(trimmed)
+    url = parseAuthorityUrl(trimmed)
   } catch {
     return null
   }

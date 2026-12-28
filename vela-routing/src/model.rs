@@ -351,6 +351,16 @@ fn default_ruleset_update_secs() -> u64 {
 }
 
 /// sing-box 1.12+ style unified DNS server specification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsGroupStrategy {
+    /// Query all member servers concurrently and return the first valid response.
+    #[default]
+    Race,
+    /// Query member servers sequentially and fail over on error or SERVFAIL/REFUSED.
+    Fallback,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DnsServerSpec {
@@ -409,6 +419,13 @@ pub enum DnsServerSpec {
         #[serde(default)]
         records: BTreeMap<String, Vec<IpAddr>>,
     },
+    Group {
+        tag: String,
+        #[serde(default)]
+        servers: Vec<String>,
+        #[serde(default)]
+        strategy: DnsGroupStrategy,
+    },
 }
 
 impl DnsServerSpec {
@@ -421,7 +438,8 @@ impl DnsServerSpec {
             | Self::Https { tag, .. }
             | Self::FakeIp { tag, .. }
             | Self::Reject { tag }
-            | Self::Predefined { tag, .. } => tag,
+            | Self::Predefined { tag, .. }
+            | Self::Group { tag, .. } => tag,
         }
     }
 }

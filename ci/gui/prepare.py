@@ -14,7 +14,7 @@ from frontend_assets import Head, freeze_frontend
 
 TARGETS = {'x86_64-pc-windows-msvc', 'x86_64-apple-darwin', 'aarch64-apple-darwin'}
 IDENTIFIER = 'com.kkrainbow.easytier'
-PRODUCT = 'vela-gui'
+PRODUCT = 'Vela'
 
 
 def sha(path):

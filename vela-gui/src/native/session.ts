@@ -531,7 +531,7 @@ export class NativeSession {
     }
   }
 
-  startLocalClient(): Promise<void> {
+  startLocalClient(options?: { excludeInstanceIds?: readonly string[] }): Promise<void> {
     const intent = ++this.vpnIntentRevision
     const assertIntent = () => {
       if (this.disposed || intent !== this.vpnIntentRevision) throw new Error('vpn_request_canceled')
@@ -554,6 +554,7 @@ export class NativeSession {
         assertIntent()
         const result = await executeVpnTileAction('start', this.remoteClient, {
           lastInstanceId: loadLastNetworkInstanceId(),
+          excludeInstanceIds: options?.excludeInstanceIds,
           syncVpnService: async preferredInstanceId => {
             assertIntent()
             await syncMobileVpnService({ strict: true, preferredInstanceId })

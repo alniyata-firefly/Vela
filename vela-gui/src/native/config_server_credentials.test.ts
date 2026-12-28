@@ -99,4 +99,58 @@ describe('config-server endpoint and management token', () => {
     })
     expect(buildConfigServerUrl(fields.address, fields.token)).toBe(uri)
   })
+
+  it('preserves explicit port 80 and dual-stack IPv4/IPv6 udp/tcp endpoints even under opaque-path Android WebView URL', () => {
+    const OriginalURL = globalThis.URL
+    const specialSchemes = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:'])
+    class LegacyAndroidWebViewURL extends OriginalURL {
+      constructor(input: string | URL, base?: string | URL) {
+        const raw = String(input)
+        const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(raw)
+        if (schemeMatch && !specialSchemes.has(`${schemeMatch[1].toLowerCase()}:`)) {
+          // 模拟旧版 Android System WebView 对 udp/tcp/quic 非特殊协议返回空 hostname/port
+          super(raw, base)
+          Object.defineProperties(this, {
+            hostname: { value: '', configurable: true },
+            port: { value: '', configurable: true },
+            username: { value: '', configurable: true },
+            password: { value: '', configurable: true },
+            pathname: { value: `//${raw.slice(schemeMatch[0].length)}`, configurable: true },
+          })
+          return
+        }
+        super(input, base)
+      }
+    }
+
+    globalThis.URL = LegacyAndroidWebViewURL as unknown as typeof URL
+    try {
+      const addresses = [
+        'udp://192.0.2.1:22020',
+        'udp://[2001:db8:c021:3700::0]:22020',
+        'tcp://192.0.2.1:22020',
+        'tcp://[2001:db8:c021:3700::0]:80',
+      ].join('\n')
+      const uri = buildConfigServerUrl(addresses, token)
+      expect(uri).toBe([
+        `udp://192.0.2.1:22020/${token}`,
+        `udp://[2001:db8:c021:3700::]:22020/${token}`,
+        `tcp://192.0.2.1:22020/${token}`,
+        `tcp://[2001:db8:c021:3700::]:80/${token}`,
+      ].join(','))
+
+      const fields = splitConfigServerUrl(uri)
+      expect(fields).toEqual({
+        address: [
+          'udp://192.0.2.1:22020',
+          'udp://[2001:db8:c021:3700::]:22020',
+          'tcp://192.0.2.1:22020',
+          'tcp://[2001:db8:c021:3700::]:80',
+        ].join('\n'),
+        token,
+      })
+    } finally {
+      globalThis.URL = OriginalURL
+    }
+  })
 })

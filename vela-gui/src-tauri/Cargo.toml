@@ -3,7 +3,7 @@ license-file = "../../LICENSE"
 homepage = "https://github.com/alniyata-firefly/Vela"
 repository = "https://github.com/alniyata-firefly/Vela"
 name = "vela-gui"
-version = "3.0.1"
+version = "3.0.2"
 description = "Vela GUI"
 authors = ["alniyata-firefly"]
 edition.workspace = true
@@ -14,6 +14,10 @@ rust-version.workspace = true
 [lib]
 name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "Vela"
+path = "src/main.rs"
 
 
 [dependencies]

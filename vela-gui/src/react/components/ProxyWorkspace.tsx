@@ -20,7 +20,7 @@ import {
   type LocalSubscriptionProfile,
 } from '../../native/local_proxy';
 import { RuntimeDisplay } from '../lib/shared';
-import { Alert, Button, Dialog, Empty, Field, Panel, Tabs, useNotice } from './ui';
+import { Alert, Button, Dialog, Empty, Field, Panel, Status, Tabs, useNotice } from './ui';
 
 const MODES: Array<{ id: LocalRoutingMode; label: string }> = [
   { id: 'smart_rule', label: '规则' },
@@ -255,6 +255,7 @@ async function readClipboardSafe(): Promise<string> {
 export function ProxyWorkspace({
   instanceId,
   config,
+  enabled,
   runtime,
   busy,
   onConfigChange,
@@ -262,6 +263,7 @@ export function ProxyWorkspace({
 }: {
   instanceId: string;
   config: LocalProxyConfig;
+  enabled: boolean;
   runtime?: GuiProxyRuntimeSnapshot;
   busy: boolean;
   onConfigChange: (next: LocalProxyConfig) => Promise<void>;
@@ -648,7 +650,10 @@ export function ProxyWorkspace({
 
   return (
     <div className="form-stack proxy-workspace">
-      <Panel>
+      <Panel
+        title="本地代理"
+        action={<Status state={enabled ? 'online' : 'offline'} label={enabled ? '运行中' : '已关闭'} />}
+      >
         <div className="client-metrics">
           <div>
             <span>节点数</span>
@@ -680,7 +685,7 @@ export function ProxyWorkspace({
           <Button
             tone="ghost"
             icon="refresh"
-            disabled={!config.enabled || allEndpoints.length === 0}
+            disabled={!enabled || allEndpoints.length === 0}
             busy={probing}
             onClick={() => void handleProbe()}
           >

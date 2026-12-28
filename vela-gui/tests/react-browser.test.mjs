@@ -18,10 +18,9 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
     mode: 'normal', config_server_url: `udp://example.invalid:22020/${'A'.repeat(43)}`,
   })));
   const nav = name => page.locator('.client-navigation, .mobile-bottom-dock').getByRole('button', { name, exact: true }).filter({ visible: true });
-  const meshSwitch = () => page.locator('.plane-switch-btn').first();
   try {
     await page.goto(base);
-    if (scenario.platform === 'android') await meshSwitch().click();
+    if (scenario.platform === 'android') await page.getByRole('button', { name: '连接', exact: true }).click();
     await page.getByRole('heading', { name: 'Local lab', exact: true }).waitFor();
     const chart = page.getByRole('img', { name: '实时流量', exact: true }); await chart.waitFor();
     await page.waitForFunction(() => Array.from(document.querySelectorAll('.traffic-chart path[data-direction]')).every(path => path.getAttribute('d')?.includes('L')));
@@ -40,10 +39,10 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId);
       const originalBinding = await page.evaluate(() => window.__MOCK_TUN_BINDING__);
       const callsBeforeStop = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await meshSwitch().click();
-      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'false'
-        && window.__MOCK_NATIVE_VPN__?.state === 'stopped'
-        && !document.querySelector('.page-heading button[aria-busy="true"]'));
+      await page.getByRole('button', { name: '断开', exact: true }).click();
+      await page.getByRole('button', { name: '连接', exact: true }).waitFor();
+      await page.waitForFunction(() => window.__MOCK_NATIVE_VPN__?.state === 'stopped'
+        && !document.querySelector('.plane-fab[aria-busy="true"]'));
       assert.equal(await page.locator('.traffic-chart').count(), 0, 'global Disconnect removes all Core runtime state');
       assert.equal(await page.getByRole('alert').count(), 0);
       assert.equal(await page.evaluate(() => window.__MOCK_TUN_BINDING__), undefined);
@@ -77,11 +76,11 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
         assert.equal(savedCommands.includes(command), false, command);
       await page.getByRole('button', { name: 'Local lab', exact: false }).click();
       const beforeConnect = await page.evaluate(() => window.__MOCK_CALLS__.length);
-      await meshSwitch().click();
-      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'true');
+      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await page.getByRole('button', { name: '断开', exact: true }).waitFor();
       await page.getByRole('heading', { name: 'Local lab', exact: true }).waitFor();
       await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId
-        && !document.querySelector('.page-heading button[aria-busy="true"]'));
+        && !document.querySelector('.plane-fab[aria-busy="true"]'));
       assert.equal(await page.evaluate(() => window.__MOCK_TUN_BINDING__.instanceId), originalBinding.instanceId);
       assert.equal(await page.getByRole('alert').count(), 0);
       const resumedCommands = await page.evaluate(offset => window.__MOCK_CALLS__.slice(offset).map(call => call.command), beforeConnect);
@@ -96,14 +95,16 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       await page.getByRole('button', { name: 'Managed lab', exact: false }).click();
       let requestId = await page.evaluate(() => window.__MOCK_NATIVE_VPN__.requestId);
       for (let cycle = 0; cycle < 2; cycle++) {
-        await meshSwitch().click();
+        await page.getByRole('button', { name: '断开', exact: true }).click();
+        await page.getByRole('button', { name: '连接', exact: true }).waitFor();
         await page.waitForFunction(() => window.__MOCK_NATIVE_VPN__?.state === 'stopped'
-          && !document.querySelector('.page-heading button[aria-busy="true"]'));
+          && !document.querySelector('.plane-fab[aria-busy="true"]'));
         assert.equal(await page.evaluate(() => window.__MOCK_TUN_BINDING__), undefined);
         assert.equal(await page.getByRole('alert').count(), 0);
-        await meshSwitch().click();
+        await page.getByRole('button', { name: '连接', exact: true }).click();
+        await page.getByRole('button', { name: '断开', exact: true }).waitFor();
         await page.waitForFunction(() => window.__MOCK_TUN_BINDING__?.requestId
-          && !document.querySelector('.page-heading button[aria-busy="true"]'));
+          && !document.querySelector('.plane-fab[aria-busy="true"]'));
         const next = await page.evaluate(() => ({ native: window.__MOCK_NATIVE_VPN__, binding: window.__MOCK_TUN_BINDING__ }));
         assert.notEqual(next.native.requestId, requestId);
         assert.equal(next.binding.requestId, next.native.requestId);
@@ -214,7 +215,6 @@ for (const scenario of [{ name: 'desktop', width: 1280, height: 800, platform: '
       await page.getByText('管理服务器认证状态未知', { exact: true }).first().waitFor();
       await nav('网络').click();
       await page.evaluate(() => { window.__MOCK_HOLD_META__ = true; });
-      await page.getByRole('button', { name: '刷新', exact: true }).click();
       await page.waitForFunction(() => window.__MOCK_META_WAITING__ === true);
       await nav('设置').click();
       await page.getByRole('button', { name: '运行模式', exact: true }).click();

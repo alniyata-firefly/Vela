@@ -79,7 +79,7 @@ for (const scenario of [
   const create = page.getByRole('button', { name: '新建网络', exact: true });
   const importing = page.getByRole('button', { name: '导入配置', exact: true });
   await page.waitForFunction(() => document.querySelector('.client-topbar')?.textContent?.includes('synthetic-core-offline')
-    && !document.querySelector('.page-heading button[aria-busy="true"]'));
+    && !document.querySelector('.plane-fab[aria-busy="true"]'));
   if (!scenario.editable) {
     assert.equal(await create.isDisabled(), true);
     assert.equal(await importing.isDisabled(), true);

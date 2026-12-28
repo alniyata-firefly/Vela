@@ -10,11 +10,14 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use cidr::IpCidr;
 use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 use crate::dns::fakeip::FakeIpPool;
-use crate::model::{DnsAction, DnsConfigSpec, DnsMode, DnsRuleSpec, DnsServerSpec};
+use crate::model::{
+    DnsAction, DnsConfigSpec, DnsGroupStrategy, DnsMode, DnsRuleSpec, DnsServerSpec,
+};
 use crate::rules::matcher::{CompiledRuleSet, DomainMatcher, IpCidrMatcher};
 use crate::rules::srs::{RuleSetData, normalize_domain};
 
@@ -226,13 +229,21 @@ impl DnsRouter {
             return Vec::new();
         };
         let Ok(resp) = self
-            .execute_server(&compiled, server, &request, &qname, qtype, &wire_query)
+            .execute_server(
+                &compiled,
+                server,
+                &request,
+                &qname,
+                qtype,
+                &wire_query,
+                None,
+            )
             .await
         else {
             return Vec::new();
         };
         self.record_reverse_mapping(&compiled, &qname, &resp);
-        self.maybe_cache_response(server, &qname, qtype, &resp);
+        self.maybe_cache_response(&compiled, server, &qname, qtype, &resp);
         Message::from_vec(&resp)
             .map(|msg| extract_answer_ips(&msg))
             .unwrap_or_default()
@@ -353,9 +364,17 @@ impl DnsRouter {
         if compiled.bootstrap_domains.matches(qname) {
             if let Some(server) = compiled.servers.get(&compiled.spec.default_domain_resolver) {
                 let resp = self
-                    .execute_server(&compiled, server, request, qname, qtype, wire_query)
+                    .execute_server(
+                        &compiled,
+                        server,
+                        request,
+                        qname,
+                        qtype,
+                        wire_query,
+                        Some(qname),
+                    )
                     .await?;
-                self.maybe_cache_response(server, qname, qtype, &resp);
+                self.maybe_cache_response(&compiled, server, qname, qtype, &resp);
                 return Ok(resp);
             }
         }
@@ -382,7 +401,7 @@ impl DnsRouter {
                 continue;
             }
             let resp = self
-                .execute_server(&compiled, server, request, qname, qtype, wire_query)
+                .execute_server(&compiled, server, request, qname, qtype, wire_query, None)
                 .await?;
 
             // Anti-poisoning response validation (sing-box `match_response` / `evaluate`):
@@ -398,7 +417,7 @@ impl DnsRouter {
                 }
             }
             self.record_reverse_mapping(&compiled, qname, &resp);
-            self.maybe_cache_response(server, qname, qtype, &resp);
+            self.maybe_cache_response(&compiled, server, qname, qtype, &resp);
             return Ok(resp);
         }
 
@@ -419,17 +438,132 @@ impl DnsRouter {
             });
         if let Some(server) = final_server {
             let resp = self
-                .execute_server(&compiled, server, request, qname, qtype, wire_query)
+                .execute_server(&compiled, server, request, qname, qtype, wire_query, None)
                 .await?;
             self.record_reverse_mapping(&compiled, qname, &resp);
-            self.maybe_cache_response(server, qname, qtype, &resp);
+            self.maybe_cache_response(&compiled, server, qname, qtype, &resp);
             return Ok(resp);
         }
 
         Ok(build_error_response(request, ResponseCode::ServFail)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_server(
+        &self,
+        compiled: &CompiledDnsConfig,
+        server: &DnsServerSpec,
+        request: &Message,
+        qname: &str,
+        qtype: RecordType,
+        wire_query: &[u8],
+        bootstrap_qname: Option<&str>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let DnsServerSpec::Group {
+            servers: member_tags,
+            strategy,
+            ..
+        } = server
+        else {
+            return self
+                .execute_single_server(compiled, server, request, qname, qtype, wire_query)
+                .await;
+        };
+
+        let mut members: Vec<&DnsServerSpec> = member_tags
+            .iter()
+            .filter_map(|tag| compiled.servers.get(tag))
+            .filter(|srv| !matches!(srv, DnsServerSpec::Group { .. }))
+            .filter(|srv| {
+                if compiled.spec.mode == DnsMode::RealIp
+                    && matches!(srv, DnsServerSpec::FakeIp { .. })
+                {
+                    return false;
+                }
+                if let Some(boot_q) = bootstrap_qname {
+                    match srv {
+                        DnsServerSpec::Tls { server: host, .. }
+                        | DnsServerSpec::Https { server: host, .. } => {
+                            normalize_domain(host) != boot_q
+                        }
+                        _ => true,
+                    }
+                } else {
+                    true
+                }
+            })
+            .collect();
+
+        if bootstrap_qname.is_some() {
+            let non_domain_members: Vec<&DnsServerSpec> = members
+                .iter()
+                .copied()
+                .filter(|srv| is_bootstrap_safe_server(srv))
+                .collect();
+            if !non_domain_members.is_empty() {
+                members = non_domain_members;
+            }
+        }
+
+        if members.is_empty() {
+            return Ok(build_error_response(request, ResponseCode::ServFail)?);
+        }
+        if members.len() == 1 {
+            return self
+                .execute_single_server(compiled, members[0], request, qname, qtype, wire_query)
+                .await;
+        }
+
+        match strategy {
+            DnsGroupStrategy::Fallback => {
+                let mut last_resp: Option<Vec<u8>> = None;
+                let mut last_err: Option<anyhow::Error> = None;
+                for member in members {
+                    match self
+                        .execute_single_server(compiled, member, request, qname, qtype, wire_query)
+                        .await
+                    {
+                        Ok(resp) if is_valid_dns_answer(&resp) => return Ok(resp),
+                        Ok(resp) => last_resp = Some(resp),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                if let Some(resp) = last_resp {
+                    Ok(resp)
+                } else if let Some(err) = last_err {
+                    Err(err)
+                } else {
+                    Ok(build_error_response(request, ResponseCode::ServFail)?)
+                }
+            }
+            DnsGroupStrategy::Race => {
+                let mut pending = FuturesUnordered::new();
+                for member in members {
+                    pending.push(self.execute_single_server(
+                        compiled, member, request, qname, qtype, wire_query,
+                    ));
+                }
+                let mut last_resp: Option<Vec<u8>> = None;
+                let mut last_err: Option<anyhow::Error> = None;
+                while let Some(outcome) = pending.next().await {
+                    match outcome {
+                        Ok(resp) if is_valid_dns_answer(&resp) => return Ok(resp),
+                        Ok(resp) => last_resp = Some(resp),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                if let Some(resp) = last_resp {
+                    Ok(resp)
+                } else if let Some(err) = last_err {
+                    Err(err)
+                } else {
+                    Ok(build_error_response(request, ResponseCode::ServFail)?)
+                }
+            }
+        }
+    }
+
+    async fn execute_single_server(
         &self,
         compiled: &CompiledDnsConfig,
         server: &DnsServerSpec,
@@ -497,35 +631,38 @@ impl DnsRouter {
                         .unwrap_or(compiled.spec.default_domain_resolver.as_str()),
                     _ => compiled.spec.default_domain_resolver.as_str(),
                 };
-                let bootstrap = compiled.servers.get(domain_resolver_tag);
+                let bootstrap = resolve_bootstrap_server(compiled, domain_resolver_tag);
                 if let Some(resolver) = self.upstream.load().as_ref() {
                     resolver.exchange(server, wire_query, bootstrap).await
                 } else {
                     Ok(build_error_response(request, ResponseCode::ServFail)?)
                 }
             }
+            DnsServerSpec::Group { .. } => {
+                Ok(build_error_response(request, ResponseCode::ServFail)?)
+            }
         }
     }
 
     fn maybe_cache_response(
         &self,
+        compiled: &CompiledDnsConfig,
         server: &DnsServerSpec,
         qname: &str,
         qtype: RecordType,
         resp_wire: &[u8],
     ) {
-        if !matches!(
-            server,
-            DnsServerSpec::Local { .. }
-                | DnsServerSpec::Udp { .. }
-                | DnsServerSpec::Tls { .. }
-                | DnsServerSpec::Https { .. }
-        ) {
+        if !is_cacheable_server(compiled, server) {
             return;
         }
         let Ok(msg) = Message::from_vec(resp_wire) else {
             return;
         };
+        if let Some(pool) = &compiled.fakeip {
+            if extract_answer_ips(&msg).iter().any(|&ip| pool.contains(ip)) {
+                return;
+            }
+        }
         let ttl_secs = match msg.response_code() {
             ResponseCode::NoError => msg
                 .answers()
@@ -715,16 +852,84 @@ fn is_rule_domain_empty(compiled: &CompiledDnsConfig, rule: &CompiledDnsRule) ->
         })
 }
 
+fn is_valid_dns_answer(wire: &[u8]) -> bool {
+    Message::from_vec(wire)
+        .map(|msg| {
+            matches!(
+                msg.response_code(),
+                ResponseCode::NoError | ResponseCode::NXDomain
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn is_bootstrap_safe_server(srv: &DnsServerSpec) -> bool {
+    match srv {
+        DnsServerSpec::Local { .. } => true,
+        DnsServerSpec::Udp { server, .. } => server
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok(),
+        _ => false,
+    }
+}
+
+fn resolve_bootstrap_server<'a>(
+    compiled: &'a CompiledDnsConfig,
+    tag: &str,
+) -> Option<&'a DnsServerSpec> {
+    let srv = compiled.servers.get(tag)?;
+    if is_bootstrap_safe_server(srv) {
+        return Some(srv);
+    }
+    if let DnsServerSpec::Group { servers, .. } = srv {
+        let mut local_fallback = None;
+        for member_tag in servers {
+            let Some(member) = compiled.servers.get(member_tag) else {
+                continue;
+            };
+            match member {
+                DnsServerSpec::Udp { .. } if is_bootstrap_safe_server(member) => {
+                    return Some(member);
+                }
+                DnsServerSpec::Local { .. } if local_fallback.is_none() => {
+                    local_fallback = Some(member);
+                }
+                _ => {}
+            }
+        }
+        return local_fallback;
+    }
+    None
+}
+
+fn is_real_leaf_upstream(srv: &DnsServerSpec) -> bool {
+    matches!(
+        srv,
+        DnsServerSpec::Https { .. }
+            | DnsServerSpec::Tls { .. }
+            | DnsServerSpec::Udp { .. }
+            | DnsServerSpec::Local { .. }
+    )
+}
+
+fn is_cacheable_server(compiled: &CompiledDnsConfig, srv: &DnsServerSpec) -> bool {
+    if is_real_leaf_upstream(srv) {
+        return true;
+    }
+    if let DnsServerSpec::Group { servers, .. } = srv {
+        return servers
+            .iter()
+            .filter_map(|tag| compiled.servers.get(tag))
+            .any(is_real_leaf_upstream);
+    }
+    false
+}
+
 fn select_real_upstream(compiled: &CompiledDnsConfig) -> Option<&DnsServerSpec> {
-    let is_real = |srv: &&DnsServerSpec| {
-        matches!(
-            srv,
-            DnsServerSpec::Https { .. }
-                | DnsServerSpec::Tls { .. }
-                | DnsServerSpec::Udp { .. }
-                | DnsServerSpec::Local { .. }
-        )
-    };
+    let is_real = |srv: &&DnsServerSpec| is_cacheable_server(compiled, srv);
     compiled
         .servers
         .get(&compiled.spec.final_server)
@@ -1138,5 +1343,209 @@ mod tests {
             assert_eq!(extract_answer_ips(&parsed), vec![reply_ip]);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_upstream_group_race_returns_fastest_healthy_and_skips_servfail() {
+        struct RaceMockUpstream;
+
+        #[async_trait]
+        impl DnsUpstreamResolver for RaceMockUpstream {
+            async fn exchange(
+                &self,
+                server: &DnsServerSpec,
+                wire_query: &[u8],
+                _domain_resolver: Option<&DnsServerSpec>,
+            ) -> anyhow::Result<Vec<u8>> {
+                let req = Message::from_vec(wire_query)?;
+                match server.tag() {
+                    "u-servfail" => build_error_response(&req, ResponseCode::ServFail),
+                    "u-slow" => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        build_ip_response(&req, &["198.51.100.1".parse().unwrap()], 60)
+                    }
+                    "u-fast" => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        build_ip_response(&req, &["203.0.113.88".parse().unwrap()], 60)
+                    }
+                    _ => anyhow::bail!("unexpected upstream"),
+                }
+            }
+        }
+
+        let router = DnsRouter::new();
+        router.set_upstream_resolver(Some(Arc::new(RaceMockUpstream)));
+        let cfg = DnsConfigSpec {
+            mode: DnsMode::RealIp,
+            servers: vec![
+                DnsServerSpec::Udp {
+                    tag: "u-servfail".to_owned(),
+                    server: "192.0.2.1".to_owned(),
+                    server_port: 53,
+                    detour: None,
+                },
+                DnsServerSpec::Udp {
+                    tag: "u-slow".to_owned(),
+                    server: "192.0.2.2".to_owned(),
+                    server_port: 53,
+                    detour: None,
+                },
+                DnsServerSpec::Udp {
+                    tag: "u-fast".to_owned(),
+                    server: "192.0.2.3".to_owned(),
+                    server_port: 53,
+                    detour: None,
+                },
+                DnsServerSpec::Group {
+                    tag: "remote-dns".to_owned(),
+                    servers: vec![
+                        "u-servfail".to_owned(),
+                        "u-slow".to_owned(),
+                        "u-fast".to_owned(),
+                    ],
+                    strategy: DnsGroupStrategy::Race,
+                },
+            ],
+            rules: Vec::new(),
+            final_server: "remote-dns".to_owned(),
+            default_domain_resolver: "remote-dns".to_owned(),
+            ..DnsConfigSpec::default()
+        };
+        router.apply_config(cfg, &HashMap::new(), &[]);
+
+        let started = Instant::now();
+        let resp = Message::from_vec(
+            &router
+                .handle_wire_query(&make_query("race.example.com.", RecordType::A))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_answer_ips(&resp),
+            vec!["203.0.113.88".parse::<IpAddr>().unwrap()]
+        );
+        assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn multi_upstream_group_fallback_and_bootstrap_unwrapping() {
+        use std::sync::Mutex;
+
+        struct RecordingUpstream {
+            order: Arc<Mutex<Vec<String>>>,
+            observed_bootstrap: Arc<Mutex<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl DnsUpstreamResolver for RecordingUpstream {
+            async fn exchange(
+                &self,
+                server: &DnsServerSpec,
+                wire_query: &[u8],
+                domain_resolver: Option<&DnsServerSpec>,
+            ) -> anyhow::Result<Vec<u8>> {
+                self.order.lock().unwrap().push(server.tag().to_owned());
+                if let Some(boot) = domain_resolver {
+                    *self.observed_bootstrap.lock().unwrap() = Some(boot.tag().to_owned());
+                }
+                let req = Message::from_vec(wire_query)?;
+                match server.tag() {
+                    "direct-0" => anyhow::bail!("primary timed out"),
+                    "direct-1" => build_ip_response(&req, &["203.0.113.10".parse().unwrap()], 60),
+                    "remote-doh" => build_ip_response(&req, &["203.0.113.20".parse().unwrap()], 60),
+                    _ => build_error_response(&req, ResponseCode::ServFail),
+                }
+            }
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let observed_bootstrap = Arc::new(Mutex::new(None));
+        let router = DnsRouter::new();
+        router.set_upstream_resolver(Some(Arc::new(RecordingUpstream {
+            order: order.clone(),
+            observed_bootstrap: observed_bootstrap.clone(),
+        })));
+        let cfg = DnsConfigSpec {
+            mode: DnsMode::RealIp,
+            servers: vec![
+                DnsServerSpec::Udp {
+                    tag: "direct-0".to_owned(),
+                    server: "192.0.2.53".to_owned(),
+                    server_port: 53,
+                    detour: None,
+                },
+                DnsServerSpec::Udp {
+                    tag: "direct-1".to_owned(),
+                    server: "192.0.2.54".to_owned(),
+                    server_port: 53,
+                    detour: None,
+                },
+                DnsServerSpec::Https {
+                    tag: "direct-2".to_owned(),
+                    server: "dns.alidns.com".to_owned(),
+                    server_port: 443,
+                    path: "/dns-query".to_owned(),
+                    detour: None,
+                    domain_resolver: Some("direct-dns".to_owned()),
+                },
+                DnsServerSpec::Group {
+                    tag: "direct-dns".to_owned(),
+                    servers: vec![
+                        "direct-0".to_owned(),
+                        "direct-1".to_owned(),
+                        "direct-2".to_owned(),
+                    ],
+                    strategy: DnsGroupStrategy::Fallback,
+                },
+                DnsServerSpec::Https {
+                    tag: "remote-doh".to_owned(),
+                    server: "dns.google".to_owned(),
+                    server_port: 443,
+                    path: "/dns-query".to_owned(),
+                    detour: None,
+                    domain_resolver: Some("direct-dns".to_owned()),
+                },
+            ],
+            rules: Vec::new(),
+            final_server: "remote-doh".to_owned(),
+            default_domain_resolver: "direct-dns".to_owned(),
+            ..DnsConfigSpec::default()
+        };
+        router.apply_config(cfg, &HashMap::new(), &[]);
+
+        // 1. Bootstrap domain dns.alidns.com uses only non-domain direct-0 -> fails over to direct-1.
+        let boot_resp = Message::from_vec(
+            &router
+                .handle_wire_query(&make_query("dns.alidns.com.", RecordType::A))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_answer_ips(&boot_resp),
+            vec!["203.0.113.10".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["direct-0".to_owned(), "direct-1".to_owned()]
+        );
+
+        // 2. Remote DoH unwraps `direct-dns` group to its IP-literal UDP bootstrap server (`direct-0`).
+        let remote_resp = Message::from_vec(
+            &router
+                .handle_wire_query(&make_query("remote.example.com.", RecordType::A))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_answer_ips(&remote_resp),
+            vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            observed_bootstrap.lock().unwrap().as_deref(),
+            Some("direct-0")
+        );
     }
 }

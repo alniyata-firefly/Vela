@@ -48,12 +48,10 @@ for (const scenario of [
     assert.ok(calls.some(call => call.command === 'init_rpc_connection' && call.args.isNormalMode === (scenario.mode.mode === 'normal')));
     assert.ok(calls.some(call => call.command === 'get_network_metas'));
     await page.evaluate(() => { window.__MOCK_METADATA_CASE__ = 'explicit-three'; });
-    await page.getByRole('button', { name: '刷新', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('button[aria-label="删除"]')?.disabled);
     assert.equal(await page.getByRole('button', { name: '编辑网络', exact: true }).isEnabled(), false);
     assert.equal(await page.getByRole('button', { name: '删除', exact: true }).isEnabled(), false);
     await page.evaluate(() => { window.__MOCK_METADATA_CASE__ = 'missing-message'; });
-    await page.getByRole('button', { name: '刷新', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.panel-heading h2')?.textContent?.includes('-'));
     assert.equal(await page.getByRole('button', { name: '编辑网络', exact: true }).isEnabled(), false);
     assert.equal(await page.getByRole('button', { name: '删除', exact: true }).isEnabled(), false);

@@ -1,5 +1,6 @@
 import { IPv4, IPv6 } from 'ip-num/IPNumber';
 import { IPv4CidrRange, IPv6CidrRange } from 'ip-num/IPRange';
+import { parseAuthorityUrl } from '../../native/url_compat';
 
 export type NodeConfigRecord = Record<string, unknown>;
 export type NodeParameterIssue = {
@@ -170,7 +171,7 @@ const transportProtocols = new Set(['tcp:', 'udp:', 'wg:', 'quic:', 'ws:', 'wss:
 
 const isValidUrl = (value: string): boolean => {
   try {
-    const url = new URL(value);
+    const url = parseAuthorityUrl(value);
     return (
       transportProtocols.has(url.protocol) &&
       !!url.hostname &&
@@ -225,7 +226,7 @@ const isValidStunEndpoint = (value: string): boolean => {
 
 const isValidSocksProxy = (value: string): boolean => {
   try {
-    const url = new URL(value);
+    const url = parseAuthorityUrl(value);
     return (
       url.protocol === 'socks5:' &&
       isValidIp(url.hostname.replace(/^\[|\]$/g, '')) &&

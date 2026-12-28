@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   compileLocalProxyBundle,
   defaultLocalProxyConfig,
+  parseDnsUpstreamList,
   parseLocalProxyTextFallback,
   parseSingleShareUri,
   protocolBadge,
+  toggleDnsUpstreamInText,
 } from './local_proxy'
 
 describe('local proxy store and multi-format parser', () => {
@@ -116,5 +118,29 @@ proxies:
     expect(inbound.mixed_enabled).toBe(true)
     expect(inbound.allow_lan).toBe(false)
     expect(inbound.mixed_port).toBe(7890)
+  })
+
+  it('compiles multi-upstream DNS groups with selectable strategy and preserves single-upstream format', () => {
+    expect(parseDnsUpstreamList('223.5.5.5\n119.29.29.29, 223.5.5.5')).toEqual(['223.5.5.5', '119.29.29.29'])
+    expect(toggleDnsUpstreamInText('223.5.5.5', '119.29.29.29')).toBe('223.5.5.5\n119.29.29.29')
+    expect(toggleDnsUpstreamInText('223.5.5.5\n119.29.29.29', '119.29.29.29')).toBe('223.5.5.5')
+    expect(toggleDnsUpstreamInText('223.5.5.5', '223.5.5.5')).toBe('223.5.5.5')
+
+    const cfg = defaultLocalProxyConfig()
+    cfg.dns.upstreamStrategy = 'fallback'
+    cfg.dns.domesticServer = '223.5.5.5\nhttps://dns.alidns.com/dns-query\n119.29.29.29'
+    cfg.dns.remoteServer = 'https://dns.google/dns-query'
+
+    const bundle = compileLocalProxyBundle(cfg) as { dns: { servers: Array<Record<string, unknown>> } }
+    const directGroup = bundle.dns.servers.find(s => s.tag === 'direct-dns')
+    expect(directGroup).toEqual({
+      type: 'group',
+      tag: 'direct-dns',
+      servers: ['direct-dns-0', 'direct-dns-1', 'direct-dns-2'],
+      strategy: 'fallback',
+    })
+    expect(bundle.dns.servers.find(s => s.tag === 'direct-dns-0')?.type).toBe('udp')
+    expect(bundle.dns.servers.find(s => s.tag === 'direct-dns-1')?.type).toBe('https')
+    expect(bundle.dns.servers.find(s => s.tag === 'remote-dns')?.type).toBe('https')
   })
 })

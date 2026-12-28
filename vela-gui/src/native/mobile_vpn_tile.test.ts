@@ -166,4 +166,19 @@ describe('vpn quick settings tile actions', () => {
     expect(syncVpnService).not.toHaveBeenCalled()
     expect(result).toEqual({ action: 'stop', changed: false })
   })
+
+  it('skips excluded local proxy instances when starting the network plane', async () => {
+    const proxyId = '00000000-0000-4000-8000-000000000001'
+    const { api } = createApi([], [proxyId])
+
+    const result = await executeVpnTileAction('start', api, {
+      lastInstanceId: proxyId,
+      excludeInstanceIds: [proxyId],
+      syncVpnService,
+    })
+
+    expect(api.update_network_instance_state).not.toHaveBeenCalled()
+    expect(syncVpnService).not.toHaveBeenCalled()
+    expect(result).toEqual({ action: 'start', changed: false })
+  })
 })

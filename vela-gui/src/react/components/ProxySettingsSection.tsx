@@ -3,7 +3,10 @@ import { getNetworkInterfaces, listInstalledApps, type InstalledAppInfo } from '
 import {
   defaultLocalProxyConfig,
   normalizeLocalProxyConfig,
+  parseDnsUpstreamList,
+  toggleDnsUpstreamInText,
   type LocalDnsMode,
+  type LocalDnsUpstreamStrategy,
   type LocalProxyConfig,
 } from '../../native/local_proxy';
 import { copyText } from '../../native/bridge';
@@ -45,6 +48,7 @@ interface SettingsDraft {
   probeLatencyThresholdMs: number;
   probeToleranceMs: number;
   dnsMode: LocalDnsMode;
+  dnsUpstreamStrategy: LocalDnsUpstreamStrategy;
   domesticServer: string;
   remoteServer: string;
   fakeipV4Range: string;
@@ -77,6 +81,7 @@ function buildSettingsDraft(config: LocalProxyConfig): SettingsDraft {
     probeLatencyThresholdMs: c.probe.latencyThresholdMs,
     probeToleranceMs: c.probe.toleranceMs,
     dnsMode: c.dns.mode,
+    dnsUpstreamStrategy: c.dns.upstreamStrategy,
     domesticServer: c.dns.domesticServer,
     remoteServer: c.dns.remoteServer,
     fakeipV4Range: c.dns.fakeipV4Range,
@@ -235,8 +240,9 @@ export function ProxySettingsSection({
         },
         dns: {
           mode: settingsDraft.dnsMode,
-          domesticServer: settingsDraft.domesticServer.trim() || '223.5.5.5',
-          remoteServer: settingsDraft.remoteServer.trim() || 'https://dns.google/dns-query',
+          upstreamStrategy: settingsDraft.dnsUpstreamStrategy,
+          domesticServer: parseDnsUpstreamList(settingsDraft.domesticServer, '223.5.5.5').join('\n'),
+          remoteServer: parseDnsUpstreamList(settingsDraft.remoteServer, 'https://dns.google/dns-query').join('\n'),
           fakeipV4Range: settingsDraft.fakeipV4Range.trim() || '198.18.0.0/15',
           fakeipV6Range: settingsDraft.fakeipV6Range.trim() || 'fc00:f853:ccd:e793::/64',
           fakeipTtlSecs: Number(settingsDraft.fakeipTtlSecs) || 5,
@@ -508,43 +514,63 @@ export function ProxySettingsSection({
                 <option value="fake_ip">FakeIP 虚拟映射</option>
               </select>
             </Field>
+            <Field label="多上游策略">
+              <select
+                aria-label="多上游策略"
+                value={settingsDraft.dnsUpstreamStrategy}
+                onChange={event => updateDraft('dnsUpstreamStrategy', event.target.value as LocalDnsUpstreamStrategy)}
+              >
+                <option value="race">并发竞速</option>
+                <option value="fallback">主备回退</option>
+              </select>
+            </Field>
+          </div>
+          <div className="form-stack setting-actions">
             <Field label="国内直连 DNS">
-              <input
+              <textarea
+                rows={3}
                 className="mono"
+                placeholder="每行一个上游地址，支持 UDP、DoT、DoH 或 local"
                 value={settingsDraft.domesticServer}
                 onChange={event => updateDraft('domesticServer', event.target.value)}
               />
             </Field>
+            <div className="proxy-preset-grid">
+              {DOMESTIC_DNS_PRESETS.map(item => {
+                const selected = parseDnsUpstreamList(settingsDraft.domesticServer, '').includes(item.value);
+                return (
+                  <Button
+                    key={item.label}
+                    tone={selected ? 'primary' : 'ghost'}
+                    onClick={() => updateDraft('domesticServer', toggleDnsUpstreamInText(settingsDraft.domesticServer, item.value))}
+                  >
+                    {item.label}
+                  </Button>
+                );
+              })}
+            </div>
             <Field label="海外代理 DNS">
-              <input
+              <textarea
+                rows={3}
                 className="mono"
+                placeholder="每行一个上游地址，支持 UDP、DoT、DoH"
                 value={settingsDraft.remoteServer}
                 onChange={event => updateDraft('remoteServer', event.target.value)}
               />
             </Field>
-          </div>
-          <div className="form-stack setting-actions">
             <div className="proxy-preset-grid">
-              {DOMESTIC_DNS_PRESETS.map(item => (
-                <Button
-                  key={item.label}
-                  tone={settingsDraft.domesticServer === item.value ? 'primary' : 'ghost'}
-                  onClick={() => updateDraft('domesticServer', item.value)}
-                >
-                  {item.label}
-                </Button>
-              ))}
-            </div>
-            <div className="proxy-preset-grid">
-              {REMOTE_DNS_PRESETS.map(item => (
-                <Button
-                  key={item.label}
-                  tone={settingsDraft.remoteServer === item.value ? 'primary' : 'ghost'}
-                  onClick={() => updateDraft('remoteServer', item.value)}
-                >
-                  {item.label}
-                </Button>
-              ))}
+              {REMOTE_DNS_PRESETS.map(item => {
+                const selected = parseDnsUpstreamList(settingsDraft.remoteServer, '').includes(item.value);
+                return (
+                  <Button
+                    key={item.label}
+                    tone={selected ? 'primary' : 'ghost'}
+                    onClick={() => updateDraft('remoteServer', toggleDnsUpstreamInText(settingsDraft.remoteServer, item.value))}
+                  >
+                    {item.label}
+                  </Button>
+                );
+              })}
             </div>
           </div>
           {settingsDraft.dnsMode === 'fake_ip' && (

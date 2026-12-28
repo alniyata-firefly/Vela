@@ -391,7 +391,8 @@ export type DnsServerSpec =
     }
   | { type: 'fake_ip'; tag: string; inet4_range: string; inet6_range: string; ttl_secs: number }
   | { type: 'reject'; tag: string }
-  | { type: 'predefined'; tag: string; records: Record<string, string[]> };
+  | { type: 'predefined'; tag: string; records: Record<string, string[]> }
+  | { type: 'group'; tag: string; servers: string[]; strategy?: 'race' | 'fallback' };
 
 export interface DnsRuleSpec {
   id: string;

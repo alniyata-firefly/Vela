@@ -54,7 +54,8 @@ test('Android failure details expose only safe translated stages and the complet
       }, { locale, coreVersion });
       await page.goto(`http://127.0.0.1:${server.address().port}`);
       await page.locator('.desktop-version').getByText(coreVersion, { exact: true }).waitFor();
-      const connect = () => page.locator('.plane-switch-btn').first();
+      const connect = () => page.getByRole('button', { name: locale === 'en' ? 'Connect' : '连接', exact: true });
+      const disconnect = () => page.getByRole('button', { name: locale === 'en' ? 'Disconnect' : '断开', exact: true });
       await connect().click();
       const detail = page.getByTestId('vpn-failure-detail');
       await detail.getByText('vpn_tun_start_failed', { exact: true }).waitFor();
@@ -66,8 +67,8 @@ test('Android failure details expose only safe translated stages and the complet
       await connect().click();
       await page.locator('.client-topbar').getByText(locale === 'en' ? 'VPN connected' : 'VPN 已连接', { exact: true }).waitFor();
       assert.equal(await detail.count(), 0, 'successful retry clears the old failure');
-      await connect().click();
-      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'false');
+      await disconnect().click();
+      await connect().waitFor();
       assert.equal(await detail.count(), 0);
       await page.evaluate(() => { window.__DIAG_STATUS_REJECT__ = true; });
       await connect().click();
@@ -76,8 +77,7 @@ test('Android failure details expose only safe translated stages and the complet
       assert.doesNotMatch(await page.locator('body').textContent(), /private-token-at|private\.invalid|NO_PLUGIN/);
       await page.evaluate(() => { window.__DIAG_STATUS_REJECT__ = false; });
       await page.getByRole('button', { name: locale === 'en' ? 'Retry disconnecting' : '重试断开', exact: true }).click();
-      await page.waitForFunction(() => document.querySelector('.plane-switch-btn')?.getAttribute('aria-checked') === 'false'
-        && !document.querySelector('.plane-switch-btn')?.disabled);
+      await connect().waitFor();
       await page.evaluate(() => { window.__DIAG_RAW_ERROR__ = true; });
       await connect().click();
       await detail.getByText('vpn_start_failed', { exact: true }).waitFor();

@@ -11,6 +11,7 @@ export interface VpnTileActionResult {
 
 export interface VpnTileActionOptions {
   lastInstanceId?: string | null
+  excludeInstanceIds?: readonly string[]
   syncVpnService: (instanceId?: string) => Promise<void>
 }
 
@@ -33,7 +34,9 @@ export async function executeVpnTileAction(
   )
   const metas = candidateIds.length ? (await api.get_network_metas(candidateIds)).metas : {}
   const isManaged = (id: string) => metas[id]?.source === 2 || metas[id]?.source === 'ConfigSourceWeb'
-  const candidates = candidateIds.filter(instanceId => !candidateConfigs.get(instanceId)?.no_tun
+  const excluded = new Set(options.excludeInstanceIds ?? [])
+  const candidates = candidateIds.filter(instanceId => !excluded.has(instanceId)
+    && !candidateConfigs.get(instanceId)?.no_tun
     // Only an actual Core instance may select a managed TUN. Cached membership
     // can be obsolete while disconnected; let a fresh controller Run select it.
     && (!isManaged(instanceId) || runningIds.includes(instanceId)))

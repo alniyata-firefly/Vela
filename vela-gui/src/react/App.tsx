@@ -31,6 +31,7 @@ import {
   saveLocalProxyConfig,
   type LocalProxyConfig,
 } from '../native/local_proxy';
+import { loadEnabledNetworks, saveEnabledNetworks } from '../native/storage';
 import { normalizeVpnFailureCode } from '../native/types';
 import { ProxyWorkspace } from './components/ProxyWorkspace';
 import { RuntimePanel } from './components/RuntimePanel';
@@ -116,9 +117,14 @@ export function App() {
   const proxyPlaneRow = networks.find(item => isProxyPlaneRow(item));
   const activeProxyInstanceId = proxyPlaneRow?.id ?? LOCAL_PROXY_INSTANCE_ID;
   const meshRunningCount = meshNetworks.filter(item => item.running).length;
-  const meshEnabled = meshRunningCount > 0 && !(localAndroid && snapshot.clientPaused);
   const controllableMesh = meshNetworks.filter(item => !Api.isManagedNetwork(item.meta));
   const proxyEnabled = localProxyConfig.enabled && !(localAndroid && snapshot.clientPaused);
+  const meshEnabled =
+    (meshRunningCount > 0 && !(localAndroid && snapshot.clientPaused)) ||
+    (localAndroid &&
+      !snapshot.clientPaused &&
+      !proxyEnabled &&
+      (snapshot.vpnTransition === 'connecting' || snapshot.vpnConnected || !!snapshot.mode.config_server_url));
 
   const connectionStatus = clientConnectionStatus(
     snapshot,
@@ -336,8 +342,13 @@ export function App() {
           saveLocalProxyConfig(disabledProxy);
           setLocalProxyConfig(disabledProxy);
         }
+        if (keepProxyDisabled) {
+          saveEnabledNetworks(loadEnabledNetworks().filter(id => id !== activeProxyInstanceId));
+        }
         if (localAndroid && snapshot.clientPaused) {
-          await session.startLocalClient();
+          await session.startLocalClient({
+            excludeInstanceIds: keepProxyDisabled ? [activeProxyInstanceId] : undefined,
+          });
           return;
         }
         if (localAndroid && controllableMesh.length === 0 && snapshot.mode.config_server_url) {
@@ -497,32 +508,6 @@ export function App() {
             {t('settings')}
           </Button>
         </div>
-        <div className="plane-switches" role="group" aria-label="Vela">
-          <button
-            type="button"
-            role="switch"
-            aria-checked={meshEnabled}
-            className={`plane-switch-btn ${meshEnabled ? 'active' : ''}`}
-            disabled={!canManageConfigs || busy || snapshot.busy || (localAndroid && retryDisconnect)}
-            onClick={() => void handleToggleMeshPlane()}
-          >
-            <span className="plane-switch-dot" aria-hidden="true" />
-            <span>{t('meshSwitch')}</span>
-            <span className="plane-switch-state">{t(meshEnabled ? 'switchOn' : 'switchOff')}</span>
-          </button>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={proxyEnabled}
-            className={`plane-switch-btn ${proxyEnabled ? 'active' : ''}`}
-            disabled={!canManageConfigs || busy || snapshot.busy}
-            onClick={() => void handleToggleProxyPlane()}
-          >
-            <span className="plane-switch-dot" aria-hidden="true" />
-            <span>{t('proxySwitch')}</span>
-            <span className="plane-switch-state">{t(proxyEnabled ? 'switchOn' : 'switchOff')}</span>
-          </button>
-        </div>
       </nav>
 
       <main className="client-workspace">
@@ -553,19 +538,11 @@ export function App() {
           <>
             <div className="page-heading page-heading-inline">
               <h1>{t('proxy')}</h1>
-              <div className="actions">
-                <Button
-                  icon="refresh"
-                  tone="ghost"
-                  aria-label={t('refresh')}
-                  busy={busy || snapshot.busy}
-                  onClick={refresh}
-                />
-              </div>
             </div>
             <ProxyWorkspace
               instanceId={activeProxyInstanceId}
               config={localProxyConfig}
+              enabled={proxyEnabled}
               runtime={proxyRuntime}
               busy={busy || snapshot.busy}
               onConfigChange={handleLocalProxyConfigChange}
@@ -575,27 +552,8 @@ export function App() {
         ) : (
           <>
             <div className="page-heading page-heading-networks">
-              <div className="page-heading-title-row">
-                <h1>{t('networks')}</h1>
-                <Button
-                  icon="refresh"
-                  tone="ghost"
-                  aria-label={t('refresh')}
-                  busy={busy || snapshot.busy}
-                  onClick={refresh}
-                />
-              </div>
+              <h1>{t('networks')}</h1>
               <div className="actions">
-                {localAndroid && retryDisconnect && (
-                  <Button
-                    icon="pause"
-                    tone="danger"
-                    busy={busy || snapshot.busy}
-                    onClick={() => void session.stopLocalClient().catch(() => {})}
-                  >
-                    {t('retryStopClient')}
-                  </Button>
-                )}
                 <Button
                   icon="download"
                   tone="ghost"
@@ -928,6 +886,48 @@ export function App() {
       >
         <p>{t('confirmDelete')}</p>
       </Dialog>
+      {page === 'networks' && (
+        <div className="plane-fab-anchor">
+          {localAndroid && retryDisconnect ? (
+            <Button
+              className="plane-fab"
+              icon="pause"
+              tone="danger"
+              busy={busy || snapshot.busy}
+              onClick={() => void session.stopLocalClient().catch(() => {})}
+            >
+              {t('retryStopClient')}
+            </Button>
+          ) : (
+            <Button
+              className={`plane-fab ${meshEnabled ? 'active' : ''}`}
+              icon={meshEnabled ? 'pause' : 'play'}
+              tone={meshEnabled ? 'ghost' : 'primary'}
+              disabled={!canManageConfigs || busy || snapshot.busy}
+              busy={busy || snapshot.busy}
+              onClick={() => void handleToggleMeshPlane()}
+            >
+              {t(meshEnabled ? 'stopClient' : 'startClient')}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {page === 'proxy' && (
+        <div className="plane-fab-anchor">
+          <Button
+            className={`plane-fab ${proxyEnabled ? 'active' : ''}`}
+            icon={proxyEnabled ? 'pause' : 'play'}
+            tone={proxyEnabled ? 'ghost' : 'primary'}
+            disabled={!canManageConfigs || busy || snapshot.busy}
+            busy={busy || snapshot.busy}
+            onClick={() => void handleToggleProxyPlane()}
+          >
+            {t(proxyEnabled ? 'disableProxy' : 'enableProxy')}
+          </Button>
+        </div>
+      )}
+
       <nav className="mobile-bottom-dock" aria-label="Vela Mobile">
         <button
           type="button"

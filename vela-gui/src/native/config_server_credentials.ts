@@ -1,3 +1,5 @@
+import { type ParsedAuthorityUrl, parseAuthorityUrl } from './url_compat'
+
 // 保持 Core 线协议格式不变：URL 末尾路径段为管理令牌，GUI 编辑器分别展示服务端地址与令牌。
 export interface ConfigServerCredentialDraft {
   address: string
@@ -13,10 +15,10 @@ function invalid(code: string): never {
   throw new Error(`config-server.${code}`)
 }
 
-function parseEndpoint(value: string, allowNativeDefaultPort = false): URL {
-  let url: URL
+function parseEndpoint(value: string, allowNativeDefaultPort = false): ParsedAuthorityUrl {
+  let url: ParsedAuthorityUrl
   try {
-    url = new URL(value)
+    url = parseAuthorityUrl(value)
   } catch {
     return invalid('invalid_address')
   }
@@ -50,7 +52,7 @@ export function splitConfigServerUrl(value?: string): ConfigServerCredentialDraf
   const addresses: string[] = []
   let sharedToken: string | undefined
   for (const item of entries) {
-    let url: URL
+    let url: ParsedAuthorityUrl
     try {
       url = parseEndpoint(item, true)
     } catch {
