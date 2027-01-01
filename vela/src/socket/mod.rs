@@ -1,3 +1,4 @@
+pub(crate) mod android_net;
 #[cfg(feature = "faketcp")]
 pub(crate) mod fake_tcp;
 pub(crate) mod tcp;

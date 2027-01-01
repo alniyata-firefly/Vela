@@ -18,7 +18,8 @@ pub use policy_router::{
 };
 pub use probe::{EndpointProber, ProbeResult, ProbeScheduler};
 pub use rules::{
-    BuiltinBypassContext, CompiledRuleEngine, CompiledRuleSet, RuleMatchResult, RuleSetData,
+    BpfIpPolicyPlan, BuiltinBypassContext, CompiledRuleEngine, CompiledRuleSet,
+    DEFAULT_MAX_RULESET_BYTES, IpOffloadRule, RouteEvalOptions, RuleMatchResult, RuleSetData,
     verify_sha256,
 };
 pub use sniffer::{SniffResult, SniffedProtocol, sniff_ip_packet};

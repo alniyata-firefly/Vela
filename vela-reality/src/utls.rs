@@ -40,6 +40,8 @@ pub const GROUP_SECP256R1: u16 = 0x0017;
 pub const GROUP_SECP384R1: u16 = 0x0018;
 pub const GROUP_SECP521R1: u16 = 0x0019;
 pub const GROUP_X25519: u16 = 0x001d;
+/// Chrome 131+ hybrid post-quantum key exchange group (`X25519MLKEM768`).
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 pub const GROUP_FFDHE2048: u16 = 0x0100;
 pub const GROUP_FFDHE3072: u16 = 0x0101;
 
@@ -180,7 +182,13 @@ pub fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<BuiltClie
                 (EXT_RENEGOTIATION_INFO, vec![0x00]),
                 (
                     EXT_SUPPORTED_GROUPS,
-                    build_u16_list_ext(&[g_group, GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1]),
+                    build_u16_list_ext(&[
+                        g_group,
+                        GROUP_X25519_MLKEM768,
+                        GROUP_X25519,
+                        GROUP_SECP256R1,
+                        GROUP_SECP384R1,
+                    ]),
                 ),
                 (EXT_EC_POINT_FORMATS, vec![0x01, 0x00]),
                 (EXT_SESSION_TICKET, vec![]),

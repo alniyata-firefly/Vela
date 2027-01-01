@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
@@ -149,11 +149,233 @@ fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, Centra
     })
 }
 
+fn allowed_devices_for_exit(
+    intent: &CentralNetworkIntent,
+    exit_member: &NetworkMemberIntent,
+) -> BTreeSet<String> {
+    let Some(spec) = &exit_member.proxy_exit else {
+        return BTreeSet::new();
+    };
+    let non_exit_ids: BTreeSet<String> = intent
+        .members
+        .iter()
+        .filter(|member| {
+            member.role != vela_routing::MemberRole::ProxyExit
+                && member.device_id != exit_member.device_id
+        })
+        .map(|member| member.device_id.clone())
+        .collect();
+    if !spec.restrict_to_allowed_members {
+        non_exit_ids
+    } else {
+        spec.allowed_member_device_ids
+            .iter()
+            .filter(|id| non_exit_ids.contains(id.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Unified transactional exit-access revocation diff helper.
+///
+/// Computes `old_allowed(exit) \ new_allowed(exit)` for every `ProxyExit` member across
+/// `old_intent` and `new_intent`:
+/// - Whenever any device loses access to an exit that still exists in `new_intent`, automatically
+///   rotates that exit's `reality_short_id` and increments `revocation_epoch`.
+/// - Records revoked endpoint tombstones (`native:{network_id}:{exit_device_id}`) for revoked
+///   devices and clears stale tombstones for newly/currently authorized devices.
+/// - Advances `device_proxy_sync_states.sync_seq += 1` inside the SAME SQLite transaction for
+///   every device in `old_members ∪ new_members`.
+pub(crate) async fn apply_exit_access_revocation_diff_in_tx(
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    user_id: UserIdInDb,
+    network_id: Uuid,
+    old_intent: Option<&CentralNetworkIntent>,
+    mut new_intent: Option<&mut CentralNetworkIntent>,
+) -> Result<Vec<Uuid>, CentralIntentError> {
+    let old_members: BTreeSet<String> = old_intent
+        .map(|intent| {
+            intent
+                .members
+                .iter()
+                .map(|member| member.device_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_members: BTreeSet<String> = new_intent
+        .as_deref()
+        .map(|intent| {
+            intent
+                .members
+                .iter()
+                .map(|member| member.device_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let old_exits: BTreeMap<
+        String,
+        (
+            BTreeSet<String>,
+            crate::central_network::model::ProxyExitSpec,
+            Option<String>,
+        ),
+    > = old_intent
+        .map(|intent| {
+            intent
+                .members
+                .iter()
+                .filter_map(|member| {
+                    if member.role != vela_routing::MemberRole::ProxyExit {
+                        return None;
+                    }
+                    let spec = member.proxy_exit.as_ref()?.clone();
+                    Some((
+                        member.device_id.clone(),
+                        (
+                            allowed_devices_for_exit(intent, member),
+                            spec,
+                            member.hostname.clone(),
+                        ),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let new_exits_snapshot: BTreeMap<
+        String,
+        (
+            BTreeSet<String>,
+            crate::central_network::model::ProxyExitSpec,
+            Option<String>,
+        ),
+    > = new_intent
+        .as_deref()
+        .map(|intent| {
+            intent
+                .members
+                .iter()
+                .filter_map(|member| {
+                    if member.role != vela_routing::MemberRole::ProxyExit {
+                        return None;
+                    }
+                    let spec = member.proxy_exit.as_ref()?.clone();
+                    Some((
+                        member.device_id.clone(),
+                        (
+                            allowed_devices_for_exit(intent, member),
+                            spec,
+                            member.hostname.clone(),
+                        ),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut revoked_by_device: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut authorized_by_device: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rotated_exits: BTreeMap<String, (String, u64)> = BTreeMap::new();
+
+    for (exit_device_id, (old_allowed, old_spec, _)) in &old_exits {
+        let new_allowed = new_exits_snapshot
+            .get(exit_device_id)
+            .map(|(allowed, _, _)| allowed);
+        let revoked_devices: Vec<String> = old_allowed
+            .iter()
+            .filter(|dev| !new_allowed.is_some_and(|set| set.contains(*dev)))
+            .cloned()
+            .collect();
+        if !revoked_devices.is_empty() {
+            let endpoint_id = format!("native:{network_id}:{exit_device_id}");
+            for revoked_dev in revoked_devices {
+                revoked_by_device
+                    .entry(revoked_dev)
+                    .or_default()
+                    .push(endpoint_id.clone());
+            }
+            if new_exits_snapshot.contains_key(exit_device_id) {
+                rotated_exits.insert(
+                    exit_device_id.clone(),
+                    (old_spec.reality_short_id.clone(), old_spec.revocation_epoch),
+                );
+            }
+        }
+    }
+
+    if let Some(intent) = new_intent.as_deref_mut() {
+        for member in &mut intent.members {
+            if member.role == vela_routing::MemberRole::ProxyExit
+                && let Some((old_short_id, old_epoch)) = rotated_exits.get(&member.device_id)
+                && let Some(spec) = &mut member.proxy_exit
+            {
+                spec.rotate_short_id_for_revocation(old_short_id, *old_epoch);
+            }
+        }
+    }
+
+    for (exit_device_id, (new_allowed, _, _)) in &new_exits_snapshot {
+        let endpoint_id = format!("native:{network_id}:{exit_device_id}");
+        for dev in new_allowed {
+            authorized_by_device
+                .entry(dev.clone())
+                .or_default()
+                .push(endpoint_id.clone());
+        }
+    }
+
+    let members_changed = old_members != new_members;
+    let network_deleted = old_intent.is_some() && new_intent.is_none();
+    let exits_changed = old_exits != new_exits_snapshot || !rotated_exits.is_empty();
+    let display_name_changed_with_exits = !new_exits_snapshot.is_empty()
+        && old_intent.map(|intent| intent.display_name.as_str())
+            != new_intent
+                .as_deref()
+                .map(|intent| intent.display_name.as_str());
+
+    if !members_changed && !network_deleted && !exits_changed && !display_name_changed_with_exits {
+        return Ok(Vec::new());
+    }
+
+    let affected_devices: BTreeSet<String> = old_members.union(&new_members).cloned().collect();
+    if affected_devices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let authoritative_networks = [network_id.to_string()];
+    let mut affected_uuids = Vec::with_capacity(affected_devices.len());
+    for device_id in &affected_devices {
+        let add_revoked = revoked_by_device
+            .get(device_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let remove_revoked = authorized_by_device
+            .get(device_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        super::proxy_policy::advance_device_proxy_sync_state_in_tx(
+            transaction,
+            user_id,
+            device_id,
+            &authoritative_networks,
+            add_revoked,
+            remove_revoked,
+        )
+        .await?;
+        if let Ok(uuid) = Uuid::parse_str(device_id) {
+            affected_uuids.push(uuid);
+        }
+    }
+
+    Ok(affected_uuids)
+}
+
 pub(super) async fn remove_device_from_central_intents(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     user_id: UserIdInDb,
     device_id: Uuid,
-) -> Result<(), CentralIntentError> {
+) -> Result<Vec<Uuid>, CentralIntentError> {
     let network_ids = sqlx::query_scalar::<_, String>(
         r#"
         SELECT network_id
@@ -167,24 +389,35 @@ pub(super) async fn remove_device_from_central_intents(
     .fetch_all(&mut **transaction)
     .await
     .map_err(sqlx_db_error)?;
+    let mut affected = BTreeSet::new();
     for network_id in network_ids {
         let network_id = Uuid::parse_str(&network_id).map_err(|_| {
             CentralIntentError::InvalidStoredData(format!("invalid network id {network_id}"))
         })?;
-        let mut intent = load_intent(transaction, user_id, network_id)
+        let old_intent = load_intent(transaction, user_id, network_id)
             .await?
             .ok_or_else(|| {
                 CentralIntentError::InvalidStoredData(format!(
                     "network {network_id} disappeared while deleting device {device_id}"
                 ))
             })?;
-        if !intent.remove_device(device_id) {
+        let mut new_intent = old_intent.clone();
+        if !new_intent.remove_device(device_id) {
             continue;
         }
-        let prepared = prepare_intent(intent)?;
+        let network_affected = apply_exit_access_revocation_diff_in_tx(
+            transaction,
+            user_id,
+            network_id,
+            Some(&old_intent),
+            Some(&mut new_intent),
+        )
+        .await?;
+        affected.extend(network_affected);
+        let prepared = prepare_intent(new_intent)?;
         persist_intent(transaction, &prepared).await?;
     }
-    Ok(())
+    Ok(affected.into_iter().collect())
 }
 
 impl Db {
@@ -316,17 +549,40 @@ impl Db {
         &self,
         intent: CentralNetworkIntent,
     ) -> Result<(), CentralIntentError> {
-        let prepared = prepare_intent(intent)?;
+        let _ = self
+            .save_central_network_intent_with_proxy_diff(intent)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn save_central_network_intent_with_proxy_diff(
+        &self,
+        mut intent: CentralNetworkIntent,
+    ) -> Result<Vec<Uuid>, CentralIntentError> {
         let mut transaction = self
             .db
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sqlx_db_error)?;
-        let result = persist_intent(&mut transaction, &prepared).await;
+        let result = async {
+            let old_intent = load_intent(&mut transaction, intent.user_id, intent.id).await?;
+            let affected = apply_exit_access_revocation_diff_in_tx(
+                &mut transaction,
+                intent.user_id,
+                intent.id,
+                old_intent.as_ref(),
+                Some(&mut intent),
+            )
+            .await?;
+            let prepared = prepare_intent(intent)?;
+            persist_intent(&mut transaction, &prepared).await?;
+            Ok::<Vec<Uuid>, CentralIntentError>(affected)
+        }
+        .await;
         match result {
-            Ok(result) => {
+            Ok(affected) => {
                 transaction.commit().await.map_err(sqlx_db_error)?;
-                Ok(result)
+                Ok(affected)
             }
             Err(error) => {
                 transaction.rollback().await.map_err(sqlx_db_error)?;
@@ -359,20 +615,52 @@ impl Db {
         user_id: UserIdInDb,
         network_id: Uuid,
     ) -> Result<(), CentralIntentError> {
+        let _ = self
+            .delete_central_network_intent_with_proxy_diff(user_id, network_id)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_central_network_intent_with_proxy_diff(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<Vec<Uuid>, CentralIntentError> {
         let mut transaction = self
             .db
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sqlx_db_error)?;
-        remove_obsolete_member_configs(&mut transaction, user_id, network_id, &[]).await?;
-        sqlx::query("DELETE FROM networks WHERE user_id = ? AND id = ?")
-            .bind(user_id)
-            .bind(network_id.to_string())
-            .execute(&mut *transaction)
-            .await
-            .map_err(sqlx_db_error)?;
-        transaction.commit().await.map_err(sqlx_db_error)?;
-        Ok(())
+        let result = async {
+            let old_intent = load_intent(&mut transaction, user_id, network_id).await?;
+            let affected = apply_exit_access_revocation_diff_in_tx(
+                &mut transaction,
+                user_id,
+                network_id,
+                old_intent.as_ref(),
+                None,
+            )
+            .await?;
+            remove_obsolete_member_configs(&mut transaction, user_id, network_id, &[]).await?;
+            sqlx::query("DELETE FROM networks WHERE user_id = ? AND id = ?")
+                .bind(user_id)
+                .bind(network_id.to_string())
+                .execute(&mut *transaction)
+                .await
+                .map_err(sqlx_db_error)?;
+            Ok::<Vec<Uuid>, CentralIntentError>(affected)
+        }
+        .await;
+        match result {
+            Ok(affected) => {
+                transaction.commit().await.map_err(sqlx_db_error)?;
+                Ok(affected)
+            }
+            Err(error) => {
+                transaction.rollback().await.map_err(sqlx_db_error)?;
+                Err(error)
+            }
+        }
     }
 }
 

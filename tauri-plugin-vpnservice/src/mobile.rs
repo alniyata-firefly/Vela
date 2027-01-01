@@ -14,6 +14,12 @@ struct NativeStopListener {
 }
 
 #[cfg(target_os = "android")]
+#[derive(serde::Serialize)]
+struct NativeNetworkListener {
+    handler: tauri::ipc::Channel<VpnNetworkChangedEvent>,
+}
+
+#[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "com.plugin.vpnservice";
 
 #[cfg(target_os = "ios")]
@@ -76,6 +82,30 @@ impl<R: Runtime> Vpnservice<R> {
             .map_err(Into::into)
     }
 
+    pub fn reconfigure_vpn(
+        &self,
+        payload: StartVpnRequest,
+    ) -> crate::Result<ReconfigureVpnResponse> {
+        self.0
+            .run_mobile_plugin("reconfigureVpn", payload)
+            .map_err(Into::into)
+    }
+
+    pub fn finalize_reconfigure_vpn(&self, payload: ReconfigureRequestId) -> crate::Result<Status> {
+        self.0
+            .run_mobile_plugin("finalizeReconfigureVpn", payload)
+            .map_err(Into::into)
+    }
+
+    pub fn rollback_reconfigure_vpn(
+        &self,
+        payload: ReconfigureRequestId,
+    ) -> crate::Result<RollbackVpnResponse> {
+        self.0
+            .run_mobile_plugin("rollbackReconfigureVpn", payload)
+            .map_err(Into::into)
+    }
+
     pub fn stop_vpn(&self, payload: VoidRequest) -> crate::Result<Status> {
         self.0
             .run_mobile_plugin("stopVpn", payload)
@@ -119,6 +149,30 @@ impl<R: Runtime> Vpnservice<R> {
                     event: "vpn_service_stop",
                     handler,
                 },
+            )
+            .map(|_| ())
+            .map_err(Into::into)
+    }
+
+    /// Receives underlying physical network changes directly in Rust, without requiring a live
+    /// WebView JavaScript listener. The callback must not block Android's binder/main thread.
+    #[cfg(target_os = "android")]
+    pub fn register_network_listener(
+        &self,
+        callback: impl Fn(VpnNetworkChangedEvent) + Send + Sync + 'static,
+    ) -> crate::Result<()> {
+        use tauri::ipc::Channel;
+
+        let handler = Channel::<VpnNetworkChangedEvent>::new(move |body| {
+            if let Ok(event) = body.deserialize::<VpnNetworkChangedEvent>() {
+                callback(event);
+            }
+            Ok(())
+        });
+        self.0
+            .run_mobile_plugin::<Option<Status>>(
+                "registerNetworkListener",
+                NativeNetworkListener { handler },
             )
             .map(|_| ())
             .map_err(Into::into)

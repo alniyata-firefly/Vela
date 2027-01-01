@@ -490,6 +490,7 @@ pub(super) async fn apply_success(
     let (
         storage_token,
         notifier,
+        proxy_notify,
         disconnect_notification,
         connect_notification,
         validation_notify,
@@ -609,10 +610,15 @@ pub(super) async fn apply_success(
         });
         let validation_notify = restored_runtime_revision
             .then(|| SessionRpcService::mark_webhook_validation_state_changed_locked(&mut data));
+        let proxy_notify = (!data.webhook_config.has_external_endpoint()
+            && data.device_proxy_sync_schema_version
+                >= vela_routing::DEVICE_PROXY_SYNC_SCHEMA_VERSION)
+            .then(|| data.proxy_sync_notify.clone());
 
         (
             storage_token,
             data.notifier.clone(),
+            proxy_notify,
             disconnect_notification,
             connect_notification,
             validation_notify,
@@ -630,6 +636,9 @@ pub(super) async fn apply_success(
 
     if let Some(validation_notify) = validation_notify {
         validation_notify.notify_one();
+    }
+    if let Some(notify) = proxy_notify {
+        notify.notify_one();
     }
 
     if disconnect_notification.is_some() || connect_notification.is_some() {

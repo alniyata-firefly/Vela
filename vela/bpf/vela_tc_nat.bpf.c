@@ -61,6 +61,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, VELA_TC_NAT_MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_COMMON_LRU);
     __type(key, struct vela_nat4_egress_key);
     __type(value, struct vela_nat4_egress_val);
 } nat4_egress_map SEC(".maps");
@@ -68,6 +69,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, VELA_TC_NAT_MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_COMMON_LRU);
     __type(key, struct vela_nat_ingress_key);
     __type(value, struct vela_nat4_ingress_val);
 } nat4_ingress_map SEC(".maps");
@@ -75,6 +77,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, VELA_TC_NAT_MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_COMMON_LRU);
     __type(key, struct vela_nat6_egress_key);
     __type(value, struct vela_nat6_egress_val);
 } nat6_egress_map SEC(".maps");
@@ -82,6 +85,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, VELA_TC_NAT_MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_COMMON_LRU);
     __type(key, struct vela_nat_ingress_key);
     __type(value, struct vela_nat6_ingress_val);
 } nat6_ingress_map SEC(".maps");
@@ -241,11 +245,14 @@ static __always_inline __be16 alloc_or_get_nat4(
 
     __u16 pmin = cfg->port_min ? cfg->port_min : VELA_TC_NAT_PORT_MIN;
     __u16 prng = cfg->port_range ? cfg->port_range : VELA_TC_NAT_PORT_RANGE;
-    __u32 base = hash_v4(src_ip, src_port, proto) % prng;
+    __u32 mask = ((prng & (prng - 1)) == 0) ? ((__u32)prng - 1) : 0;
+    __u32 hval = hash_v4(src_ip, src_port, proto);
+    __u32 base = mask ? (hval & mask) : (hval % prng);
 
 #pragma unroll
     for (int step = 0; step < VELA_TC_NAT_PROBE_STEPS; step++) {
-        __u16 host_port = pmin + ((__u16)((base + (__u32)step) % prng));
+        __u32 off = mask ? ((base + (__u32)step) & mask) : ((base + (__u32)step) % prng);
+        __u16 host_port = pmin + (__u16)off;
         __be16 cand = bpf_htons(host_port);
         struct vela_nat_ingress_key ik = {
             .nat_port = cand,
@@ -324,11 +331,14 @@ static __always_inline __be16 alloc_or_get_nat6(
 
     __u16 pmin = cfg->port_min ? cfg->port_min : VELA_TC_NAT_PORT_MIN;
     __u16 prng = cfg->port_range ? cfg->port_range : VELA_TC_NAT_PORT_RANGE;
-    __u32 base = hash_v6(src_ip, src_port, proto) % prng;
+    __u32 mask = ((prng & (prng - 1)) == 0) ? ((__u32)prng - 1) : 0;
+    __u32 hval = hash_v6(src_ip, src_port, proto);
+    __u32 base = mask ? (hval & mask) : (hval % prng);
 
 #pragma unroll
     for (int step = 0; step < VELA_TC_NAT_PROBE_STEPS; step++) {
-        __u16 host_port = pmin + ((__u16)((base + (__u32)step) % prng));
+        __u32 off = mask ? ((base + (__u32)step) & mask) : ((base + (__u32)step) % prng);
+        __u16 host_port = pmin + (__u16)off;
         __be16 cand = bpf_htons(host_port);
         struct vela_nat_ingress_key ik = {
             .nat_port = cand,
@@ -513,10 +523,10 @@ static __always_inline int redirect_l3_to_l2_v4(
     __be32 dst_ip
 ) {
     if (bpf_skb_change_head(skb, sizeof(struct ethhdr), 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     __be16 eth_p = bpf_htons(ETH_P_IP);
     if (bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_proto), &eth_p, 2, 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     struct bpf_redir_neigh nh = {};
     nh.nh_family = AF_INET;
     if (cfg->wan_mask_v4 != 0 && (dst_ip & cfg->wan_mask_v4) == cfg->wan_net_v4) {
@@ -533,10 +543,10 @@ static __always_inline int redirect_l3_to_l2_v6(
     const __u32 dst_ip[4]
 ) {
     if (bpf_skb_change_head(skb, sizeof(struct ethhdr), 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     __be16 eth_p6 = bpf_htons(ETH_P_IPV6);
     if (bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_proto), &eth_p6, 2, 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     struct bpf_redir_neigh nh = {};
     nh.nh_family = AF_INET6;
     if (v6_is_on_link(cfg, dst_ip)) {
@@ -561,14 +571,14 @@ static __always_inline int handle_icmp4_error(
     __u32 inner_ip_off = l4_off + 8;
     struct iphdr inner_iph = {};
     if (bpf_skb_load_bytes(skb, inner_ip_off, &inner_iph, sizeof(inner_iph)) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (inner_iph.version != 4 || inner_iph.ihl < 5 || inner_iph.saddr != outer_dst_ip)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u32 inner_l4_off = inner_ip_off + (__u32)inner_iph.ihl * 4;
     __u8 inner_l4[8] = {};
     if (bpf_skb_load_bytes(skb, inner_l4_off, inner_l4, sizeof(inner_l4)) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u8 inner_proto = inner_iph.protocol;
     __u32 inner_port_off = 0;
@@ -580,14 +590,14 @@ static __always_inline int handle_icmp4_error(
         inner_port_off = 4;
         __builtin_memcpy(&nat_port, &inner_l4[4], 2);
     } else {
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     __u16 host_port = bpf_ntohs(nat_port);
     __u16 pmin = cfg->port_min ? cfg->port_min : VELA_TC_NAT_PORT_MIN;
     __u16 prng = cfg->port_range ? cfg->port_range : VELA_TC_NAT_PORT_RANGE;
     if (host_port < pmin || host_port >= (__u16)(pmin + prng))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     struct vela_nat_ingress_key ik = {
         .nat_port = nat_port,
@@ -596,7 +606,7 @@ static __always_inline int handle_icmp4_error(
     };
     struct vela_nat4_ingress_val *iv = bpf_map_lookup_elem(&nat4_ingress_map, &ik);
     if (!iv)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __be32 orig_ip = iv->orig_ip;
     __be16 orig_port = iv->orig_port;
@@ -606,26 +616,26 @@ static __always_inline int handle_icmp4_error(
     __be16 old_tp = bpf_htons(((__u16)old_ttl << 8) | IPPROTO_ICMP);
     __be16 new_tp = bpf_htons(((__u16)new_ttl << 8) | IPPROTO_ICMP);
     if (bpf_l3_csum_replace(skb, ip_off + offsetof(struct iphdr, check), old_tp, new_tp, 2) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (bpf_skb_store_bytes(skb, ip_off + offsetof(struct iphdr, ttl), &new_ttl, 1, 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (outer_dst_ip != orig_ip) {
         if (bpf_l3_csum_replace(skb, ip_off + offsetof(struct iphdr, check), outer_dst_ip, orig_ip, 4) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (bpf_skb_store_bytes(skb, ip_off + offsetof(struct iphdr, daddr), &orig_ip, 4, 0) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         // 2. Embedded inner IPv4 saddr + inner IPv4 checksum (sum of inner header stays invariant).
         if (bpf_l3_csum_replace(skb, inner_ip_off + offsetof(struct iphdr, check), outer_dst_ip, orig_ip, 4) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (bpf_skb_store_bytes(skb, inner_ip_off + offsetof(struct iphdr, saddr), &orig_ip, 4, 0) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
     }
     // 3. Embedded inner L4 src_port / Echo ID + outer ICMPv4 checksum.
     if (nat_port != orig_port) {
         if (bpf_l4_csum_replace(skb, l4_off + offsetof(struct vela_icmp_echo_hdr, checksum), nat_port, orig_port, 2) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (bpf_skb_store_bytes(skb, inner_l4_off + inner_port_off, &orig_port, 2, 0) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
     }
 
     struct vela_tc_nat_stats *st = get_nat_stats();
@@ -652,16 +662,16 @@ static __always_inline int handle_icmp6_error(
     __u32 inner_ip_off = l4_off + 8;
     struct ipv6hdr inner_ip6 = {};
     if (bpf_skb_load_bytes(skb, inner_ip_off, &inner_ip6, sizeof(inner_ip6)) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     __u32 inner_src[4];
     __builtin_memcpy(inner_src, &inner_ip6.saddr, 16);
     if (!v6_eq(inner_src, outer_dst_ip))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u32 inner_l4_off = inner_ip_off + sizeof(struct ipv6hdr);
     __u8 inner_l4[8] = {};
     if (bpf_skb_load_bytes(skb, inner_l4_off, inner_l4, sizeof(inner_l4)) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u8 inner_proto = inner_ip6.nexthdr;
     __u32 inner_port_off = 0;
@@ -673,14 +683,14 @@ static __always_inline int handle_icmp6_error(
         inner_port_off = 4;
         __builtin_memcpy(&nat_port, &inner_l4[4], 2);
     } else {
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     __u16 host_port = bpf_ntohs(nat_port);
     __u16 pmin = cfg->port_min ? cfg->port_min : VELA_TC_NAT_PORT_MIN;
     __u16 prng = cfg->port_range ? cfg->port_range : VELA_TC_NAT_PORT_RANGE;
     if (host_port < pmin || host_port >= (__u16)(pmin + prng))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     struct vela_nat_ingress_key ik = {
         .nat_port = nat_port,
@@ -689,7 +699,7 @@ static __always_inline int handle_icmp6_error(
     };
     struct vela_nat6_ingress_val *iv = bpf_map_lookup_elem(&nat6_ingress_map, &ik);
     if (!iv)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u32 orig_ip[4];
     __builtin_memcpy(orig_ip, iv->orig_ip, 16);
@@ -698,28 +708,28 @@ static __always_inline int handle_icmp6_error(
 
     __u8 new_hlim = old_hlim - 1;
     if (bpf_skb_store_bytes(skb, ip_off + offsetof(struct ipv6hdr, hop_limit), &new_hlim, 1, 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         if (outer_dst_ip[i] != orig_ip[i]) {
             // Update outer ICMPv6 pseudo-header contribution + embedded inner IPv6 saddr body contribution.
             if (bpf_l4_csum_replace(skb, icmp_csum_off, outer_dst_ip[i], orig_ip[i], BPF_F_PSEUDO_HDR | 4) < 0)
-                return TC_ACT_OK;
+                return TC_ACT_UNSPEC;
             if (bpf_l4_csum_replace(skb, icmp_csum_off, outer_dst_ip[i], orig_ip[i], 4) < 0)
-                return TC_ACT_OK;
+                return TC_ACT_UNSPEC;
         }
     }
     if (bpf_skb_store_bytes(skb, ip_off + offsetof(struct ipv6hdr, daddr), orig_ip, 16, 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (bpf_skb_store_bytes(skb, inner_ip_off + offsetof(struct ipv6hdr, saddr), orig_ip, 16, 0) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (nat_port != orig_port) {
         if (bpf_l4_csum_replace(skb, icmp_csum_off, nat_port, orig_port, 2) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (bpf_skb_store_bytes(skb, inner_l4_off + inner_port_off, &orig_port, 2, 0) < 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
     }
 
     struct vela_tc_nat_stats *st = get_nat_stats();
@@ -748,30 +758,30 @@ static __always_inline int do_snat_v4(
     void *data_end = (void *)(long)skb->data_end;
     struct iphdr *iph = data + ip_off;
     if ((void *)(iph + 1) > data_end)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->version != 4 || iph->ihl < 5)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->frag_off & bpf_htons(0x3fff))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->ttl <= 1)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __be32 src_ip = iph->saddr;
     __be32 dst_ip = iph->daddr;
     if (cfg->mode == VELA_TC_NAT_MODE_CLIENT_GW) {
         if (dst_ip == cfg->wan_ipv4 || dst_ip == cfg->tun_ipv4 || v4_is_private_or_special(dst_ip))
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (cfg->wan_mask_v4 != 0 && (dst_ip & cfg->wan_mask_v4) == cfg->wan_net_v4)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         struct vela_lpm_key_v4 bkey = { .prefixlen = 32, .addr = dst_ip };
         if (bpf_map_lookup_elem(&direct_bypass_v4, &bkey)) {
             struct vela_tc_nat_stats *st = get_nat_stats();
             if (st) st->direct_bypass_pkts++;
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         }
     } else {
         if (dst_ip == cfg->tun_ipv4 || dst_ip == cfg->wan_ipv4 || v4_is_special(dst_ip))
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
     }
 
     __u8 proto = iph->protocol;
@@ -786,7 +796,7 @@ static __always_inline int do_snat_v4(
     if (proto == IPPROTO_TCP) {
         struct tcphdr *th = data + l4_off;
         if ((void *)(th + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         orig_port = th->source;
         port_field_off = offsetof(struct tcphdr, source);
         is_syn = th->syn;
@@ -795,19 +805,19 @@ static __always_inline int do_snat_v4(
     } else if (proto == IPPROTO_UDP) {
         struct udphdr *uh = data + l4_off;
         if ((void *)(uh + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         orig_port = uh->source;
         port_field_off = offsetof(struct udphdr, source);
     } else if (proto == IPPROTO_ICMP) {
         struct vela_icmp_echo_hdr *ih = data + l4_off;
         if ((void *)(ih + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (ih->type != VELA_ICMP_ECHO && ih->type != VELA_ICMP_ECHOREPLY)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         orig_port = ih->id;
         port_field_off = offsetof(struct vela_icmp_echo_hdr, id);
     } else {
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     __u64 now = bpf_ktime_get_ns();
@@ -815,14 +825,14 @@ static __always_inline int do_snat_v4(
     if (!nat_port) {
         struct vela_tc_nat_stats *st = get_nat_stats();
         if (st) st->alloc_fail_pkts++;
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     if (rewrite_v4_addr_and_port(
             skb, ip_off, l4_off, proto, old_ttl,
             offsetof(struct iphdr, saddr), src_ip, new_src_ip,
             port_field_off, orig_port, nat_port) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (proto == IPPROTO_TCP && is_syn) {
         __u16 mtu = cfg->tun_mtu ? cfg->tun_mtu : 1380;
@@ -852,9 +862,9 @@ static __always_inline int do_snat_v6(
     void *data_end = (void *)(long)skb->data_end;
     struct ipv6hdr *ip6 = data + ip_off;
     if ((void *)(ip6 + 1) > data_end)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (ip6->hop_limit <= 1)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u32 src_ip[4];
     __u32 dst_ip[4];
@@ -863,17 +873,17 @@ static __always_inline int do_snat_v6(
     if (cfg->mode == VELA_TC_NAT_MODE_CLIENT_GW) {
         if (v6_eq(dst_ip, cfg->wan_ipv6) || v6_eq(dst_ip, cfg->tun_ipv6) ||
             v6_is_private_or_special(dst_ip) || v6_is_on_link(cfg, dst_ip))
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         struct vela_lpm_key_v6 bkey6 = { .prefixlen = 128 };
         __builtin_memcpy(bkey6.addr, dst_ip, 16);
         if (bpf_map_lookup_elem(&direct_bypass_v6, &bkey6)) {
             struct vela_tc_nat_stats *st = get_nat_stats();
             if (st) st->direct_bypass_pkts++;
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         }
     } else {
         if (v6_eq(dst_ip, cfg->tun_ipv6) || v6_eq(dst_ip, cfg->wan_ipv6) || v6_is_special(dst_ip))
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
     }
 
     __u8 proto = ip6->nexthdr;
@@ -888,7 +898,7 @@ static __always_inline int do_snat_v6(
     if (proto == IPPROTO_TCP) {
         struct tcphdr *th = data + l4_off;
         if ((void *)(th + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         orig_port = th->source;
         port_field_off = offsetof(struct tcphdr, source);
         is_syn = th->syn;
@@ -897,19 +907,19 @@ static __always_inline int do_snat_v6(
     } else if (proto == IPPROTO_UDP) {
         struct udphdr *uh = data + l4_off;
         if ((void *)(uh + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         orig_port = uh->source;
         port_field_off = offsetof(struct udphdr, source);
     } else if (proto == IPPROTO_ICMPV6) {
         struct vela_icmp_echo_hdr *ih = data + l4_off;
         if ((void *)(ih + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (ih->type != VELA_ICMPV6_ECHO_REQUEST && ih->type != VELA_ICMPV6_ECHO_REPLY)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         orig_port = ih->id;
         port_field_off = offsetof(struct vela_icmp_echo_hdr, id);
     } else {
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     __u64 now = bpf_ktime_get_ns();
@@ -917,14 +927,14 @@ static __always_inline int do_snat_v6(
     if (!nat_port) {
         struct vela_tc_nat_stats *st = get_nat_stats();
         if (st) st->alloc_fail_pkts++;
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     if (rewrite_v6_addr_and_port(
             skb, ip_off, l4_off, proto, old_hlim,
             offsetof(struct ipv6hdr, saddr), src_ip, new_src_ip,
             port_field_off, orig_port, nat_port) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (proto == IPPROTO_TCP && is_syn) {
         __u16 mtu = cfg->tun_mtu ? cfg->tun_mtu : 1380;
@@ -954,15 +964,15 @@ static __always_inline int do_dnat_v4(
     void *data_end = (void *)(long)skb->data_end;
     struct iphdr *iph = data + ip_off;
     if ((void *)(iph + 1) > data_end)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->version != 4 || iph->ihl < 5)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->daddr != expected_dst_ip)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->frag_off & bpf_htons(0x3fff))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (iph->ttl <= 1)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u8 proto = iph->protocol;
     __u8 old_ttl = iph->ttl;
@@ -976,7 +986,7 @@ static __always_inline int do_dnat_v4(
     if (proto == IPPROTO_TCP) {
         struct tcphdr *th = data + l4_off;
         if ((void *)(th + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         dst_port = th->dest;
         port_field_off = offsetof(struct tcphdr, dest);
         is_syn = th->syn;
@@ -985,29 +995,29 @@ static __always_inline int do_dnat_v4(
     } else if (proto == IPPROTO_UDP) {
         struct udphdr *uh = data + l4_off;
         if ((void *)(uh + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         dst_port = uh->dest;
         port_field_off = offsetof(struct udphdr, dest);
     } else if (proto == IPPROTO_ICMP) {
         struct vela_icmp_echo_hdr *ih = data + l4_off;
         if ((void *)(ih + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (ih->type == VELA_ICMP_DEST_UNREACH || ih->type == VELA_ICMP_TIME_EXCEEDED) {
             return handle_icmp4_error(skb, cfg, ip_off, l4_off, old_ttl, expected_dst_ip, to_l2_wan);
         }
         if (ih->type != VELA_ICMP_ECHOREPLY && ih->type != VELA_ICMP_ECHO)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         dst_port = ih->id;
         port_field_off = offsetof(struct vela_icmp_echo_hdr, id);
     } else {
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     __u16 host_port = bpf_ntohs(dst_port);
     __u16 pmin = cfg->port_min ? cfg->port_min : VELA_TC_NAT_PORT_MIN;
     __u16 prng = cfg->port_range ? cfg->port_range : VELA_TC_NAT_PORT_RANGE;
     if (host_port < pmin || host_port >= (__u16)(pmin + prng))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     struct vela_nat_ingress_key ik = {
         .nat_port = dst_port,
@@ -1018,11 +1028,11 @@ static __always_inline int do_dnat_v4(
     if (!iv) {
         struct vela_tc_nat_stats *st = get_nat_stats();
         if (st) st->pass_host_pkts++;
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
     __u64 now = bpf_ktime_get_ns();
     if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > entry_ttl_ns(proto, iv->closing))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > 1000000000ULL)
         iv->last_seen_ns = now;
     if (is_closing && !iv->closing)
@@ -1034,7 +1044,7 @@ static __always_inline int do_dnat_v4(
             skb, ip_off, l4_off, proto, old_ttl,
             offsetof(struct iphdr, daddr), expected_dst_ip, orig_ip,
             port_field_off, dst_port, orig_port) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (proto == IPPROTO_TCP && is_syn) {
         __u16 mtu = cfg->tun_mtu ? cfg->tun_mtu : 1380;
@@ -1064,14 +1074,14 @@ static __always_inline int do_dnat_v6(
     void *data_end = (void *)(long)skb->data_end;
     struct ipv6hdr *ip6 = data + ip_off;
     if ((void *)(ip6 + 1) > data_end)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (ip6->hop_limit <= 1)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u32 dst_ip[4];
     __builtin_memcpy(dst_ip, &ip6->daddr, 16);
     if (!v6_eq(dst_ip, expected_dst_ip))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u8 proto = ip6->nexthdr;
     __u8 old_hlim = ip6->hop_limit;
@@ -1085,7 +1095,7 @@ static __always_inline int do_dnat_v6(
     if (proto == IPPROTO_TCP) {
         struct tcphdr *th = data + l4_off;
         if ((void *)(th + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         dst_port = th->dest;
         port_field_off = offsetof(struct tcphdr, dest);
         is_syn = th->syn;
@@ -1094,31 +1104,31 @@ static __always_inline int do_dnat_v6(
     } else if (proto == IPPROTO_UDP) {
         struct udphdr *uh = data + l4_off;
         if ((void *)(uh + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         dst_port = uh->dest;
         port_field_off = offsetof(struct udphdr, dest);
     } else if (proto == IPPROTO_ICMPV6) {
         struct vela_icmp_echo_hdr *ih = data + l4_off;
         if ((void *)(ih + 1) > data_end)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (ih->type == VELA_ICMPV6_DEST_UNREACH ||
             ih->type == VELA_ICMPV6_PKT_TOOBIG ||
             ih->type == VELA_ICMPV6_TIME_EXCEEDED) {
             return handle_icmp6_error(skb, cfg, ip_off, l4_off, old_hlim, expected_dst_ip, to_l2_wan);
         }
         if (ih->type != VELA_ICMPV6_ECHO_REPLY && ih->type != VELA_ICMPV6_ECHO_REQUEST)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         dst_port = ih->id;
         port_field_off = offsetof(struct vela_icmp_echo_hdr, id);
     } else {
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     __u16 host_port = bpf_ntohs(dst_port);
     __u16 pmin = cfg->port_min ? cfg->port_min : VELA_TC_NAT_PORT_MIN;
     __u16 prng = cfg->port_range ? cfg->port_range : VELA_TC_NAT_PORT_RANGE;
     if (host_port < pmin || host_port >= (__u16)(pmin + prng))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     struct vela_nat_ingress_key ik = {
         .nat_port = dst_port,
@@ -1129,11 +1139,11 @@ static __always_inline int do_dnat_v6(
     if (!iv) {
         struct vela_tc_nat_stats *st = get_nat_stats();
         if (st) st->pass_host_pkts++;
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
     __u64 now = bpf_ktime_get_ns();
     if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > entry_ttl_ns(proto, iv->closing))
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     if (now > iv->last_seen_ns && (now - iv->last_seen_ns) > 1000000000ULL)
         iv->last_seen_ns = now;
     if (is_closing && !iv->closing)
@@ -1146,7 +1156,7 @@ static __always_inline int do_dnat_v6(
             skb, ip_off, l4_off, proto, old_hlim,
             offsetof(struct ipv6hdr, daddr), expected_dst_ip, orig_ip,
             port_field_off, dst_port, orig_port) < 0)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (proto == IPPROTO_TCP && is_syn) {
         __u16 mtu = cfg->tun_mtu ? cfg->tun_mtu : 1380;
@@ -1175,21 +1185,21 @@ int vela_tc_nat_tun(struct __sk_buff *skb) {
     __u32 zero = 0;
     struct vela_tc_nat_cfg *cfg = bpf_map_lookup_elem(&nat_cfg_map, &zero);
     if (!cfg || !cfg->enabled || !cfg->wan_ifindex)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     if (cfg->mode == VELA_TC_NAT_MODE_CLIENT_GW) {
         if (skb->protocol == bpf_htons(ETH_P_IP) && cfg->has_v4)
             return do_dnat_v4(skb, cfg, 0, cfg->tun_ipv4, 1);
         if (skb->protocol == bpf_htons(ETH_P_IPV6) && cfg->has_v6)
             return do_dnat_v6(skb, cfg, 0, cfg->tun_ipv6, 1);
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     if (skb->protocol == bpf_htons(ETH_P_IP) && cfg->has_v4)
         return do_snat_v4(skb, cfg, 0, cfg->wan_ipv4, 1);
     if (skb->protocol == bpf_htons(ETH_P_IPV6) && cfg->has_v6)
         return do_snat_v6(skb, cfg, 0, cfg->wan_ipv6, 1);
-    return TC_ACT_OK;
+    return TC_ACT_UNSPEC;
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,32 +1212,32 @@ int vela_tc_nat_wan(struct __sk_buff *skb) {
     __u32 zero = 0;
     struct vela_tc_nat_cfg *cfg = bpf_map_lookup_elem(&nat_cfg_map, &zero);
     if (!cfg || !cfg->enabled || !cfg->tun_ifindex)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
 
     __u32 ip_off = sizeof(struct ethhdr);
 
     if (cfg->mode == VELA_TC_NAT_MODE_CLIENT_GW) {
         // Only intercept L3 transit unicast frames explicitly addressed to this gateway's MAC.
         if (skb->pkt_type != 0)
-            return TC_ACT_OK;
+            return TC_ACT_UNSPEC;
         if (eth->h_proto == bpf_htons(ETH_P_IP) && cfg->has_v4)
             return do_snat_v4(skb, cfg, ip_off, cfg->tun_ipv4, 0);
         if (eth->h_proto == bpf_htons(ETH_P_IPV6) && cfg->has_v6)
             return do_snat_v6(skb, cfg, ip_off, cfg->tun_ipv6, 0);
-        return TC_ACT_OK;
+        return TC_ACT_UNSPEC;
     }
 
     if (eth->h_proto == bpf_htons(ETH_P_IP) && cfg->has_v4)
         return do_dnat_v4(skb, cfg, ip_off, cfg->wan_ipv4, 0);
     if (eth->h_proto == bpf_htons(ETH_P_IPV6) && cfg->has_v6)
         return do_dnat_v6(skb, cfg, ip_off, cfg->wan_ipv6, 0);
-    return TC_ACT_OK;
+    return TC_ACT_UNSPEC;
 }
 
 char _license[] SEC("license") = "GPL";

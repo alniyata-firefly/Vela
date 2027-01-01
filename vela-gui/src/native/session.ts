@@ -69,6 +69,7 @@ export class NativeSession {
   private subscribers = new Set<() => void>()
   private cleanups: Array<() => void> = []
   private timer?: ReturnType<typeof setTimeout>
+  private pollEpoch = 0
   private disposed = false
   private initializing?: Promise<void>
   private operation: Promise<unknown> = Promise.resolve()
@@ -638,8 +639,14 @@ export class NativeSession {
     if (this.disposed) return
     // Pause background WebView IPC polling when hidden and not mid-transition to avoid waking Android Doze CPU.
     if (delayMs > 0 && this.isDocumentHidden() && !this.snapshot.vpnTransition) return
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    const pollEpoch = ++this.pollEpoch
     this.timer = setTimeout(async () => {
-      if (this.disposed) return
+      this.timer = undefined
+      if (this.disposed || pollEpoch !== this.pollEpoch) return
       if (this.isDocumentHidden() && !this.snapshot.vpnTransition) return
       if (!this.snapshot.busy) {
         const generation = this.generation
@@ -658,7 +665,7 @@ export class NativeSession {
           nativeEnabled !== false &&
           !this.snapshot.clientPaused &&
           (await observeMobileVpnService().catch(() => false))
-        if (this.disposed) return
+        if (this.disposed || pollEpoch !== this.pollEpoch) return
         if (generation !== this.generation || this.snapshot.busy) {
           this.schedulePoll()
           return
@@ -686,12 +693,14 @@ export class NativeSession {
               this.vpnConnectionDeadline === undefined
             ) {
               const ids = await backend.listNetworkInstanceIds().catch(() => undefined)
-              if (this.disposed || generation !== this.generation || this.snapshot.busy) {
+              if (this.disposed || pollEpoch !== this.pollEpoch) return
+              if (generation !== this.generation || this.snapshot.busy) {
                 this.schedulePoll()
                 return
               }
               if (ids && (ids.running_inst_ids?.length ?? 0) === 0) {
                 await this.serial(() => this.pauseLocalClient()).catch(() => undefined)
+                if (this.disposed || pollEpoch !== this.pollEpoch) return
                 this.schedulePoll()
                 return
               }
@@ -724,13 +733,18 @@ export class NativeSession {
           }
         }
       }
+      if (this.disposed || pollEpoch !== this.pollEpoch) return
       this.schedulePoll()
     }, delayMs)
   }
 
   dispose(): void {
     this.disposed = true
-    if (this.timer) clearTimeout(this.timer)
+    this.pollEpoch += 1
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
     this.cleanups.splice(0).forEach(cleanup => cleanup())
     if (this.snapshot.platform === 'android') disposeMobileVpnService()
     this.subscribers.clear()

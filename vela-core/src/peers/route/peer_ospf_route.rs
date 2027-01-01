@@ -71,8 +71,8 @@ use crate::{
 };
 
 use super::{
-    DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NextHopPolicy, Route,
-    RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox, RoutePeerIdentity,
+    DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NativeExitRouteSnapshot, NextHopPolicy,
+    Route, RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox, RoutePeerIdentity,
     graph_algo::dijkstra_with_first_hop_and_parents,
     route_peer_wire::{
         self, RawRoutePeerInfo, extract_route_peer_infos, patch_credential_route_peer_info,
@@ -227,6 +227,10 @@ pub struct OspfRouteTable {
     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
     cidr_v6_peer_id_map: ArcSwap<PrefixMap<Ipv6Cidr, PeerIdVersion>>,
     next_hop_map_version: AtomicVersion,
+    // IPv4/IPv6 映射表已完成重建的版本；早于该版本的映射条目视为过期。
+    ip_map_version: AtomicVersion,
+    // 串行化 build_from_snapshot 与 clean_expired_route_info，避免并发重建与清理交错。
+    rebuild_lock: parking_lot::Mutex<()>,
 }
 
 impl OspfRouteTable {
@@ -240,6 +244,8 @@ impl OspfRouteTable {
             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
+            ip_map_version: AtomicVersion::new(),
+            rebuild_lock: parking_lot::Mutex::new(()),
         }
     }
 
@@ -286,11 +292,35 @@ impl OspfRouteTable {
     }
 
     pub fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
-        self.ipv4_peer_id_map.get(ipv4_addr).map(|p| p.peer_id)
+        let cur_version = self.ip_map_version.get();
+        self.ipv4_peer_id_map
+            .get(ipv4_addr)
+            .filter(|p| p.version >= cur_version)
+            .map(|p| p.peer_id)
     }
 
     pub fn get_peer_id_by_ipv6(&self, ipv6_addr: &Ipv6Addr) -> Option<PeerId> {
-        self.ipv6_peer_id_map.get(ipv6_addr).map(|p| p.peer_id)
+        let cur_version = self.ip_map_version.get();
+        self.ipv6_peer_id_map
+            .get(ipv6_addr)
+            .filter(|p| p.version >= cur_version)
+            .map(|p| p.peer_id)
+    }
+
+    /// 在不持有任何其它映射表锁的前提下，快照当前可达的 (PeerId, OspfNextHopInfo)。
+    /// 先完整收集 next_hop_map，结束迭代后再查询 suppressed_peer_ids，避免 DashMap 重入。
+    fn snapshot_reachable_next_hops(&self) -> HashMap<PeerId, OspfNextHopInfo> {
+        let cur_version = self.next_hop_map_version.get();
+        let candidates: Vec<(PeerId, OspfNextHopInfo)> = self
+            .next_hop_map
+            .iter()
+            .filter(|item| item.version >= cur_version)
+            .map(|item| (*item.key(), *item.value()))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|(peer_id, _)| !self.suppressed_peer_ids.contains_key(peer_id))
+            .collect()
     }
 
     fn sync_suppressed_peer_ids(&self, snapshot: &OspfRouteSnapshot) {
@@ -346,9 +376,12 @@ impl OspfRouteTable {
                     continue;
                 };
 
-                let mut cost = cost_calc.calculate_cost(src_peer_id, *dst_peer_id) as u64;
+                // 远端上报的负数/超大延迟不得符号扩展为接近 u64::MAX 的代价。
+                let mut cost = cost_calc
+                    .calculate_cost(src_peer_id, *dst_peer_id)
+                    .clamp(1, i32::MAX - 1) as u64;
                 if peer_avoid_relay_data {
-                    cost += AVOID_RELAY_COST;
+                    cost = cost.saturating_add(AVOID_RELAY_COST);
                 }
 
                 graph.add_edge(*src_node_idx, *dst_node_idx, cost);
@@ -359,22 +392,30 @@ impl OspfRouteTable {
     }
 
     pub fn clean_expired_route_info(&self) {
+        let _guard = self.rebuild_lock.lock();
+        self.clean_expired_route_info_locked();
+    }
+
+    // 调用方必须持有 rebuild_lock。各映射表的 retain 闭包内不再访问 next_hop_map，
+    // 消除 peer_infos/ipv4/ipv6 -> next_hop_map 的嵌套加锁。
+    fn clean_expired_route_info_locked(&self) {
         let cur_version = self.next_hop_map_version.get();
         self.next_hop_map.retain(|_, v| {
             // remove next hop map for peers we cannot reach.
             v.version >= cur_version
         });
+        let reachable = self.snapshot_reachable_next_hops();
         self.peer_infos.retain(|k, _| {
             // remove peer info for peers we cannot forward to.
-            self.peer_reachable(*k)
+            reachable.contains_key(k)
         });
         self.ipv4_peer_id_map.retain(|_, v| {
-            // remove ipv4 map for peers we cannot forward to.
-            self.peer_reachable(v.peer_id)
+            // remove stale ipv4 map or peers we cannot forward to.
+            v.version >= cur_version && reachable.contains_key(&v.peer_id)
         });
         self.ipv6_peer_id_map.retain(|_, v| {
-            // remove ipv6 map for peers we cannot forward to.
-            self.peer_reachable(v.peer_id)
+            // remove stale ipv6 map or peers we cannot forward to.
+            v.version >= cur_version && reachable.contains_key(&v.peer_id)
         });
 
         shrink_dashmap(&self.peer_infos, None);
@@ -427,7 +468,7 @@ impl OspfRouteTable {
             let Some(tgt_path_len) = path_len_map.get(&tgt) else {
                 continue;
             };
-            if *src_path_len + normalize_edge_cost(edge) == *tgt_path_len {
+            if src_path_len.saturating_add(normalize_edge_cost(edge)) == *tgt_path_len {
                 subgraph.add_edge(src, tgt, *edge.weight());
             }
         }
@@ -503,7 +544,11 @@ impl OspfRouteTable {
         policy: NextHopPolicy,
         cost_calc: &T,
     ) {
+        let _guard = self.rebuild_lock.lock();
         let version = snapshot.version;
+        if version < self.next_hop_map_version.get() {
+            return;
+        }
         self.sync_suppressed_peer_ids(snapshot);
         let lookup = snapshot.lookup();
 
@@ -521,7 +566,8 @@ impl OspfRouteTable {
         if graph.node_count() == 0 {
             tracing::warn!("no peer in graph, cannot build next hop map");
             self.next_hop_map_version.set_if_larger(version);
-            self.clean_expired_route_info();
+            self.ip_map_version.set_if_larger(version);
+            self.clean_expired_route_info_locked();
             return;
         }
         if start_node == NodeIndex::end() {
@@ -531,7 +577,8 @@ impl OspfRouteTable {
                 "my peer id is missing in graph, skip next-hop rebuild this round"
             );
             self.next_hop_map_version.set_if_larger(version);
-            self.clean_expired_route_info();
+            self.ip_map_version.set_if_larger(version);
+            self.clean_expired_route_info_locked();
             return;
         }
 
@@ -546,17 +593,16 @@ impl OspfRouteTable {
 
         // build peer_infos, ipv4_peer_id_map, cidr_peer_id_map
         // only set map for peers we can reach.
-        for item in self.next_hop_map.iter() {
-            if item.version < version {
-                // skip if the next hop entry is outdated. (peer is unreachable)
-                continue;
-            }
+        // 先快照可达集合，遍历期间不持有 next_hop_map 的任何分片锁。
+        let reachable = self.snapshot_reachable_next_hops();
+        let mut reachable_items: Vec<(PeerId, OspfNextHopInfo)> = reachable
+            .iter()
+            .filter(|(_, info)| info.version >= version)
+            .map(|(peer_id, info)| (*peer_id, *info))
+            .collect();
+        reachable_items.sort_unstable_by_key(|(peer_id, _)| *peer_id);
 
-            let peer_id = item.key();
-            if !self.peer_reachable(*peer_id) {
-                continue;
-            }
-
+        for (peer_id, next_hop) in reachable_items.iter() {
             let Some(info) = lookup.peer_info(*peer_id).cloned() else {
                 continue;
             };
@@ -575,9 +621,10 @@ impl OspfRouteTable {
                 if peer_id_and_version.peer_id == old_peer.peer_id {
                     return false;
                 }
-                let old_next_hop = self.get_next_hop(old_peer.peer_id);
-                let new_next_hop = item.value();
-                old_next_hop.is_none() || new_next_hop.path_len < old_next_hop.unwrap().path_len
+                match reachable.get(&old_peer.peer_id) {
+                    None => true,
+                    Some(old_next_hop) => next_hop.path_len < old_next_hop.path_len,
+                }
             };
 
             if let Some(ipv4_addr) = info.ipv4_addr {
@@ -671,6 +718,8 @@ impl OspfRouteTable {
             }
         }
 
+        self.ip_map_version
+            .set_if_larger(self.next_hop_map_version.get());
         self.cidr_peer_id_map.store(Arc::new(new_cidr_prefix_trie));
         self.cidr_v6_peer_id_map
             .store(Arc::new(new_cidr_v6_prefix_trie));
@@ -680,7 +729,7 @@ impl OspfRouteTable {
             cidrs_v6 = ?self.cidr_v6_peer_id_map.load(),
             "update peer cidr map"
         );
-        self.clean_expired_route_info();
+        self.clean_expired_route_info_locked();
     }
 
     pub fn get_peer_id_for_proxy(&self, ip: &IpAddr) -> Option<PeerId> {
@@ -800,6 +849,8 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
         effective_mtu: None,
+        native_proxy_exit: None,
+        withdrawn_native_exits: Vec::new(),
     }
 }
 
@@ -866,6 +917,8 @@ pub fn new_updated_self_route_peer_info(
         },
 
         effective_mtu: context.advertised_effective_mtu().map(u32::from),
+        native_proxy_exit: context.advertised_native_proxy_exit(),
+        withdrawn_native_exits: context.withdrawn_native_proxy_exits(),
 
         ..Default::default()
     }
@@ -949,6 +1002,7 @@ struct SyncedRouteInfo {
     suppressed_non_reusable_credential_peers: DashMap<PeerId, ()>,
 
     version: AtomicVersion,
+    native_exit_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Debug for SyncedRouteInfo {
@@ -966,6 +1020,16 @@ impl Debug for SyncedRouteInfo {
 
 #[allow(dead_code)]
 impl SyncedRouteInfo {
+    fn notify_native_exit_changed(&self) {
+        self.native_exit_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    fn subscribe_native_exit_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.native_exit_tx.subscribe()
+    }
+
     // Must be called with group_trust_update_lock held.
     fn set_peer_groups_locked(&self, peer_id: PeerId, groups: HashMap<String, Vec<u8>>) {
         if groups.is_empty() {
@@ -1097,8 +1161,13 @@ impl SyncedRouteInfo {
         all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
     ) -> HashSet<Vec<u8>> {
         let mut trusted = self.trusted_credential_pubkeys.write();
+        let changed = *trusted != *all_trusted;
         let prev_trusted = trusted.keys().cloned().collect();
         *trusted = all_trusted.clone();
+        drop(trusted);
+        if changed {
+            self.notify_native_exit_changed();
+        }
 
         prev_trusted
     }
@@ -1185,6 +1254,7 @@ impl SyncedRouteInfo {
         }
 
         self.version.inc();
+        self.notify_native_exit_changed();
         true
     }
 
@@ -1313,6 +1383,7 @@ impl SyncedRouteInfo {
         shrink_dashmap(&self.raw_peer_infos, None);
         shrink_dashmap(&self.foreign_network, None);
         self.version.inc();
+        self.notify_native_exit_changed();
     }
 
     fn fill_empty_peer_info(&self, peer_ids: &BTreeSet<PeerId>) {
@@ -1405,6 +1476,7 @@ impl SyncedRouteInfo {
         raw_peer_infos: &[RawRoutePeerInfo],
     ) -> Result<(), Error> {
         let mut need_inc_version = false;
+        let mut native_exit_changed = false;
         for (idx, route_info) in peer_infos.iter().enumerate() {
             let mut route_info = route_info.clone();
             let raw_route_info = &raw_peer_infos[idx];
@@ -1431,14 +1503,31 @@ impl SyncedRouteInfo {
                 .get_mut(&route_info.peer_id)
                 .is_none_or(|old| route_info.version > old.version)
             {
+                let entry_native_exit_changed = match guard.get(&route_info.peer_id) {
+                    None => {
+                        route_info.native_proxy_exit.is_some()
+                            || !route_info.withdrawn_native_exits.is_empty()
+                    }
+                    Some(old) => {
+                        old.native_proxy_exit != route_info.native_proxy_exit
+                            || old.withdrawn_native_exits != route_info.withdrawn_native_exits
+                            || old.hostname != route_info.hostname
+                            || Self::is_credential_peer_info(old)
+                                != Self::is_credential_peer_info(&route_info)
+                    }
+                };
                 self.raw_peer_infos
                     .insert(route_info.peer_id, raw_route_info.clone());
                 guard.insert(route_info.peer_id, route_info);
                 need_inc_version = true;
+                native_exit_changed |= entry_native_exit_changed;
             }
         }
         if need_inc_version {
             self.version.inc();
+        }
+        if native_exit_changed {
+            self.notify_native_exit_changed();
         }
         Ok(())
     }
@@ -1467,7 +1556,22 @@ impl SyncedRouteInfo {
         false
     }
 
+    fn is_valid_conn_bitmap(conn_bitmap: &RouteConnBitmap) -> bool {
+        let n = conn_bitmap.peer_ids.len();
+        n.checked_mul(n)
+            .map(|bits| bits.div_ceil(8))
+            .is_some_and(|needed_bytes| conn_bitmap.bitmap.len() >= needed_bytes)
+    }
+
     fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) {
+        if !Self::is_valid_conn_bitmap(conn_bitmap) {
+            tracing::warn!(
+                peer_count = conn_bitmap.peer_ids.len(),
+                bitmap_len = conn_bitmap.bitmap.len(),
+                "ignore malformed RouteConnBitmap with insufficient bitmap length"
+            );
+            return;
+        }
         self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
 
         let mut need_inc_version = false;
@@ -1479,6 +1583,7 @@ impl SyncedRouteInfo {
         }
         if need_inc_version {
             self.version.inc();
+            self.notify_native_exit_changed();
         }
     }
 
@@ -1497,6 +1602,7 @@ impl SyncedRouteInfo {
         }
         if need_inc_version {
             self.version.inc();
+            self.notify_native_exit_changed();
         }
     }
 
@@ -1604,6 +1710,7 @@ impl SyncedRouteInfo {
                 },
             );
             self.version.inc();
+            self.notify_native_exit_changed();
             true
         } else {
             false
@@ -1636,7 +1743,8 @@ impl SyncedRouteInfo {
                             .unwrap_or(Duration::from_secs(0))
                             > UPDATE_PEER_INFO_PERIOD;
                     if need_renew {
-                        new_entry.version = std::cmp::max(new_entry.version + 1, now_version);
+                        new_entry.version =
+                            std::cmp::max(entry.version.saturating_add(1), now_version);
                         *entry = new_entry.clone();
                         updated = true;
                     }
@@ -2167,6 +2275,9 @@ impl SyncRouteSession {
         conn_bitmap: &RouteConnBitmap,
         dst_peer_id: PeerId,
     ) {
+        if !SyncedRouteInfo::is_valid_conn_bitmap(conn_bitmap) {
+            return;
+        }
         for peer_id_version in conn_bitmap.peer_ids.iter() {
             if peer_id_version.peer_id == dst_peer_id {
                 continue;
@@ -2216,13 +2327,16 @@ impl SyncRouteSession {
         dst_peer_id: PeerId,
     ) {
         for item in foreign_network.infos.iter() {
-            if item.key.as_ref().unwrap().peer_id == dst_peer_id {
+            let (Some(key), Some(value)) = (item.key.as_ref(), item.value.as_ref()) else {
+                continue;
+            };
+            if key.peer_id == dst_peer_id {
                 continue;
             }
             self.dst_saved_foreign_network_versions
-                .entry(item.key.clone().unwrap())
+                .entry(key.clone())
                 .or_default()
-                .set_if_larger(item.value.as_ref().unwrap().version);
+                .set_if_larger(value.version);
         }
     }
 
@@ -2475,6 +2589,7 @@ impl PeerRouteServiceImpl {
                     small_map_shard_amount(),
                 ),
                 version: AtomicVersion::new(),
+                native_exit_tx: tokio::sync::watch::channel(0u64).0,
             },
             public_ipv6_service: std::sync::Mutex::new(Weak::new()),
             self_public_ipv6_addr_lease: std::sync::Mutex::new(None),
@@ -2501,6 +2616,16 @@ impl PeerRouteServiceImpl {
                 .secure_mode()
                 .map(|c| c.enabled)
                 .unwrap_or(false)
+    }
+
+    fn is_secure_or_credential_isolation_active(&self) -> bool {
+        self.context.secure_mode().is_some_and(|cfg| cfg.enabled)
+            || self.context.network_identity().network_secret.is_none()
+            || !self
+                .synced_route_info
+                .trusted_credential_pubkeys
+                .read()
+                .is_empty()
     }
 
     fn peer_relay_projection_enabled(&self) -> bool {
@@ -2571,9 +2696,9 @@ impl PeerRouteServiceImpl {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    async fn interface_peer_snapshot_uncached(&self) -> InterfacePeerSnapshot {
+    async fn interface_peer_snapshot_uncached(&self) -> Option<InterfacePeerSnapshot> {
         let interface = self.interface.lock().await;
-        let interface = interface.as_ref().unwrap();
+        let interface = interface.as_ref()?;
 
         let peers: BTreeSet<_> = interface.list_peers().await.into_iter().collect();
         let mut identity_types = BTreeMap::new();
@@ -2585,33 +2710,39 @@ impl PeerRouteServiceImpl {
             }
         }
 
-        InterfacePeerSnapshot {
+        Some(InterfacePeerSnapshot {
             generation: 0,
             peers,
             identity_types,
             public_keys,
-        }
+        })
     }
 
-    async fn interface_peer_snapshot(&self) -> Arc<InterfacePeerSnapshot> {
+    async fn try_interface_peer_snapshot(&self) -> Option<Arc<InterfacePeerSnapshot>> {
         loop {
             let start_generation = self.interface_peers_generation.load(Ordering::Acquire);
             {
                 let cached = self.cached_interface_peer_snapshot.lock().unwrap();
                 if cached.generation == start_generation {
-                    return cached.clone();
+                    return Some(cached.clone());
                 }
             }
 
-            let mut snapshot = self.interface_peer_snapshot_uncached().await;
+            let mut snapshot = self.interface_peer_snapshot_uncached().await?;
             let end_generation = self.interface_peers_generation.load(Ordering::Acquire);
             if start_generation == end_generation {
                 snapshot.generation = end_generation;
                 let snapshot = Arc::new(snapshot);
                 *self.cached_interface_peer_snapshot.lock().unwrap() = snapshot.clone();
-                return snapshot;
+                return Some(snapshot);
             }
         }
+    }
+
+    async fn interface_peer_snapshot(&self) -> Arc<InterfacePeerSnapshot> {
+        self.try_interface_peer_snapshot()
+            .await
+            .unwrap_or_else(|| Arc::new(InterfacePeerSnapshot::default()))
     }
 
     async fn get_peer_identity_type_from_interface(
@@ -2623,13 +2754,11 @@ impl PeerRouteServiceImpl {
             return *identity_type;
         }
 
-        self.interface
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .get_peer_identity_type(peer_id)
-            .await
+        let interface = self.interface.lock().await;
+        match interface.as_ref() {
+            Some(interface) => interface.get_peer_identity_type(peer_id).await,
+            None => None,
+        }
     }
 
     async fn get_peer_public_key_from_interface(&self, peer_id: PeerId) -> Option<Vec<u8>> {
@@ -2638,13 +2767,11 @@ impl PeerRouteServiceImpl {
             return public_key.clone();
         }
 
-        self.interface
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .get_peer_public_key(peer_id)
-            .await
+        let interface = self.interface.lock().await;
+        match interface.as_ref() {
+            Some(interface) => interface.get_peer_public_key(peer_id).await,
+            None => None,
+        }
     }
 
     fn derive_advertised_connected_peers(
@@ -2812,14 +2939,13 @@ impl PeerRouteServiceImpl {
         self.last_update_my_foreign_network
             .store(Some(Instant::now()));
 
-        let foreign_networks = self
-            .interface
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .list_foreign_networks()
-            .await;
+        let foreign_networks = {
+            let interface = self.interface.lock().await;
+            let Some(interface) = interface.as_ref() else {
+                return false;
+            };
+            interface.list_foreign_networks().await
+        };
 
         // do not need update owner map because we always filter out my peer id.
 
@@ -2932,6 +3058,7 @@ impl PeerRouteServiceImpl {
 
     fn handle_peer_context_event(&self, _event: &PeerContextEvent) {
         self.mark_interface_peers_dirty();
+        self.synced_route_info.notify_native_exit_changed();
     }
 
     fn update_route_table_and_cached_local_conn_bitmap(&self) {
@@ -4062,7 +4189,7 @@ impl RouteSessionManager {
     ) -> Option<(RoutePeerInfo, RawRoutePeerInfo)> {
         let info_idx = peer_infos.iter().position(|p| p.peer_id == from_peer_id)?;
         let mut info = peer_infos[info_idx].clone();
-        let raw_info = raw_peer_infos[info_idx].clone();
+        let raw_info = raw_peer_infos.get(info_idx)?.clone();
         let allowed_cidrs = &credential.allowed_proxy_cidrs;
         // Filter proxy_cidrs to only those allowed by credential
         if !allowed_cidrs.is_empty() {
@@ -4075,8 +4202,20 @@ impl RouteSessionManager {
             // No allowed_proxy_cidrs → no proxy_cidrs allowed
             info.proxy_cidrs.clear();
         }
+        info.noise_static_pubkey = credential.pubkey.clone();
+        info.ipv6_public_addr_prefix = None;
+        info.native_proxy_exit = None;
+        info.withdrawn_native_exits.clear();
         SyncedRouteInfo::mark_credential_peer(&mut info, true);
-        let raw_info = patch_credential_route_peer_info(&raw_info, &info.proxy_cidrs).ok()?;
+        if let Some(feature_flag) = info.feature_flag.as_mut() {
+            feature_flag.ipv6_public_addr_provider = false;
+        }
+        let raw_info = patch_credential_route_peer_info(
+            &raw_info,
+            &info.proxy_cidrs,
+            &info.noise_static_pubkey,
+        )
+        .ok()?;
         Some((info, raw_info))
     }
 
@@ -4112,10 +4251,19 @@ impl RouteSessionManager {
             return Err(Error::Stopped);
         };
 
-        let from_identity_type = service_impl
+        let raw_from_identity_type = service_impl
             .get_peer_identity_type_from_interface(from_peer_id)
-            .await
-            .unwrap_or(PeerIdentityType::Admin);
+            .await;
+        if service_impl.is_secure_or_credential_isolation_active()
+            && raw_from_identity_type.is_none()
+        {
+            tracing::warn!(
+                ?from_peer_id,
+                "rejecting route sync from direct peer with unknown identity under secure/credential isolation"
+            );
+            return Err(Error::Stopped);
+        }
+        let from_identity_type = raw_from_identity_type.unwrap_or(PeerIdentityType::Admin);
         let from_is_credential = matches!(from_identity_type, PeerIdentityType::Credential);
         let credential_info = if from_is_credential {
             service_impl
@@ -4200,11 +4348,20 @@ impl RouteSessionManager {
         if let Some(conn_info) = &conn_info {
             let accept_conn_info =
                 !from_is_credential || credential_info.map(|tc| tc.allow_relay).unwrap_or(false);
-            if accept_conn_info {
+            let conn_info_valid = match conn_info {
+                ConnInfo::ConnBitmap(cb) => SyncedRouteInfo::is_valid_conn_bitmap(cb),
+                ConnInfo::ConnPeerList(_) => true,
+            };
+            if accept_conn_info && conn_info_valid {
                 service_impl.synced_route_info.update_conn_info(conn_info);
                 session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
                 accepted_conn_info = Some(conn_info);
                 need_update_route_table = true;
+            } else if accept_conn_info && !conn_info_valid {
+                tracing::warn!(
+                    ?from_peer_id,
+                    "rejecting malformed conn_bitmap in sync_route_info"
+                );
             }
         }
 
@@ -4484,6 +4641,8 @@ impl PeerRoute {
     ) {
         let mut peer_event_receiver = service_impl.context.subscribe_peer_events();
         let mut runtime_change_receiver = service_impl.context.subscribe_runtime_changes();
+        let mut local_native_exit_receiver =
+            service_impl.context.subscribe_local_native_exit_changes();
         service_impl.mark_interface_peers_dirty();
         loop {
             if service_impl.update_my_infos().await {
@@ -4511,6 +4670,12 @@ impl PeerRoute {
                     None => std::future::pending().await,
                 }
             };
+            let local_native_exit_change = async {
+                match local_native_exit_receiver.as_mut() {
+                    Some(receiver) => Some(receiver.changed().await),
+                    None => std::future::pending().await,
+                }
+            };
 
             select! {
                 Some(ev) = peer_event => {
@@ -4529,6 +4694,12 @@ impl PeerRoute {
                     if change.is_err() {
                         runtime_change_receiver =
                             service_impl.context.subscribe_runtime_changes();
+                    }
+                }
+                Some(change) = local_native_exit_change => {
+                    if change.is_err() {
+                        local_native_exit_receiver =
+                            service_impl.context.subscribe_local_native_exit_changes();
                     }
                 }
                 _ = crate::foundation::time::sleep(Duration::from_secs(1)) => {}
@@ -4626,6 +4797,7 @@ impl PeerRoute {
         }
 
         *self.service_impl.interface.lock().await = None;
+        self.service_impl.mark_interface_peers_dirty();
     }
 }
 
@@ -4726,6 +4898,16 @@ impl Route for PeerRoute {
             .and_then(|info| info.effective_mtu)
             .and_then(|mtu| u16::try_from(mtu).ok())
             .filter(|&mtu| mtu > 0)
+    }
+
+    async fn peer_supports_e2e_fec(&self, peer_id: PeerId) -> bool {
+        self.service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&peer_id)
+            .and_then(|info| info.feature_flag)
+            .is_some_and(|flag| flag.e2e_fec)
     }
 
     async fn get_local_public_ipv6_info(&self) -> CoreListPublicIpv6InfoResponse {
@@ -4882,6 +5064,61 @@ impl Route for PeerRoute {
         if self.service_impl.refresh_acl_groups().await {
             self.session_mgr.sync_now("refresh_acl_groups");
         }
+    }
+
+    async fn remote_native_proxy_exit_snapshot(&self) -> NativeExitRouteSnapshot {
+        let strict_identity = self.service_impl.is_secure_or_credential_isolation_active();
+        let interface_snapshot = self.service_impl.try_interface_peer_snapshot().await;
+        let peer_infos = self.service_impl.synced_route_info.peer_infos.read();
+        let mut exits = Vec::new();
+        let mut withdrawals = Vec::new();
+        for (peer_id, info) in peer_infos.iter() {
+            if *peer_id == self.my_peer_id {
+                continue;
+            }
+            if !self.service_impl.synced_route_info.is_admin_peer(info)
+                || self
+                    .service_impl
+                    .synced_route_info
+                    .suppressed_non_reusable_credential_peers
+                    .contains_key(peer_id)
+            {
+                continue;
+            }
+            if let Some(snapshot) = interface_snapshot.as_ref()
+                && snapshot.peers.contains(peer_id)
+            {
+                let identity = snapshot.identity_types.get(peer_id).copied().flatten();
+                if strict_identity {
+                    if identity != Some(PeerIdentityType::Admin) {
+                        continue;
+                    }
+                } else if matches!(identity, Some(PeerIdentityType::Credential)) {
+                    continue;
+                }
+            }
+            if let Some(ad) = info.native_proxy_exit.clone() {
+                exits.push((*peer_id, info.hostname.clone().unwrap_or_default(), ad));
+            }
+            if !info.withdrawn_native_exits.is_empty() {
+                withdrawals.extend(info.withdrawn_native_exits.iter().cloned());
+            }
+        }
+        exits.sort_by_key(|(peer_id, _, _)| *peer_id);
+        withdrawals.sort_by(|left, right| {
+            left.service_id
+                .cmp(&right.service_id)
+                .then_with(|| left.withdrawn_generation.cmp(&right.withdrawn_generation))
+        });
+        NativeExitRouteSnapshot { exits, withdrawals }
+    }
+
+    fn subscribe_remote_native_proxy_exits(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(
+            self.service_impl
+                .synced_route_info
+                .subscribe_native_exit_changes(),
+        )
     }
 }
 
@@ -5135,8 +5372,9 @@ mod tests {
             .trusted_credential_pubkeys
             .write()
             .insert(
-                public_key,
+                public_key.clone(),
                 TrustedCredentialPubkey {
+                    pubkey: public_key,
                     allow_relay,
                     ..Default::default()
                 },
@@ -6615,5 +6853,1091 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    fn sample_native_exit_ad(
+        service_id: &str,
+        generation: u64,
+    ) -> crate::proto::peer_rpc::NativeProxyExitAd {
+        crate::proto::peer_rpc::NativeProxyExitAd {
+            public_endpoints: vec!["203.0.113.20:443".to_owned()],
+            reality_public_key: "pub-key".to_owned(),
+            reality_short_id: "01020304".to_owned(),
+            reality_sni: "example.com".to_owned(),
+            reality_listen_port: 443,
+            parallel_lanes: 4,
+            region: "HK".to_owned(),
+            display_name: format!("exit-{service_id}"),
+            service_id: service_id.to_owned(),
+            ad_generation: generation,
+        }
+    }
+
+    fn sample_native_exit_withdrawal(
+        service_id: &str,
+        generation: u64,
+    ) -> crate::proto::peer_rpc::NativeProxyExitWithdrawal {
+        crate::proto::peer_rpc::NativeProxyExitWithdrawal {
+            service_id: service_id.to_owned(),
+            withdrawn_generation: generation,
+            withdrawn_unix_ms: 1_700_000_000_000 + generation,
+        }
+    }
+
+    #[tokio::test]
+    async fn multihop_credential_forged_native_exit_and_withdrawal_stripped_at_admin_relay() {
+        // Topology: Credential peer (3) -> Admin relay (2) -> Consumer (1)
+        let relay_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
+        let relay = PeerRoute::new(
+            2,
+            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPublicIpv6Runtime),
+            relay_rpc,
+        );
+        *relay.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 2,
+            peers: Arc::new(Mutex::new(vec![1, 3])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([
+                (1, Some(PeerIdentityType::Admin)),
+                (3, Some(PeerIdentityType::Credential)),
+            ]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+        install_credential_grant(&relay.service_impl, vec![3u8; 32], true);
+        let relay_proof = TrustedCredentialPubkeyProof::new_signed(
+            TrustedCredentialPubkey {
+                pubkey: vec![3u8; 32],
+                allow_relay: true,
+                expiry_unix: i64::MAX,
+                ..Default::default()
+            },
+            "",
+        );
+        let relay_self_info = RoutePeerInfo {
+            peer_id: 2,
+            peer_route_id: 200,
+            version: 1,
+            trusted_credential_pubkeys: vec![relay_proof],
+            ..Default::default()
+        };
+        let relay_self_raw = raw_route_peer_info(&relay_self_info);
+        relay
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(2, relay_self_info);
+        relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .insert(2, relay_self_raw);
+
+        let forged_peer_info = RoutePeerInfo {
+            peer_id: 3,
+            peer_route_id: 300,
+            version: 1,
+            hostname: Some("forged-cred".to_owned()),
+            noise_static_pubkey: vec![3u8; 32],
+            native_proxy_exit: Some(sample_native_exit_ad("forged-svc", 1)),
+            withdrawn_native_exits: vec![sample_native_exit_withdrawal("victim-svc", 99)],
+            ..Default::default()
+        };
+        let forged_raw = raw_route_peer_info(&forged_peer_info);
+
+        relay
+            .session_mgr
+            .do_sync_route_info(
+                3,
+                31,
+                true,
+                Some(vec![forged_peer_info]),
+                Some(vec![forged_raw]),
+                None,
+                None,
+            )
+            .await
+            .expect("credential peer sync should succeed after sanitization");
+
+        // Admin relay must strip both decoded and raw protobuf fields at ingress.
+        let stored_at_relay = relay
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&3)
+            .cloned()
+            .expect("sanitized credential peer info should be stored");
+        assert!(stored_at_relay.native_proxy_exit.is_none());
+        assert!(stored_at_relay.withdrawn_native_exits.is_empty());
+        assert!(
+            stored_at_relay
+                .feature_flag
+                .as_ref()
+                .is_some_and(|flags| flags.is_credential_peer)
+        );
+        let stored_raw_at_relay = relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .get(&3)
+            .expect("raw bytes should be stored")
+            .clone();
+        let decoded_raw_at_relay = RoutePeerInfo::decode(stored_raw_at_relay.clone()).unwrap();
+        assert!(decoded_raw_at_relay.native_proxy_exit.is_none());
+        assert!(decoded_raw_at_relay.withdrawn_native_exits.is_empty());
+        assert!(
+            decoded_raw_at_relay
+                .feature_flag
+                .as_ref()
+                .is_some_and(|flags| flags.is_credential_peer)
+        );
+
+        // Forward raw bytes from Admin relay (2) to Consumer (1).
+        let (consumer, _consumer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let forwarded_decoded = RoutePeerInfo::decode(stored_raw_at_relay.clone()).unwrap();
+        consumer
+            .session_mgr
+            .do_sync_route_info(
+                2,
+                21,
+                true,
+                Some(vec![forwarded_decoded]),
+                Some(vec![stored_raw_at_relay]),
+                None,
+                None,
+            )
+            .await
+            .expect("relay forward to consumer should succeed");
+
+        let snapshot = consumer.remote_native_proxy_exit_snapshot().await;
+        assert!(snapshot.exits.is_empty());
+        assert!(snapshot.withdrawals.is_empty());
+        assert!(
+            relay
+                .remote_native_proxy_exit_snapshot()
+                .await
+                .exits
+                .is_empty()
+        );
+        assert!(
+            relay
+                .remote_native_proxy_exit_snapshot()
+                .await
+                .withdrawals
+                .is_empty()
+        );
+
+        relay.stop().await;
+        consumer.stop().await;
+    }
+
+    #[tokio::test]
+    async fn multihop_admin_native_exit_ad_and_withdrawal_propagate_and_notify() {
+        // Topology: Admin exit (3) -> Admin relay (2) -> Consumer (1)
+        let relay_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
+        let relay = PeerRoute::new(
+            2,
+            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPublicIpv6Runtime),
+            relay_rpc,
+        );
+        *relay.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 2,
+            peers: Arc::new(Mutex::new(vec![1, 3])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([
+                (1, Some(PeerIdentityType::Admin)),
+                (3, Some(PeerIdentityType::Admin)),
+            ]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+
+        let (consumer, _consumer_rpc) =
+            test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let mut exit_rx = consumer
+            .subscribe_remote_native_proxy_exits()
+            .expect("OSPF route must provide native exit watch channel");
+        let _ = exit_rx.borrow_and_update();
+
+        // Install a self exit on Consumer (1) to verify self exits are excluded from remote snapshot.
+        consumer
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(
+                1,
+                RoutePeerInfo {
+                    peer_id: 1,
+                    version: 1,
+                    hostname: Some("self-node".to_owned()),
+                    native_proxy_exit: Some(sample_native_exit_ad("self-svc", 1)),
+                    ..Default::default()
+                },
+            );
+
+        // Step 1: Admin exit (3) advertises native exit -> Relay (2) -> Consumer (1).
+        let ad = sample_native_exit_ad("hk-exit-1", 10);
+        let admin_v1 = RoutePeerInfo {
+            peer_id: 3,
+            peer_route_id: 301,
+            version: 1,
+            hostname: Some("admin-exit".to_owned()),
+            native_proxy_exit: Some(ad.clone()),
+            ..Default::default()
+        };
+        let raw_v1 = raw_route_peer_info(&admin_v1);
+        relay
+            .session_mgr
+            .do_sync_route_info(
+                3,
+                31,
+                true,
+                Some(vec![admin_v1]),
+                Some(vec![raw_v1]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let relay_raw_v1 = relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .get(&3)
+            .unwrap()
+            .clone();
+        consumer
+            .session_mgr
+            .do_sync_route_info(
+                2,
+                21,
+                true,
+                Some(vec![RoutePeerInfo::decode(relay_raw_v1.clone()).unwrap()]),
+                Some(vec![relay_raw_v1]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(exit_rx.has_changed().unwrap());
+        let _ = exit_rx.borrow_and_update();
+        let snap1 = consumer.remote_native_proxy_exit_snapshot().await;
+        assert_eq!(snap1.exits, vec![(3, "admin-exit".to_owned(), ad)]);
+        assert!(snap1.withdrawals.is_empty());
+
+        // Step 2: Admin exit (3) withdraws its exit -> Relay (2) -> Consumer (1).
+        let withdrawal = sample_native_exit_withdrawal("hk-exit-1", 11);
+        let admin_v2 = RoutePeerInfo {
+            peer_id: 3,
+            peer_route_id: 301,
+            version: 2,
+            hostname: Some("admin-exit".to_owned()),
+            native_proxy_exit: None,
+            withdrawn_native_exits: vec![withdrawal.clone()],
+            ..Default::default()
+        };
+        let raw_v2 = raw_route_peer_info(&admin_v2);
+        relay
+            .session_mgr
+            .do_sync_route_info(
+                3,
+                31,
+                true,
+                Some(vec![admin_v2]),
+                Some(vec![raw_v2]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let relay_raw_v2 = relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .get(&3)
+            .unwrap()
+            .clone();
+        consumer
+            .session_mgr
+            .do_sync_route_info(
+                2,
+                21,
+                true,
+                Some(vec![RoutePeerInfo::decode(relay_raw_v2.clone()).unwrap()]),
+                Some(vec![relay_raw_v2]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(exit_rx.has_changed().unwrap());
+        let _ = exit_rx.borrow_and_update();
+        let snap2 = consumer.remote_native_proxy_exit_snapshot().await;
+        assert!(snap2.exits.is_empty());
+        assert_eq!(snap2.withdrawals, vec![withdrawal]);
+
+        // Step 3: Conn info update and peer removal also trigger native_exit_tx.
+        let conn_list = RouteConnPeerList {
+            peer_conn_infos: vec![PeerConnInfo {
+                peer_id: Some(PeerIdVersion {
+                    peer_id: 2,
+                    version: 1,
+                }),
+                connected_peer_ids: vec![1, 3],
+            }],
+        };
+        consumer
+            .service_impl
+            .synced_route_info
+            .update_conn_info(&ConnInfo::ConnPeerList(conn_list));
+        assert!(exit_rx.has_changed().unwrap());
+        let _ = exit_rx.borrow_and_update();
+
+        consumer.service_impl.synced_route_info.remove_peer(3);
+        assert!(exit_rx.has_changed().unwrap());
+        let snap3 = consumer.remote_native_proxy_exit_snapshot().await;
+        assert!(snap3.exits.is_empty());
+        assert!(snap3.withdrawals.is_empty());
+
+        relay.stop().await;
+        consumer.stop().await;
+    }
+
+    #[tokio::test]
+    async fn secure_mode_unknown_direct_identity_fails_closed_for_native_exits() {
+        let secure_context = Arc::new(NoopPeerContext::default().with_secure_mode(
+            crate::proto::common::SecureModeConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        ));
+        let peer_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
+        let route = PeerRoute::new(1, secure_context, Arc::new(TestPublicIpv6Runtime), peer_rpc);
+        let peer_identities = Arc::new(Mutex::new(HashMap::from([(2, None)])));
+        *route.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 1,
+            peers: Arc::new(Mutex::new(vec![2])),
+            peer_identity_types: peer_identities.clone(),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+
+        let ad = sample_native_exit_ad("unknown-direct-svc", 1);
+        let info = RoutePeerInfo {
+            peer_id: 2,
+            peer_route_id: 200,
+            version: 1,
+            hostname: Some("unknown-direct".to_owned()),
+            native_proxy_exit: Some(ad.clone()),
+            ..Default::default()
+        };
+        let raw = raw_route_peer_info(&info);
+
+        // Direct sync from unknown identity under secure_mode must fail closed.
+        let sync_res = route
+            .session_mgr
+            .do_sync_route_info(
+                2,
+                10,
+                true,
+                Some(vec![info.clone()]),
+                Some(vec![raw]),
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(sync_res, Err(Error::Stopped)));
+
+        // Even if an entry exists in peer_infos for direct peer 2, snapshot must fail closed
+        // until interface identity is explicitly Admin.
+        route
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(2, info);
+        assert!(
+            route
+                .remote_native_proxy_exit_snapshot()
+                .await
+                .exits
+                .is_empty()
+        );
+
+        peer_identities
+            .lock()
+            .insert(2, Some(PeerIdentityType::SharedNode));
+        route.service_impl.mark_interface_peers_dirty();
+        assert!(
+            route
+                .remote_native_proxy_exit_snapshot()
+                .await
+                .exits
+                .is_empty()
+        );
+
+        peer_identities
+            .lock()
+            .insert(2, Some(PeerIdentityType::Admin));
+        route.service_impl.mark_interface_peers_dirty();
+        let snap = route.remote_native_proxy_exit_snapshot().await;
+        assert_eq!(snap.exits, vec![(2, "unknown-direct".to_owned(), ad)]);
+
+        route.stop().await;
+    }
+
+    #[test]
+    fn ospf_route_table_concurrent_build_and_clean_completes_without_deadlock() {
+        let table = Arc::new(OspfRouteTable::new());
+        let shared_ipv4 = Ipv4Addr::new(10, 10, 0, 99);
+        let shared_ipv6: Ipv6Inet = "fd00::99/64".parse().unwrap();
+        let make_snapshot = move |version: u32, flip: bool| {
+            let mut p2 = peer(2);
+            p2.info.ipv4_addr = Some(shared_ipv4.into());
+            p2.info.ipv6_addr = Some(shared_ipv6.into());
+            p2.info.proxy_cidrs.push("10.20.0.0/16".into());
+
+            let mut p3 = peer(3);
+            p3.info.ipv4_addr = Some(
+                if flip {
+                    shared_ipv4
+                } else {
+                    Ipv4Addr::new(10, 10, 0, 3)
+                }
+                .into(),
+            );
+            p3.info.ipv6_addr = Some(
+                if flip {
+                    shared_ipv6
+                } else {
+                    "fd00::3/64".parse::<Ipv6Inet>().unwrap()
+                }
+                .into(),
+            );
+
+            let mut p4 = peer(4);
+            p4.info.ipv4_addr = Some(Ipv4Addr::new(10, 10, 0, 4).into());
+            let mut p5 = peer(5);
+            p5.info.ipv4_addr = Some(Ipv4Addr::new(10, 10, 0, 5).into());
+
+            OspfRouteSnapshot {
+                peer_infos: vec![peer(1), p2, p3, p4, p5],
+                conn_map: if flip {
+                    vec![
+                        connected(1, [2, 3]),
+                        connected(2, [1, 4]),
+                        connected(3, [1, 5]),
+                        connected(4, [2]),
+                        connected(5, [3]),
+                    ]
+                } else {
+                    vec![
+                        connected(1, [2]),
+                        connected(2, [1, 3, 4]),
+                        connected(3, [2]),
+                        connected(4, [2]),
+                    ]
+                },
+                suppressed_peer_ids: if flip {
+                    BTreeSet::from([5])
+                } else {
+                    BTreeSet::new()
+                },
+                version,
+            }
+        };
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let next_version = Arc::new(AtomicU32::new(1));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut handles = Vec::new();
+
+        for worker_idx in 0..2 {
+            let table = table.clone();
+            let barrier = barrier.clone();
+            let next_version = next_version.clone();
+            let done_tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..120 {
+                    let v = next_version.fetch_add(1, Ordering::Relaxed);
+                    let snap = make_snapshot(v, (iter + worker_idx) % 2 == 0);
+                    let policy = if (iter + worker_idx) % 2 == 0 {
+                        NextHopPolicy::LeastHop
+                    } else {
+                        NextHopPolicy::LeastCost
+                    };
+                    table.build_from_snapshot(1, &snap, policy, &DefaultRouteCostCalculator);
+                }
+                let _ = done_tx.send(());
+            }));
+        }
+
+        {
+            let table = table.clone();
+            let barrier = barrier.clone();
+            let done_tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    table.clean_expired_route_info();
+                }
+                let _ = done_tx.send(());
+            }));
+        }
+
+        {
+            let table = table.clone();
+            let barrier = barrier.clone();
+            let done_tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..200 {
+                    let _ = table.get_next_hop(2);
+                    let _ = table.get_next_hop(3);
+                    let _ = table.get_peer_id_by_ipv4(&shared_ipv4);
+                    let _ = table.get_peer_id_by_ipv6(&shared_ipv6.address());
+                    let _ = table.list_routes(1, &table);
+                }
+                let _ = done_tx.send(());
+            }));
+        }
+
+        for idx in 0..4 {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "concurrent OspfRouteTable build/clean deadlocked waiting for worker {idx}"
+                    )
+                });
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+    }
+
+    #[test]
+    fn stale_ipv4_ipv6_and_public_ipv6_lease_evicted_for_reachable_peer() {
+        let old_v4 = Ipv4Addr::new(10, 0, 0, 2);
+        let new_v4 = Ipv4Addr::new(10, 0, 0, 22);
+        let old_v6: Ipv6Inet = "fd00::2/64".parse().unwrap();
+        let old_lease: Ipv6Inet = "2001:db8::2/128".parse().unwrap();
+        let new_lease: Ipv6Inet = "2001:db8::22/128".parse().unwrap();
+
+        let mut p2_v1 = peer(2);
+        p2_v1.info.ipv4_addr = Some(old_v4.into());
+        p2_v1.info.ipv6_addr = Some(old_v6.into());
+        p2_v1.info.ipv6_public_addr_lease = Some(old_lease.into());
+
+        let snap_v1 = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), p2_v1],
+            conn_map: vec![connected(1, [2]), connected(2, [1])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        let table = OspfRouteTable::new();
+        table.build_from_snapshot(
+            1,
+            &snap_v1,
+            NextHopPolicy::LeastHop,
+            &DefaultRouteCostCalculator,
+        );
+        assert_eq!(table.get_peer_id_by_ipv4(&old_v4), Some(2));
+        assert_eq!(table.get_peer_id_by_ipv6(&old_v6.address()), Some(2));
+        assert_eq!(table.get_peer_id_by_ipv6(&old_lease.address()), Some(2));
+
+        // Peer 2 remains reachable, rotates IPv4 and public IPv6 lease, and drops virtual IPv6.
+        let mut p2_v2 = peer(2);
+        p2_v2.info.ipv4_addr = Some(new_v4.into());
+        p2_v2.info.ipv6_addr = None;
+        p2_v2.info.ipv6_public_addr_lease = Some(new_lease.into());
+
+        let snap_v2 = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), p2_v2],
+            conn_map: vec![connected(1, [2]), connected(2, [1])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 2,
+        };
+        table.build_from_snapshot(
+            1,
+            &snap_v2,
+            NextHopPolicy::LeastHop,
+            &DefaultRouteCostCalculator,
+        );
+
+        assert_eq!(table.get_peer_id_by_ipv4(&old_v4), None);
+        assert_eq!(table.get_peer_id_by_ipv6(&old_v6.address()), None);
+        assert_eq!(table.get_peer_id_by_ipv6(&old_lease.address()), None);
+        assert!(!table.ipv4_peer_id_map.contains_key(&old_v4));
+        assert!(!table.ipv6_peer_id_map.contains_key(&old_v6.address()));
+        assert!(!table.ipv6_peer_id_map.contains_key(&old_lease.address()));
+
+        assert_eq!(table.get_peer_id_by_ipv4(&new_v4), Some(2));
+        assert_eq!(table.get_peer_id_by_ipv6(&new_lease.address()), Some(2));
+    }
+
+    #[tokio::test]
+    async fn credential_forged_noise_pubkey_and_ipv6_provider_overwritten_on_sync() {
+        let relay_rpc = Arc::new(PeerRpcManager::new(TestPeerRpcTransport));
+        let relay = PeerRoute::new(
+            2,
+            Arc::new(NoopPeerContext::default()),
+            Arc::new(TestPublicIpv6Runtime),
+            relay_rpc,
+        );
+        *relay.service_impl.interface.lock().await = Some(Box::new(CountingInterface {
+            my_peer_id: 2,
+            peers: Arc::new(Mutex::new(vec![3, 9])),
+            peer_identity_types: Arc::new(Mutex::new(HashMap::from([
+                (3, Some(PeerIdentityType::Credential)),
+                (9, Some(PeerIdentityType::Credential)),
+            ]))),
+            list_peers_calls: Arc::new(AtomicU32::new(0)),
+            get_peer_identity_type_calls: Arc::new(AtomicU32::new(0)),
+        }));
+
+        let attacker_key = vec![3u8; 32];
+        let victim_key = vec![9u8; 32];
+        let attacker_cred = TrustedCredentialPubkey {
+            pubkey: attacker_key.clone(),
+            groups: vec!["guest".to_owned()],
+            allow_relay: false,
+            reusable: Some(true),
+            expiry_unix: i64::MAX,
+            ..Default::default()
+        };
+        let victim_cred = TrustedCredentialPubkey {
+            pubkey: victim_key.clone(),
+            groups: vec!["vip-acl".to_owned()],
+            allow_relay: false,
+            reusable: Some(false),
+            expiry_unix: i64::MAX,
+            ..Default::default()
+        };
+        {
+            let mut trusted = relay
+                .service_impl
+                .synced_route_info
+                .trusted_credential_pubkeys
+                .write();
+            trusted.insert(attacker_key.clone(), attacker_cred.clone());
+            trusted.insert(victim_key.clone(), victim_cred.clone());
+        }
+
+        let relay_self_info = RoutePeerInfo {
+            peer_id: 2,
+            peer_route_id: 200,
+            version: 1,
+            trusted_credential_pubkeys: vec![
+                TrustedCredentialPubkeyProof::new_signed(attacker_cred, ""),
+                TrustedCredentialPubkeyProof::new_signed(victim_cred, ""),
+            ],
+            ..Default::default()
+        };
+        let relay_self_raw = raw_route_peer_info(&relay_self_info);
+        relay
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(2, relay_self_info);
+        relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .insert(2, relay_self_raw);
+
+        // Victim peer (peer_id = 9) is already registered with its legitimate non-reusable key.
+        let mut victim_info = RoutePeerInfo {
+            peer_id: 9,
+            peer_route_id: 900,
+            version: 1,
+            noise_static_pubkey: victim_key.clone(),
+            ..Default::default()
+        };
+        SyncedRouteInfo::mark_credential_peer(&mut victim_info, true);
+        let victim_raw = raw_route_peer_info(&victim_info);
+        relay
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(9, victim_info);
+        relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .insert(9, victim_raw);
+        install_conn_row(&relay.service_impl, 2, [3, 9]);
+        install_conn_row(&relay.service_impl, 3, [2]);
+        install_conn_row(&relay.service_impl, 9, [2]);
+
+        // Attacker (peer_id = 3 < 9) forges victim's pubkey and IPv6 public prefix provider flags.
+        let forged_prefix: Ipv6Inet = "2001:db8:2::/64".parse().unwrap();
+        let forged_info = RoutePeerInfo {
+            peer_id: 3,
+            peer_route_id: 300,
+            version: 1,
+            noise_static_pubkey: victim_key.clone(),
+            ipv6_public_addr_prefix: Some(forged_prefix.into()),
+            feature_flag: Some(crate::proto::common::PeerFeatureFlag {
+                ipv6_public_addr_provider: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let forged_raw = raw_route_peer_info(&forged_info);
+
+        relay
+            .session_mgr
+            .do_sync_route_info(
+                3,
+                31,
+                true,
+                Some(vec![forged_info]),
+                Some(vec![forged_raw]),
+                None,
+                None,
+            )
+            .await
+            .expect("credential sync should succeed after sanitization");
+
+        let stored = relay
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&3)
+            .cloned()
+            .expect("attacker peer info should be stored");
+        assert_eq!(stored.noise_static_pubkey, attacker_key);
+        assert!(stored.ipv6_public_addr_prefix.is_none());
+        let stored_flags = stored.feature_flag.unwrap();
+        assert!(stored_flags.is_credential_peer);
+        assert!(!stored_flags.ipv6_public_addr_provider);
+
+        let stored_raw = relay
+            .service_impl
+            .synced_route_info
+            .raw_peer_infos
+            .get(&3)
+            .expect("raw bytes should be stored")
+            .clone();
+        let raw_decoded = RoutePeerInfo::decode(stored_raw).unwrap();
+        assert_eq!(raw_decoded.noise_static_pubkey, attacker_key);
+        assert!(raw_decoded.ipv6_public_addr_prefix.is_none());
+        let raw_flags = raw_decoded.feature_flag.unwrap();
+        assert!(raw_flags.is_credential_peer);
+        assert!(!raw_flags.ipv6_public_addr_provider);
+
+        assert_eq!(
+            *relay.service_impl.get_peer_groups(3),
+            vec!["guest".to_owned()]
+        );
+        assert_eq!(
+            relay
+                .service_impl
+                .synced_route_info
+                .non_reusable_credential_owners
+                .get(&victim_key)
+                .map(|v| *v),
+            Some(9)
+        );
+        assert!(
+            !relay
+                .service_impl
+                .synced_route_info
+                .suppressed_non_reusable_credential_peers
+                .contains_key(&9)
+        );
+
+        relay.stop().await;
+    }
+
+    #[tokio::test]
+    async fn short_conn_bitmap_rejected_without_panic() {
+        assert!(SyncedRouteInfo::is_valid_conn_bitmap(
+            &RouteConnBitmap::default()
+        ));
+        assert!(!SyncedRouteInfo::is_valid_conn_bitmap(&RouteConnBitmap {
+            peer_ids: vec![PeerIdVersion {
+                peer_id: 2,
+                version: 1,
+            }],
+            bitmap: vec![],
+        }));
+        assert!(!SyncedRouteInfo::is_valid_conn_bitmap(&RouteConnBitmap {
+            peer_ids: vec![
+                PeerIdVersion {
+                    peer_id: 1,
+                    version: 1
+                },
+                PeerIdVersion {
+                    peer_id: 2,
+                    version: 1
+                },
+                PeerIdVersion {
+                    peer_id: 3,
+                    version: 1
+                },
+            ],
+            bitmap: vec![0u8; 1],
+        }));
+        assert!(SyncedRouteInfo::is_valid_conn_bitmap(&RouteConnBitmap {
+            peer_ids: vec![
+                PeerIdVersion {
+                    peer_id: 1,
+                    version: 1
+                },
+                PeerIdVersion {
+                    peer_id: 2,
+                    version: 1
+                },
+                PeerIdVersion {
+                    peer_id: 3,
+                    version: 1
+                },
+            ],
+            bitmap: vec![0u8; 2],
+        }));
+
+        let (route, _rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        install_conn_row(&route.service_impl, 2, [1, 3]);
+
+        let malformed = ConnInfo::ConnBitmap(RouteConnBitmap {
+            peer_ids: vec![
+                PeerIdVersion {
+                    peer_id: 2,
+                    version: 2,
+                },
+                PeerIdVersion {
+                    peer_id: 3,
+                    version: 2,
+                },
+            ],
+            bitmap: vec![],
+        });
+
+        route
+            .session_mgr
+            .do_sync_route_info(2, 10, true, None, None, Some(malformed.clone()), None)
+            .await
+            .expect("malformed bitmap should be ignored cleanly");
+        route
+            .service_impl
+            .synced_route_info
+            .update_conn_info(&malformed);
+
+        assert_eq!(
+            route
+                .service_impl
+                .synced_route_info
+                .get_connected_peers::<BTreeSet<_>>(2),
+            Some(BTreeSet::from([1, 3]))
+        );
+        let session = route.service_impl.get_session(2).unwrap();
+        assert!(!session.dst_saved_conn_info_version.contains_key(&3));
+
+        route.stop().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_network_info_with_none_key_or_value_ignored() {
+        let (route, _rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let valid_key = ForeignNetworkRouteInfoKey {
+            peer_id: 3,
+            network_name: "net-a".to_owned(),
+        };
+        let valid_entry = ForeignNetworkRouteInfoEntry {
+            foreign_peer_ids: vec![30],
+            last_update: Some(Timestamp::now()),
+            version: 7,
+            network_secret_digest: vec![1, 2, 3],
+            my_peer_id_for_this_network: 300,
+        };
+        let infos = RouteForeignNetworkInfos {
+            infos: vec![
+                route_foreign_network_infos::Info {
+                    key: None,
+                    value: Some(valid_entry.clone()),
+                },
+                route_foreign_network_infos::Info {
+                    key: Some(ForeignNetworkRouteInfoKey {
+                        peer_id: 4,
+                        network_name: "net-b".to_owned(),
+                    }),
+                    value: None,
+                },
+                route_foreign_network_infos::Info {
+                    key: None,
+                    value: None,
+                },
+                route_foreign_network_infos::Info {
+                    key: Some(valid_key.clone()),
+                    value: Some(valid_entry),
+                },
+            ],
+        };
+
+        route
+            .session_mgr
+            .do_sync_route_info(2, 11, true, None, None, None, Some(infos))
+            .await
+            .expect("none foreign network key/value should be skipped cleanly");
+
+        assert_eq!(
+            route.service_impl.synced_route_info.foreign_network.len(),
+            1
+        );
+        assert!(
+            route
+                .service_impl
+                .synced_route_info
+                .foreign_network
+                .contains_key(&valid_key)
+        );
+        let session = route.service_impl.get_session(2).unwrap();
+        assert_eq!(session.dst_saved_foreign_network_versions.len(), 1);
+        assert_eq!(
+            session
+                .dst_saved_foreign_network_versions
+                .get(&valid_key)
+                .unwrap()
+                .version
+                .get(),
+            7
+        );
+
+        route.stop().await;
+    }
+
+    #[test]
+    fn negative_latency_cost_clamped_and_preserves_avoid_relay() {
+        struct NegativeCostCalculator;
+        impl RouteCostCalculatorInterface for NegativeCostCalculator {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                if (src == 1 && dst == 2) || (src == 2 && dst == 4) {
+                    -50
+                } else {
+                    5
+                }
+            }
+        }
+
+        let mut avoid_relay_peer = peer(2);
+        avoid_relay_peer
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .avoid_relay_data = true;
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), avoid_relay_peer, peer(3), peer(4)],
+            conn_map: vec![connected(1, [2, 3]), connected(2, [4]), connected(3, [4])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy, &NegativeCostCalculator);
+
+            let hop_to_2 = table.get_next_hop(2).unwrap();
+            assert_eq!(hop_to_2.next_hop_peer_id, 2);
+            assert_eq!(hop_to_2.path_latency, 1);
+
+            let hop_to_4 = table.get_next_hop(4).unwrap();
+            assert_eq!(hop_to_4.next_hop_peer_id, 3);
+            assert_eq!(hop_to_4.path_latency, 10);
+        }
+    }
+
+    #[test]
+    fn update_my_foreign_network_monotonically_bumps_version_same_second() {
+        let service_impl = test_service_impl(1);
+        let key = ForeignNetworkRouteInfoKey {
+            peer_id: 1,
+            network_name: "fn-1".to_owned(),
+        };
+        let t1 = SystemTime::now() - Duration::from_secs(2);
+        let t2 = SystemTime::now();
+        let initial_version =
+            t2.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as Version + 100;
+
+        service_impl.synced_route_info.foreign_network.insert(
+            key.clone(),
+            ForeignNetworkRouteInfoEntry {
+                foreign_peer_ids: vec![10],
+                last_update: Some(t1.into()),
+                version: initial_version,
+                network_secret_digest: vec![1],
+                my_peer_id_for_this_network: 1,
+            },
+        );
+
+        let updated_map = DashMap::new();
+        updated_map.insert(
+            key.clone(),
+            ForeignNetworkRouteInfoEntry {
+                foreign_peer_ids: vec![10, 11],
+                last_update: Some(t2.into()),
+                version: 0,
+                network_secret_digest: vec![1],
+                my_peer_id_for_this_network: 1,
+            },
+        );
+
+        assert!(
+            service_impl
+                .synced_route_info
+                .update_my_foreign_network(1, updated_map)
+        );
+        let stored = service_impl
+            .synced_route_info
+            .foreign_network
+            .get(&key)
+            .unwrap();
+        assert_eq!(stored.version, initial_version + 1);
+        assert_eq!(stored.foreign_peer_ids, vec![10, 11]);
+    }
+
+    #[tokio::test]
+    async fn remote_native_proxy_exit_snapshot_after_stop_without_interface_does_not_panic() {
+        let (route, _rpc) = test_route_with_admin_peer(Arc::new(NoopPeerContext::default())).await;
+        let ad = sample_native_exit_ad("post-stop-exit", 1);
+        route
+            .service_impl
+            .synced_route_info
+            .peer_infos
+            .write()
+            .insert(
+                3,
+                RoutePeerInfo {
+                    peer_id: 3,
+                    version: 1,
+                    hostname: Some("remote-admin".to_owned()),
+                    native_proxy_exit: Some(ad.clone()),
+                    ..Default::default()
+                },
+            );
+
+        route.stop().await;
+
+        assert!(
+            route
+                .service_impl
+                .interface_peer_snapshot_uncached()
+                .await
+                .is_none()
+        );
+        let snap = route.remote_native_proxy_exit_snapshot().await;
+        assert_eq!(snap.exits, vec![(3, "remote-admin".to_owned(), ad)]);
     }
 }

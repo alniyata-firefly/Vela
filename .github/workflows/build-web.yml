@@ -24,10 +24,23 @@ jobs:
           pnpm --dir vela-web/frontend-lib codegen:proto
           pnpm --dir vela-web/frontend build
           python3 ci/artifacts.py web
+      - name: Build embedded local proxy Web UI
+        env:
+          HUSKY: '0'
+        run: |
+          npm --prefix vela-proxy-ui ci --no-audit --no-fund
+          npm --prefix vela-proxy-ui run build
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           overwrite: true
           name: web-static
           path: artifacts/web/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          overwrite: true
+          name: proxy-ui-dist
+          path: vela-proxy-ui/dist/
           if-no-files-found: error
           retention-days: 14

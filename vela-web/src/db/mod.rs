@@ -20,9 +20,7 @@ pub use devices::DeviceHeartbeatRecord;
 pub(crate) use management_connection_events::{
     ManagementConnectionEventKind, ManagementConnectionEventPage, ManagementFailureReason,
 };
-pub use proxy_policy::{
-    ExternalProxyProviderRecord, ProxyClientRecord, ProxyExitRecord, ProxyPlaneConfigRecord,
-};
+pub use proxy_policy::DeviceProxySyncStateRecord;
 
 use entity::user_running_network_configs;
 use sea_orm::{
@@ -300,6 +298,10 @@ impl Db {
             .await?;
 
         Ok(db)
+    }
+
+    pub fn db_path(&self) -> &str {
+        &self.db_path
     }
 
     pub fn inner(&self) -> SqlitePool {

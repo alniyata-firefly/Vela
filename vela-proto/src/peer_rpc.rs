@@ -226,7 +226,9 @@ impl RouteConnBitmap {
     pub fn get_bit(&self, idx: usize) -> bool {
         let byte_idx = idx / 8;
         let bit_idx = idx % 8;
-        let byte = self.bitmap[byte_idx];
+        let Some(&byte) = self.bitmap.get(byte_idx) else {
+            return false;
+        };
         (byte >> bit_idx) & 1 == 1
     }
 
@@ -258,6 +260,26 @@ mod tests {
         assert!(!peer_group_info.group_proof.is_empty());
         // HMAC-SHA256 produces a 32-byte output
         assert_eq!(peer_group_info.group_proof.len(), 32);
+    }
+
+    #[test]
+    fn route_conn_bitmap_get_bit_returns_false_for_short_bitmap() {
+        let bitmap = RouteConnBitmap {
+            peer_ids: vec![PeerIdVersion {
+                peer_id: 1,
+                version: 1,
+            }],
+            bitmap: vec![0b0000_0101],
+        };
+        assert!(bitmap.get_bit(0));
+        assert!(!bitmap.get_bit(1));
+        assert!(bitmap.get_bit(2));
+        assert!(!bitmap.get_bit(8));
+        assert!(!bitmap.get_bit(1024));
+
+        let empty = RouteConnBitmap::default();
+        assert!(!empty.get_bit(0));
+        assert!(empty.get_connected_peers(0).is_empty());
     }
 
     #[test]

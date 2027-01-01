@@ -6,6 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,186 @@ use vela_routing::TransportSpec;
 
 const SERVER_ADDR_CACHE_TTL: Duration = Duration::from_secs(120);
 const SERVER_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
-const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(100);
 const FAILED_ADDR_COOLDOWN_TTL: Duration = Duration::from_secs(30);
 const HAPPY_EYEBALLS_MAX_CANDIDATES: usize = 4;
+/// Bound unsent kernel TCP write queue to prevent on-device bufferbloat on mobile
+/// uploads/downloads without limiting in-flight BDP (ACM IMC 2016 / RFC 7413).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT_BYTES: i32 = 128 * 1024;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LINUX_TCP_NOTSENT_LOWAT: libc::c_int = 25;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LINUX_TCP_FASTOPEN_CONNECT: libc::c_int = 30;
+
+static ANDROID_PRIMARY_NETWORK_HANDLE: AtomicU64 = AtomicU64::new(0);
+static LINUX_BYPASS_FWMARK: AtomicU32 = AtomicU32::new(0);
+
+/// Default Linux `SO_MARK` / `FRA_FWMARK` used by Vela's standalone transparent proxy policy
+/// routing so outbound proxy, DNS, and reply sockets bypass the transparent proxy routing table.
+pub const VELA_LINUX_BYPASS_FWMARK: u32 = 0x5645_4c41;
+
+/// Record the current Android winning physical `Network.getNetworkHandle()` so outbound proxy
+/// TCP and QUIC sockets can bind immediately via NDK `android_setsocknetwork`.
+pub fn set_android_primary_network_handle(handle: Option<u64>) {
+    ANDROID_PRIMARY_NETWORK_HANDLE.store(handle.unwrap_or(0), Ordering::Release);
+}
+
+pub fn android_primary_network_handle() -> Option<u64> {
+    let raw = ANDROID_PRIMARY_NETWORK_HANDLE.load(Ordering::Acquire);
+    (raw != 0).then_some(raw)
+}
+
+/// Enable or disable the Linux `SO_MARK` applied to outbound proxy sockets while standalone
+/// transparent proxy policy routing is active. Passing `None` (or `Some(0)`) leaves `SO_MARK`
+/// untouched.
+pub fn set_linux_bypass_fwmark(mark: Option<u32>) {
+    LINUX_BYPASS_FWMARK.store(mark.unwrap_or(0), Ordering::Release);
+}
+
+pub fn linux_bypass_fwmark() -> Option<u32> {
+    let raw = LINUX_BYPASS_FWMARK.load(Ordering::Acquire);
+    (raw != 0).then_some(raw)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn apply_outbound_bypass_mark(fd: libc::c_int, remote_ip: Option<std::net::IpAddr>) {
+    if remote_ip.is_some_and(|ip| ip.is_loopback()) {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    if let Some(ip) = remote_ip {
+        bind_fd_to_android_primary_network(fd, ip);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(mark) = linux_bypass_fwmark() {
+        let mark_val: libc::c_int = mark as libc::c_int;
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark_val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EPERM) {
+                tracing::debug!(
+                    fwmark = format_args!("{mark:#x}"),
+                    ?err,
+                    "best-effort SO_MARK failed on proxy outbound socket"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn android_setsocknetwork(network: u64, fd: libc::c_int) -> libc::c_int;
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn bind_fd_to_android_primary_network(fd: libc::c_int, remote_ip: std::net::IpAddr) {
+    if remote_ip.is_loopback() {
+        return;
+    }
+    if let Some(handle) = android_primary_network_handle() {
+        let rc = unsafe { android_setsocknetwork(handle, fd) };
+        if rc != 0 {
+            tracing::debug!(
+                network_handle = handle,
+                error = ?io::Error::last_os_error(),
+                "best-effort android_setsocknetwork failed on proxy outbound socket"
+            );
+        }
+    }
+}
+
+/// Apply low-latency TCP options (`TCP_NODELAY` + Linux/Android `TCP_NOTSENT_LOWAT`) to a connected socket.
+pub(crate) fn tune_connected_tcp(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let lowat = TCP_NOTSENT_LOWAT_BYTES;
+        unsafe {
+            let _ = libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                LINUX_TCP_NOTSENT_LOWAT,
+                (&lowat as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+/// Dial a TCP stream with best-effort `TCP_FASTOPEN_CONNECT` (RFC 7413) and `TCP_NOTSENT_LOWAT`
+/// on Linux/Android. Automatically omits TFO when `enable_tfo` is false (blackhole fallback).
+pub(crate) async fn connect_tcp_tuned(
+    addr: SocketAddr,
+    timeout: Duration,
+    enable_tfo: bool,
+) -> anyhow::Result<TcpStream> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+        let domain = if addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+                .with_context(|| format!("create TCP socket for {addr}"))?;
+        sock.set_nonblocking(true)?;
+        let _ = sock.set_tcp_nodelay(true);
+        apply_outbound_bypass_mark(sock.as_raw_fd(), Some(addr.ip()));
+        if enable_tfo {
+            let one: libc::c_int = 1;
+            unsafe {
+                let _ = libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    LINUX_TCP_FASTOPEN_CONNECT,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let lowat = TCP_NOTSENT_LOWAT_BYTES;
+        unsafe {
+            let _ = libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                LINUX_TCP_NOTSENT_LOWAT,
+                (&lowat as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let tokio_sock = unsafe { tokio::net::TcpSocket::from_raw_fd(sock.into_raw_fd()) };
+        let tcp = tokio::time::timeout(timeout, tokio_sock.connect(addr))
+            .await
+            .with_context(|| format!("TCP connect to {addr} timed out"))?
+            .with_context(|| format!("TCP connect to {addr} failed"))?;
+        tune_connected_tcp(&tcp);
+        Ok(tcp)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = enable_tfo;
+        let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
+            .await
+            .with_context(|| format!("TCP connect to {addr} timed out"))?
+            .with_context(|| format!("TCP connect to {addr} failed"))?;
+        tune_connected_tcp(&tcp);
+        Ok(tcp)
+    }
+}
 
 struct CachedServerAddrs {
     addrs: Vec<SocketAddr>,
@@ -36,17 +214,24 @@ static SERVER_ADDR_CACHE: Lazy<DashMap<(String, u16), CachedServerAddrs>> = Lazy
 
 static FAILED_ADDR_COOLDOWN: Lazy<DashMap<SocketAddr, Instant>> = Lazy::new(DashMap::new);
 
-/// Flush cached proxy server IPs and failed-address cooldowns (e.g., on Android Wi-Fi <-> 5G switch).
+/// Flush cached proxy server IPs, failed-address cooldowns, and pooled QUIC connections
+/// (e.g., on Android Wi-Fi <-> 5G switch).
 pub fn invalidate_network_caches() {
     SERVER_ADDR_CACHE.clear();
     FAILED_ADDR_COOLDOWN.clear();
+    crate::quic_outbound::invalidate_quic_pool();
 }
 
 fn is_addr_cooled_down(addr: SocketAddr, now: Instant) -> bool {
-    match FAILED_ADDR_COOLDOWN.get(&addr) {
-        Some(expires) if *expires > now => true,
-        Some(_) => {
-            FAILED_ADDR_COOLDOWN.remove(&addr);
+    // The shard read guard must be released before any write on the same map;
+    // holding `Ref` while calling `remove` self-deadlocks the DashMap shard.
+    let active = FAILED_ADDR_COOLDOWN
+        .get(&addr)
+        .map(|expires| *expires > now);
+    match active {
+        Some(true) => true,
+        Some(false) => {
+            FAILED_ADDR_COOLDOWN.remove_if(&addr, |_, expires| *expires <= now);
             false
         }
         None => false,
@@ -61,18 +246,25 @@ fn mark_addr_failed(addr: SocketAddr) {
     FAILED_ADDR_COOLDOWN.insert(addr, now + FAILED_ADDR_COOLDOWN_TTL);
 }
 
-async fn connect_tcp_cached(server: &str, port: u16) -> anyhow::Result<TcpStream> {
+pub(crate) async fn connect_tcp_cached(
+    server: &str,
+    port: u16,
+    allow_tfo: bool,
+) -> anyhow::Result<TcpStream> {
     let trimmed = server.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        let tcp = tokio::time::timeout(
-            SERVER_CONNECT_ATTEMPT_TIMEOUT,
-            TcpStream::connect(SocketAddr::new(ip, port)),
-        )
-        .await
-        .with_context(|| format!("TCP connect to {server}:{port} timed out"))?
-        .with_context(|| format!("TCP connect to {server}:{port} failed"))?;
-        let _ = tcp.set_nodelay(true);
-        return Ok(tcp);
+        let addr = SocketAddr::new(ip, port);
+        let enable_tfo = allow_tfo && !is_addr_cooled_down(addr, Instant::now());
+        match connect_tcp_tuned(addr, SERVER_CONNECT_ATTEMPT_TIMEOUT, enable_tfo).await {
+            Ok(tcp) => {
+                FAILED_ADDR_COOLDOWN.remove(&addr);
+                return Ok(tcp);
+            }
+            Err(err) => {
+                mark_addr_failed(addr);
+                return Err(err);
+            }
+        }
     }
 
     let key = (trimmed.to_ascii_lowercase(), port);
@@ -83,7 +275,7 @@ async fn connect_tcp_cached(server: &str, port: u16) -> anyhow::Result<TcpStream
             let pref_v6 = cached.preferred_v6;
             drop(cached);
             candidates.sort_by_key(|a| a.is_ipv6() != pref_v6);
-            if let Ok((tcp, used_v6)) = try_connect_candidates(&candidates).await {
+            if let Ok((tcp, used_v6)) = try_connect_candidates(&candidates, allow_tfo).await {
                 if used_v6 != pref_v6 {
                     if let Some(mut entry) = SERVER_ADDR_CACHE.get_mut(&key) {
                         entry.preferred_v6 = used_v6;
@@ -112,7 +304,7 @@ async fn connect_tcp_cached(server: &str, port: u16) -> anyhow::Result<TcpStream
     // on IPv4-only Wi-Fi networks, then remember whichever family actually succeeds.
     let mut ordered = resolved;
     ordered.sort_by_key(|a| a.is_ipv6());
-    let (tcp, used_v6) = try_connect_candidates(&ordered)
+    let (tcp, used_v6) = try_connect_candidates(&ordered, allow_tfo)
         .await
         .with_context(|| format!("TCP connect to {server}:{port} failed"))?;
 
@@ -130,34 +322,32 @@ async fn connect_tcp_cached(server: &str, port: u16) -> anyhow::Result<TcpStream
     Ok(tcp)
 }
 
-async fn try_connect_candidates(candidates: &[SocketAddr]) -> anyhow::Result<(TcpStream, bool)> {
+pub(crate) async fn try_connect_candidates(
+    candidates: &[SocketAddr],
+    allow_tfo: bool,
+) -> anyhow::Result<(TcpStream, bool)> {
     if candidates.is_empty() {
         bail!("no candidate TCP address provided");
     }
     if candidates.len() == 1 {
         let addr = candidates[0];
-        return match tokio::time::timeout(SERVER_CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(addr))
-            .await
-        {
-            Ok(Ok(tcp)) => {
-                let _ = tcp.set_nodelay(true);
+        let enable_tfo = allow_tfo && !is_addr_cooled_down(addr, Instant::now());
+        return match connect_tcp_tuned(addr, SERVER_CONNECT_ATTEMPT_TIMEOUT, enable_tfo).await {
+            Ok(tcp) => {
                 FAILED_ADDR_COOLDOWN.remove(&addr);
                 Ok((tcp, addr.is_ipv6()))
             }
-            Ok(Err(e)) => {
-                mark_addr_failed(addr);
-                Err(anyhow::Error::from(e))
-            }
             Err(e) => {
                 mark_addr_failed(addr);
-                Err(anyhow::Error::from(e))
+                Err(e)
             }
         };
     }
 
     // RFC 8305 Happy Eyeballs staggered concurrent dialing:
     // - Deprioritize addresses that failed within the last 30s.
-    // - Launch candidate 0 immediately; if it fails fast or takes >250ms, start the next
+    // - Keep TFO off during multi-candidate racing so deferred-SYN `connect()` never falsely wins.
+    // - Launch candidate 0 immediately; if it fails fast or takes >100ms, start the next
     //   candidate in parallel (up to 4 total). First connected stream wins; losers are aborted.
     let now = Instant::now();
     let mut ordered: Vec<SocketAddr> = candidates.to_vec();
@@ -169,11 +359,7 @@ async fn try_connect_candidates(candidates: &[SocketAddr]) -> anyhow::Result<(Tc
     let spawn_one = |set: &mut tokio::task::JoinSet<(SocketAddr, anyhow::Result<TcpStream>)>,
                      addr: SocketAddr| {
         set.spawn(async move {
-            let res =
-                tokio::time::timeout(SERVER_CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r.map_err(anyhow::Error::from));
+            let res = connect_tcp_tuned(addr, SERVER_CONNECT_ATTEMPT_TIMEOUT, false).await;
             (addr, res)
         });
     };
@@ -278,15 +464,170 @@ pub fn shared_tls_connector(
     Ok(connector)
 }
 
+pub enum VisionTransport {
+    Reality(vela_reality::RealityStream<TcpStream>),
+    Rustls(tokio_rustls::client::TlsStream<TcpStream>),
+    DirectTcp { tcp: TcpStream, rx_prefix: BytesMut },
+    Empty,
+}
+
+impl VisionTransport {
+    /// Switch outbound direction to raw TCP passthrough (for `RealityStream` directly; for
+    /// `Rustls`, unwrapping completes once both TX and RX transition to direct splice).
+    pub fn enable_tx_direct(&mut self) {
+        if let Self::Reality(r) = self {
+            r.enable_tx_raw_passthrough();
+        }
+    }
+
+    pub fn enable_rx_direct(&mut self) {
+        if let Self::Reality(r) = self {
+            r.enable_rx_raw_passthrough();
+        }
+    }
+
+    /// When both directions have transitioned to XTLS-Vision direct splice, unwrap `Rustls`
+    /// back to raw `TcpStream` so inner TLS 1.3 flows without redundant outer TLS encryption.
+    pub fn unwrap_to_direct_if_both_ready(&mut self) {
+        if !matches!(self, Self::Rustls(_)) {
+            return;
+        }
+        if let Self::Rustls(tls) = std::mem::replace(self, Self::Empty) {
+            let (tcp, _conn) = tls.into_inner();
+            *self = Self::DirectTcp {
+                tcp,
+                rx_prefix: BytesMut::new(),
+            };
+        }
+    }
+}
+
+impl AsyncRead for VisionTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Reality(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Rustls(t) => Pin::new(t).poll_read(cx, buf),
+            Self::DirectTcp { tcp, rx_prefix } => {
+                if !rx_prefix.is_empty() {
+                    let n = buf.remaining().min(rx_prefix.len());
+                    buf.put_slice(&rx_prefix.split_to(n));
+                    return Poll::Ready(Ok(()));
+                }
+                Pin::new(tcp).poll_read(cx, buf)
+            }
+            Self::Empty => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncWrite for VisionTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Reality(r) => Pin::new(r).poll_write(cx, buf),
+            Self::Rustls(t) => Pin::new(t).poll_write(cx, buf),
+            Self::DirectTcp { tcp, .. } => Pin::new(tcp).poll_write(cx, buf),
+            Self::Empty => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "vision transport empty",
+            ))),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Reality(r) => Pin::new(r).poll_flush(cx),
+            Self::Rustls(t) => Pin::new(t).poll_flush(cx),
+            Self::DirectTcp { tcp, .. } => Pin::new(tcp).poll_flush(cx),
+            Self::Empty => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Reality(r) => Pin::new(r).poll_shutdown(cx),
+            Self::Rustls(t) => Pin::new(t).poll_shutdown(cx),
+            Self::DirectTcp { tcp, .. } => Pin::new(tcp).poll_shutdown(cx),
+            Self::Empty => Poll::Ready(Ok(())),
+        }
+    }
+}
+
 pub struct TransportDialer;
 
 impl TransportDialer {
+    /// Connect an unwrap-capable REALITY or TLS transport for VLESS XTLS-Vision (disables kTLS
+    /// so Vision can drop outer TLS encryption once inner TLS 1.3 reaches application data).
+    pub async fn connect_for_vision(
+        server: &str,
+        port: u16,
+        spec: &TransportSpec,
+    ) -> anyhow::Result<VisionTransport> {
+        let tcp = connect_tcp_cached(server, port, spec.tcp_fast_open).await?;
+        if let Some(pbk) = &spec.reality_public_key {
+            let sni = spec
+                .server_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server);
+            let public_key = vela_reality::decode_key_32(pbk, "public_key")?;
+            let short_id = match spec.reality_short_id.as_deref() {
+                Some(sid) if !sid.is_empty() => vela_reality::decode_short_id(sid)?,
+                _ => Vec::new(),
+            };
+            let fingerprint = spec
+                .fingerprint
+                .as_deref()
+                .map(vela_reality::FingerprintProfile::parse)
+                .transpose()?
+                .unwrap_or_default();
+            let cfg = vela_reality::RealityClientConfig {
+                server_name: sni.to_owned(),
+                public_key,
+                short_id,
+                fingerprint,
+                padding: false,
+                ktls: false,
+            };
+            let reality_stream = vela_reality::connect_reality(tcp, &cfg)
+                .await
+                .context("REALITY Vision handshake failed")?;
+            return Ok(VisionTransport::Reality(reality_stream));
+        }
+        if spec.tls {
+            let sni_host = spec
+                .server_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server);
+            let connector = shared_tls_connector(spec.skip_cert_verify, &spec.alpn)?;
+            let sni = ServerName::try_from(sni_host.to_owned())
+                .map_err(|_| anyhow::anyhow!("invalid TLS SNI: {sni_host}"))?;
+            let tls_stream = connector
+                .connect(sni, tcp)
+                .await
+                .context("TLS Vision handshake failed")?;
+            return Ok(VisionTransport::Rustls(tls_stream));
+        }
+        Ok(VisionTransport::DirectTcp {
+            tcp,
+            rx_prefix: BytesMut::new(),
+        })
+    }
+
     pub async fn connect(
         server: &str,
         port: u16,
         spec: &TransportSpec,
     ) -> anyhow::Result<BoxedTransport> {
-        let tcp = connect_tcp_cached(server, port).await?;
+        let tcp = connect_tcp_cached(server, port, spec.tcp_fast_open).await?;
 
         // 1. Security layer: REALITY (with Linux kTLS offload) or cached rustls TLS or cleartext.
         let mut stream: BoxedTransport = if let Some(pbk) = &spec.reality_public_key {
@@ -317,6 +658,7 @@ impl TransportDialer {
                 padding: false,
                 ktls: true,
             };
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut reality_stream = vela_reality::connect_reality(tcp, &cfg)
                 .await
                 .context("REALITY client handshake failed")?;
@@ -519,6 +861,9 @@ struct WsBinaryStream {
     inner: BoxedTransport,
     rx_raw: BytesMut,
     pending_frame_remaining: usize,
+    rx_mask: Option<([u8; 4], usize)>,
+    rx_eof: bool,
+    pending_pong: BytesMut,
     write_frame: BytesMut,
     write_plain_len: usize,
 }
@@ -529,9 +874,48 @@ impl WsBinaryStream {
             inner,
             rx_raw: initial_raw,
             pending_frame_remaining: 0,
+            rx_mask: None,
+            rx_eof: false,
+            pending_pong: BytesMut::new(),
             write_frame: BytesMut::with_capacity(16 * 1024 + 16),
             write_plain_len: 0,
         }
+    }
+
+    fn queue_pong_frame(&mut self, payload: &[u8]) {
+        // Cap queued control replies to prevent unbounded memory growth under ping floods.
+        if self.pending_pong.len().saturating_add(payload.len() + 6) > 4096 {
+            return;
+        }
+        let mut mask = [0u8; 4];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut mask);
+        self.pending_pong.reserve(6 + payload.len());
+        self.pending_pong.put_u8(0x8A); // FIN + Pong opcode
+        self.pending_pong.put_u8(0x80 | (payload.len() as u8));
+        self.pending_pong.extend_from_slice(&mask);
+        let start = self.pending_pong.len();
+        self.pending_pong.resize(start + payload.len(), 0);
+        apply_ws_mask_wordwise(&mut self.pending_pong[start..], payload, mask);
+    }
+
+    fn try_flush_pending_pong(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if !self.write_frame.is_empty() {
+            return Ok(());
+        }
+        while !self.pending_pong.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending_pong) {
+                Poll::Pending => break,
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(0)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ws pong write zero",
+                    ));
+                }
+                Poll::Ready(Ok(n)) => self.pending_pong.advance(n),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -559,21 +943,44 @@ impl AsyncRead for WsBinaryStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
         loop {
-            // 1. Drain active frame payload without allocating temporary Vecs.
-            if self.pending_frame_remaining > 0 {
-                if !self.rx_raw.is_empty() {
-                    let take = self
+            if this.rx_eof {
+                return Poll::Ready(Ok(()));
+            }
+
+            // Opportunistically flush queued Pong frames when no data frame is mid-flight.
+            if !this.pending_pong.is_empty() {
+                if let Err(e) = this.try_flush_pending_pong(cx) {
+                    return Poll::Ready(Err(e));
+                }
+            }
+
+            // 1. Drain active data frame payload without allocating temporary Vecs.
+            if this.pending_frame_remaining > 0 {
+                if !this.rx_raw.is_empty() {
+                    let take = this
                         .pending_frame_remaining
-                        .min(self.rx_raw.len())
+                        .min(this.rx_raw.len())
                         .min(buf.remaining());
-                    buf.put_slice(&self.rx_raw.split_to(take));
-                    self.pending_frame_remaining -= take;
+                    let before = buf.filled().len();
+                    buf.put_slice(&this.rx_raw.split_to(take));
+                    if let Some((mask, offset)) = &mut this.rx_mask {
+                        for b in &mut buf.filled_mut()[before..before + take] {
+                            *b ^= mask[*offset];
+                            *offset = (*offset + 1) & 3;
+                        }
+                    }
+                    this.pending_frame_remaining -= take;
+                    if this.pending_frame_remaining == 0 {
+                        this.rx_mask = None;
+                    }
                     return Poll::Ready(Ok(()));
                 }
-                let limit = self.pending_frame_remaining.min(buf.remaining());
+                let limit = this.pending_frame_remaining.min(buf.remaining());
+                let before = buf.filled().len();
                 let mut sub = buf.take(limit);
-                return match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                return match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {
@@ -583,43 +990,137 @@ impl AsyncRead for WsBinaryStream {
                         // SAFETY: `sub` initialized `initialized` bytes of `buf`'s unfilled slice.
                         unsafe { buf.assume_init(initialized) };
                         buf.advance(filled);
-                        self.pending_frame_remaining -= filled;
+                        if let Some((mask, offset)) = &mut this.rx_mask {
+                            for b in &mut buf.filled_mut()[before..before + filled] {
+                                *b ^= mask[*offset];
+                                *offset = (*offset + 1) & 3;
+                            }
+                        }
+                        this.pending_frame_remaining -= filled;
+                        if this.pending_frame_remaining == 0 {
+                            this.rx_mask = None;
+                        }
                         Poll::Ready(Ok(()))
                     }
                 };
             }
 
             // 2. Parse next RFC 6455 frame header from `rx_raw` if complete.
-            if self.rx_raw.len() >= 2 {
-                let len_code = (self.rx_raw[1] & 0x7f) as usize;
-                let (hdr_len, payload_len) = if len_code < 126 {
-                    (2usize, len_code)
+            if this.rx_raw.len() >= 2 {
+                let opcode = this.rx_raw[0] & 0x0f;
+                let masked = (this.rx_raw[1] & 0x80) != 0;
+                let len_code = (this.rx_raw[1] & 0x7f) as usize;
+                let base_hdr = if len_code < 126 {
+                    Some((2usize, len_code))
                 } else if len_code == 126 {
-                    if self.rx_raw.len() < 4 {
-                        (usize::MAX, 0)
+                    if this.rx_raw.len() < 4 {
+                        None
                     } else {
-                        (
+                        Some((
                             4,
-                            u16::from_be_bytes([self.rx_raw[2], self.rx_raw[3]]) as usize,
-                        )
+                            u16::from_be_bytes([this.rx_raw[2], this.rx_raw[3]]) as usize,
+                        ))
                     }
-                } else if self.rx_raw.len() < 10 {
-                    (usize::MAX, 0)
+                } else if this.rx_raw.len() < 10 {
+                    None
                 } else {
-                    (
-                        10,
-                        u64::from_be_bytes(self.rx_raw[2..10].try_into().unwrap()) as usize,
-                    )
+                    let raw_len = u64::from_be_bytes(this.rx_raw[2..10].try_into().unwrap());
+                    if (raw_len & (1u64 << 63)) != 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ws frame length MSB set",
+                        )));
+                    }
+                    let Ok(plen) = usize::try_from(raw_len) else {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ws frame length overflows usize",
+                        )));
+                    };
+                    Some((10, plen))
                 };
-                if hdr_len != usize::MAX {
-                    self.rx_raw.advance(hdr_len);
-                    self.pending_frame_remaining = payload_len;
-                    continue;
+
+                if let Some((len_hdr, payload_len)) = base_hdr {
+                    let hdr_len = len_hdr + if masked { 4 } else { 0 };
+                    if this.rx_raw.len() >= hdr_len {
+                        let mask = if masked {
+                            let m = &this.rx_raw[len_hdr..hdr_len];
+                            Some([m[0], m[1], m[2], m[3]])
+                        } else {
+                            None
+                        };
+                        match opcode {
+                            // Data frames: Continuation (0x0), Text (0x1), Binary (0x2)
+                            0x0 | 0x1 | 0x2 => {
+                                this.rx_raw.advance(hdr_len);
+                                this.pending_frame_remaining = payload_len;
+                                this.rx_mask = if payload_len > 0 {
+                                    mask.map(|m| (m, 0usize))
+                                } else {
+                                    None
+                                };
+                                continue;
+                            }
+                            // Close (0x8): clean EOF without leaking close code into payload
+                            0x8 => {
+                                if payload_len > 125 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "ws close frame payload > 125",
+                                    )));
+                                }
+                                this.rx_raw.clear();
+                                this.rx_eof = true;
+                                return Poll::Ready(Ok(()));
+                            }
+                            // Ping (0x9): consume payload and queue masked Pong reply
+                            0x9 => {
+                                if payload_len > 125 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "ws ping frame payload > 125",
+                                    )));
+                                }
+                                if this.rx_raw.len() >= hdr_len + payload_len {
+                                    this.rx_raw.advance(hdr_len);
+                                    let mut payload = this.rx_raw.split_to(payload_len);
+                                    if let Some(m) = mask {
+                                        for (i, b) in payload.iter_mut().enumerate() {
+                                            *b ^= m[i & 3];
+                                        }
+                                    }
+                                    this.queue_pong_frame(&payload);
+                                    if let Err(e) = this.try_flush_pending_pong(cx) {
+                                        return Poll::Ready(Err(e));
+                                    }
+                                    continue;
+                                }
+                            }
+                            // Pong (0xA): discard silently without leaking into payload
+                            0xA => {
+                                if payload_len > 125 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "ws pong frame payload > 125",
+                                    )));
+                                }
+                                if this.rx_raw.len() >= hdr_len + payload_len {
+                                    this.rx_raw.advance(hdr_len + payload_len);
+                                    continue;
+                                }
+                            }
+                            other => {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("unsupported ws opcode 0x{other:x}"),
+                                )));
+                            }
+                        }
+                    }
                 }
             }
 
             // 3. Read more bytes from inner transport into `rx_raw` in bulk.
-            let this = self.as_mut().get_mut();
             if this.rx_raw.capacity() - this.rx_raw.len() < 4096 {
                 this.rx_raw.reserve(16 * 1024);
             }
@@ -652,6 +1153,19 @@ impl AsyncWrite for WsBinaryStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
         if this.write_frame.is_empty() {
+            while !this.pending_pong.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.pending_pong) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "ws pong write zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => this.pending_pong.advance(n),
+                }
+            }
             if data.is_empty() {
                 return Poll::Ready(Ok(0));
             }
@@ -713,6 +1227,19 @@ impl AsyncWrite for WsBinaryStream {
                 Poll::Ready(Ok(n)) => this.write_frame.advance(n),
             }
         }
+        while !this.pending_pong.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.pending_pong) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ws flush pong write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.pending_pong.advance(n),
+            }
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -724,6 +1251,107 @@ impl AsyncWrite for WsBinaryStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that touch the process-global `FAILED_ADDR_COOLDOWN`.
+    static COOLDOWN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Runs `f` on a dedicated OS thread so a synchronous DashMap deadlock
+    /// surfaces as a test failure instead of hanging the test harness.
+    fn run_with_deadlock_guard<T, F>(timeout: Duration, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(timeout)
+            .expect("FAILED_ADDR_COOLDOWN access deadlocked (shard guard held across write)")
+    }
+
+    fn expired_instant() -> Instant {
+        let now = Instant::now();
+        now.checked_sub(Duration::from_secs(1)).unwrap_or(now)
+    }
+
+    #[tokio::test]
+    async fn cooldown_expired_entry_is_removed_without_deadlock() {
+        let _guard = COOLDOWN_TEST_LOCK.lock().await;
+        let expired_addr: SocketAddr = "192.0.2.201:443".parse().unwrap();
+        let active_addr: SocketAddr = "[2001:db8::201]:443".parse().unwrap();
+        FAILED_ADDR_COOLDOWN.insert(expired_addr, expired_instant());
+        FAILED_ADDR_COOLDOWN.insert(active_addr, Instant::now() + FAILED_ADDR_COOLDOWN_TTL);
+
+        let (expired_result, active_result) =
+            run_with_deadlock_guard(Duration::from_secs(5), move || {
+                let now = Instant::now();
+                (
+                    is_addr_cooled_down(expired_addr, now),
+                    is_addr_cooled_down(active_addr, now),
+                )
+            });
+
+        assert!(
+            !expired_result,
+            "expired cooldown must report not cooled down"
+        );
+        assert!(
+            !FAILED_ADDR_COOLDOWN.contains_key(&expired_addr),
+            "expired cooldown entry must be removed"
+        );
+        assert!(active_result, "unexpired cooldown must stay active");
+        assert!(FAILED_ADDR_COOLDOWN.contains_key(&active_addr));
+        FAILED_ADDR_COOLDOWN.remove(&active_addr);
+
+        // Absent entry stays a read-only miss.
+        assert!(!is_addr_cooled_down(expired_addr, Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_with_expired_cooldown_candidate_does_not_deadlock() {
+        let _guard = COOLDOWN_TEST_LOCK.lock().await;
+        let (result, expired_addr, good_addr) =
+            run_with_deadlock_guard(Duration::from_secs(10), || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let good_addr = good_listener.local_addr().unwrap();
+                    let accept_task = tokio::spawn(async move {
+                        let _ = good_listener.accept().await;
+                    });
+                    let closed_listener =
+                        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let expired_addr = closed_listener.local_addr().unwrap();
+                    drop(closed_listener);
+
+                    FAILED_ADDR_COOLDOWN.remove(&good_addr);
+                    FAILED_ADDR_COOLDOWN.insert(expired_addr, expired_instant());
+
+                    let result = try_connect_candidates(&[expired_addr, good_addr], false)
+                        .await
+                        .map(|(_stream, is_v6)| is_v6)
+                        .map_err(|e| e.to_string());
+                    accept_task.abort();
+                    (result, expired_addr, good_addr)
+                })
+            });
+
+        let is_v6 = result.expect("should connect to healthy candidate");
+        assert!(!is_v6);
+        assert!(!FAILED_ADDR_COOLDOWN.contains_key(&good_addr));
+        // The expired entry was purged during ordering; a fresh failure may re-mark it.
+        if let Some(expires) = FAILED_ADDR_COOLDOWN.get(&expired_addr).map(|e| *e) {
+            assert!(
+                expires > Instant::now(),
+                "stale expired entry must not survive"
+            );
+        }
+        FAILED_ADDR_COOLDOWN.remove(&expired_addr);
+    }
 
     #[tokio::test]
     async fn ws_binary_stream_handles_wordwise_mask_and_uninit_read_buf() {
@@ -776,8 +1404,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ws_binary_stream_handles_ping_pong_close_and_masked_server_frames() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mut ws = WsBinaryStream::with_initial_raw(Box::new(client_io), BytesMut::new());
+
+        let reader = tokio::spawn(async move {
+            let mut out = Vec::new();
+            ws.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        // 1. Server sends Ping("keep") -> must NOT leak into data, client must emit masked Pong("keep")
+        server_io
+            .write_all(&[0x89, 4, b'k', b'e', b'e', b'p'])
+            .await
+            .unwrap();
+        // 2. Server sends unsolicited Pong("noop") -> must NOT leak into data
+        server_io
+            .write_all(&[0x8A, 4, b'n', b'o', b'o', b'p'])
+            .await
+            .unwrap();
+        // 3. Server sends masked Binary("hello!") -> must be unmasked cleanly
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut masked_body = *b"hello!";
+        for (i, b) in masked_body.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        let mut masked_frame = vec![0x82, 0x80 | (masked_body.len() as u8)];
+        masked_frame.extend_from_slice(&mask);
+        masked_frame.extend_from_slice(&masked_body);
+        server_io.write_all(&masked_frame).await.unwrap();
+        // 4. Server sends Close(1000) -> must yield clean EOF without leaking 0x03 0xe8
+        server_io.write_all(&[0x88, 2, 0x03, 0xe8]).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        // Verify client sent back a masked Pong("keep")
+        let mut pong_hdr = [0u8; 6];
+        server_io.read_exact(&mut pong_hdr).await.unwrap();
+        assert_eq!(pong_hdr[0], 0x8A);
+        assert_eq!(pong_hdr[1], 0x80 | 4);
+        let pong_mask = [pong_hdr[2], pong_hdr[3], pong_hdr[4], pong_hdr[5]];
+        let mut pong_payload = [0u8; 4];
+        server_io.read_exact(&mut pong_payload).await.unwrap();
+        for (i, b) in pong_payload.iter_mut().enumerate() {
+            *b ^= pong_mask[i & 3];
+        }
+        assert_eq!(&pong_payload, b"keep");
+
+        let received = reader.await.unwrap();
+        assert_eq!(received, b"hello!");
+    }
+
+    #[tokio::test]
     async fn happy_eyeballs_fails_over_fast_and_cools_down_bad_candidate() {
-        invalidate_network_caches();
+        let _guard = COOLDOWN_TEST_LOCK.lock().await;
+        FAILED_ADDR_COOLDOWN.clear();
         let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let good_addr = good_listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {
@@ -791,7 +1472,7 @@ mod tests {
         drop(closed_listener);
 
         let started = Instant::now();
-        let (_stream, is_v6) = try_connect_candidates(&[closed_addr, good_addr])
+        let (_stream, is_v6) = try_connect_candidates(&[closed_addr, good_addr], false)
             .await
             .expect("should connect to good candidate");
         assert!(!is_v6);
@@ -804,13 +1485,121 @@ mod tests {
 
         // Second call puts good_addr ahead of cooled-down closed_addr automatically.
         let started2 = Instant::now();
-        let (_stream2, _) = try_connect_candidates(&[closed_addr, good_addr])
+        let (_stream2, _) = try_connect_candidates(&[closed_addr, good_addr], false)
             .await
             .expect("should prefer healthy candidate");
         assert!(started2.elapsed() < Duration::from_millis(500));
 
-        invalidate_network_caches();
+        FAILED_ADDR_COOLDOWN.remove(&closed_addr);
         assert!(!is_addr_cooled_down(closed_addr, Instant::now()));
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tuned_tcp_connect_v4_and_v6_with_tfo_and_lowat() {
+        for bind_ip in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tokio::net::TcpListener::bind(bind_ip).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8];
+                s.read_exact(&mut buf).await.unwrap();
+                s.write_all(&buf).await.unwrap();
+            });
+            let mut client = connect_tcp_tuned(addr, Duration::from_secs(3), true)
+                .await
+                .unwrap();
+            assert!(client.nodelay().unwrap());
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::fd::AsRawFd;
+                let mut lowat: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        client.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        LINUX_TCP_NOTSENT_LOWAT,
+                        (&mut lowat as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(lowat, TCP_NOTSENT_LOWAT_BYTES);
+            }
+            client.write_all(b"tfo-ping").await.unwrap();
+            let mut got = [0u8; 8];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"tfo-ping");
+            srv.await.unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bypass_fwmark_applies_so_mark_on_non_loopback_and_skips_loopback() {
+        use std::os::fd::AsRawFd;
+
+        fn read_so_mark(fd: libc::c_int) -> u32 {
+            let mut mark: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    (&mut mark as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(SO_MARK) failed");
+            mark as u32
+        }
+
+        // Default disarmed state leaves SO_MARK at 0.
+        set_linux_bypass_fwmark(None);
+        assert_eq!(linux_bypass_fwmark(), None);
+
+        let probe_sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        let can_set_mark = probe_sock.set_mark(1).is_ok();
+        drop(probe_sock);
+
+        set_linux_bypass_fwmark(Some(VELA_LINUX_BYPASS_FWMARK));
+        assert_eq!(linux_bypass_fwmark(), Some(VELA_LINUX_BYPASS_FWMARK));
+
+        let v4_remote =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        apply_outbound_bypass_mark(
+            v4_remote.as_raw_fd(),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+        );
+        let v6_remote =
+            socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+        apply_outbound_bypass_mark(
+            v6_remote.as_raw_fd(),
+            Some("2606:4700:4700::1111".parse().unwrap()),
+        );
+        let loopback =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        apply_outbound_bypass_mark(
+            loopback.as_raw_fd(),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        );
+
+        if can_set_mark {
+            assert_eq!(
+                read_so_mark(v4_remote.as_raw_fd()),
+                VELA_LINUX_BYPASS_FWMARK
+            );
+            assert_eq!(
+                read_so_mark(v6_remote.as_raw_fd()),
+                VELA_LINUX_BYPASS_FWMARK
+            );
+        }
+        assert_eq!(read_so_mark(loopback.as_raw_fd()), 0);
+
+        set_linux_bypass_fwmark(None);
+        assert_eq!(linux_bypass_fwmark(), None);
     }
 }

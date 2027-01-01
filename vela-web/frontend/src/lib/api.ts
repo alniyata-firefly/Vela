@@ -191,7 +191,7 @@ export interface CentralNetworkDetail extends Omit<CentralNetworkSummary, 'onlin
 
 export type MemberRole = 'mesh' | 'proxy_exit' | 'gateway';
 export type ProxyIsolationMode = 'proxy_only' | 'mesh_and_proxy';
-export type RoutingMode = 'mesh_only' | 'smart_rule' | 'global_proxy';
+export type RevocationState = 'enforced' | 'pending' | 'failed' | 'unsupported_legacy_exit';
 
 export interface ProxyExitView {
   region: string;
@@ -205,6 +205,9 @@ export interface ProxyExitView {
   disable_inner_encryption_on_tls: boolean;
   restrict_to_allowed_members?: boolean;
   allowed_member_device_ids?: string[];
+  revocation_state?: RevocationState | string | null;
+  revocation_epoch?: number | null;
+  revocation_error?: string | null;
 }
 
 export interface ProxyExitUpdateReq {
@@ -218,287 +221,6 @@ export interface ProxyExitUpdateReq {
   rotate_reality_keys?: boolean;
   restrict_to_allowed_members?: boolean;
   allowed_member_device_ids?: string[];
-}
-
-export interface StandaloneProxyExit {
-  device_id: string;
-  name: string;
-  hostname?: string | null;
-  alias?: string | null;
-  virtual_ipv4: string;
-  online: boolean;
-  enabled: boolean;
-  proxy_exit: ProxyExitView;
-}
-
-export interface UpsertProxyExitReq {
-  device_id: string;
-  name?: string;
-  enabled?: boolean;
-  proxy_exit: ProxyExitUpdateReq;
-}
-
-export interface UpdateProxyExitReq {
-  name?: string;
-  enabled?: boolean;
-  proxy_exit?: ProxyExitUpdateReq;
-}
-
-export interface ProxyClientDevice {
-  device_id: string;
-  label: string;
-  hostname: string;
-  alias: string;
-  device_os: string;
-  online: boolean;
-  is_proxy_exit: boolean;
-  proxy_enabled: boolean;
-  virtual_ipv4?: string | null;
-}
-
-export interface PolicyGroupFilter {
-  kinds?: string[];
-  regions?: string[];
-  include_tags?: string[];
-  exclude_tags?: string[];
-  include_regex?: string | null;
-  exclude_regex?: string | null;
-}
-
-export interface PolicyGroupSpec {
-  name: string;
-  kind: 'select' | 'url_test' | 'fallback' | 'load_balance';
-  candidates: string[];
-  filter?: PolicyGroupFilter | null;
-  default_target?: string | null;
-  probe_url: string;
-  probe_interval_secs: number;
-  latency_threshold_ms: number;
-  tolerance_ms: number;
-  region_priority: string[];
-}
-
-export interface TransportSpec {
-  network: string;
-  tls: boolean;
-  server_name?: string | null;
-  alpn: string[];
-  skip_cert_verify: boolean;
-  reality_public_key?: string | null;
-  reality_short_id?: string | null;
-  fingerprint?: string | null;
-  ws_path?: string | null;
-  ws_headers: Record<string, string>;
-  grpc_service_name?: string | null;
-}
-
-export type ProtocolSpec =
-  | { protocol: 'vless'; uuid: string; flow?: string | null }
-  | { protocol: 'trojan'; password: string }
-  | { protocol: 'shadowsocks'; method: string; password: string }
-  | { protocol: 'vmess'; uuid: string; alter_id: number; security: string }
-  | {
-      protocol: 'hysteria2';
-      password: string;
-      obfs?: string | null;
-      obfs_password?: string | null;
-      up_mbps?: number | null;
-      down_mbps?: number | null;
-    }
-  | { protocol: 'tuic'; uuid: string; password: string; congestion_control?: string | null };
-
-export interface ExternalOutboundConfig {
-  server: string;
-  port: number;
-  transport: TransportSpec;
-  protocol: ProtocolSpec;
-  udp: boolean;
-}
-
-export interface NativeL3OutboundConfig {
-  public_endpoints: string[];
-  reality_public_key: string;
-  reality_short_id: string;
-  reality_sni: string;
-  reality_listen_port: number;
-  parallel_lanes: number;
-  fingerprint?: string | null;
-}
-
-export interface OutboundEndpointSpec {
-  id: string;
-  name: string;
-  kind: 'mesh' | 'vela_native' | 'external' | 'direct' | 'reject' | string;
-  region: string;
-  tags: string[];
-  native_peer_ip?: string | null;
-  native_member_id?: string | null;
-  native_l3?: NativeL3OutboundConfig | null;
-  external?: ExternalOutboundConfig | null;
-  weight?: number;
-  enabled: boolean;
-}
-
-export type RuleCondition =
-  | { type: 'domain'; values: string[] }
-  | { type: 'domain_suffix'; values: string[] }
-  | { type: 'domain_keyword'; values: string[] }
-  | { type: 'domain_regex'; pattern: string }
-  | { type: 'ip_cidr'; values: string[] }
-  | { type: 'dst_port'; ports: string[] }
-  | { type: 'protocol'; values: string[] }
-  | { type: 'rule_set'; tags: string[] }
-  | { type: 'process_name'; values: string[] }
-  | { type: 'app_package'; values: string[] }
-  | { type: 'match_all' };
-
-export interface RuleSpec {
-  id: string;
-  name: string;
-  enabled: boolean;
-  condition: RuleCondition;
-  target: string;
-}
-
-export interface RuleSetSpec {
-  tag: string;
-  format: 'srs_binary' | 'plain_domain' | 'plain_ip_cidr' | string;
-  url?: string | null;
-  update_interval_secs: number;
-  sha256?: string | null;
-}
-
-export type DnsServerSpec =
-  | { type: 'magic_dns'; tag: string; accept_search_domain: boolean }
-  | { type: 'local'; tag: string }
-  | { type: 'udp'; tag: string; server: string; server_port: number; detour?: string | null }
-  | {
-      type: 'tls';
-      tag: string;
-      server: string;
-      server_port: number;
-      detour?: string | null;
-      domain_resolver?: string | null;
-    }
-  | {
-      type: 'https';
-      tag: string;
-      server: string;
-      server_port: number;
-      path: string;
-      detour?: string | null;
-      domain_resolver?: string | null;
-    }
-  | { type: 'fake_ip'; tag: string; inet4_range: string; inet6_range: string; ttl_secs: number }
-  | { type: 'reject'; tag: string }
-  | { type: 'predefined'; tag: string; records: Record<string, string[]> }
-  | { type: 'group'; tag: string; servers: string[]; strategy?: 'race' | 'fallback' };
-
-export interface DnsRuleSpec {
-  id: string;
-  domains: string[];
-  domain_suffixes: string[];
-  domain_keywords: string[];
-  rule_sets: string[];
-  query_types: string[];
-  action: 'route' | 'reject';
-  server?: string | null;
-  expect_response_cidrs: string[];
-  expect_response_rule_sets: string[];
-}
-
-export type DnsMode = 'real_ip' | 'fake_ip';
-
-export interface DnsConfigSpec {
-  enabled: boolean;
-  mode?: DnsMode;
-  hijack_port_53: boolean;
-  reverse_mapping: boolean;
-  store_fakeip: boolean;
-  servers: DnsServerSpec[];
-  rules: DnsRuleSpec[];
-  final_server: string;
-  default_domain_resolver: string;
-}
-
-export interface ProxyPolicyBundle {
-  enabled: boolean;
-  mode: RoutingMode;
-  default_group: string;
-  endpoints: OutboundEndpointSpec[];
-  groups: PolicyGroupSpec[];
-  rule_sets: RuleSetSpec[];
-  rules: RuleSpec[];
-  dns: DnsConfigSpec;
-  disallowed_applications: string[];
-  direct_bypass_cidrs: string[];
-  sniffer_enabled: boolean;
-}
-
-export interface ProxyPolicyView {
-  policy: ProxyPolicyBundle;
-  revision_sha256: string;
-  proxy_compat_enabled: boolean;
-}
-
-export interface ProxyEndpointRuntimeDto {
-  id: string;
-  name: string;
-  kind: string;
-  region: string;
-  tags: string[];
-  alive: boolean;
-  rtt_ms?: number | null;
-  tx_bytes: number;
-  rx_bytes: number;
-}
-
-export interface ProxyGroupRuntimeDto {
-  name: string;
-  kind: string;
-  active_target: string;
-  manual_selection?: string | null;
-  candidates: string[];
-}
-
-export interface ProxyConnectionSummaryDto {
-  id: string;
-  protocol: string;
-  src_addr: string;
-  dst_host: string;
-  dst_ip: string;
-  dst_port: number;
-  matched_rule: string;
-  outbound_id: string;
-  outbound_kind: string;
-  tx_bytes: number;
-  rx_bytes: number;
-  started_unix_ms: number;
-}
-
-export interface ProxyRuntimeView {
-  enabled: boolean;
-  mode: RoutingMode | string;
-  revision_sha256: string;
-  proxy_compat_supported: boolean;
-  groups: ProxyGroupRuntimeDto[];
-  endpoints: ProxyEndpointRuntimeDto[];
-  connections?: ProxyConnectionSummaryDto[];
-}
-
-export interface ExternalProxyProviderRecord {
-  id: string;
-  name: string;
-  url: string;
-  format: string;
-  update_interval_secs: number;
-  include_regex?: string | null;
-  exclude_regex?: string | null;
-  enabled: boolean;
-  last_sync_unix?: number | null;
-  last_error?: string | null;
-  content_sha256?: string | null;
-  cached_endpoints: Array<{ id: string; name: string; region: string; tags: string[] }>;
 }
 
 export interface CentralNetworkMember {
@@ -523,7 +245,12 @@ export interface CentralNetworkMember {
   credential_expiry_unix?: number | null;
   role?: MemberRole;
   proxy_exit?: ProxyExitView | null;
+  revocation_state?: RevocationState | string | null;
+  revocation_epoch?: number | null;
+  revocation_error?: string | null;
 }
+
+export type MemberInfo = CentralNetworkMember;
 
 export interface GatewayInfo {
   enabled: boolean;
@@ -1030,88 +757,6 @@ export class ApiClient {
 
   public async update_network_acl_policy(network_id: string, policy: AclPolicy): Promise<AclPolicyInfo> {
     return await this.client.put<any, AclPolicyInfo>(`/networks/${network_id}/acl-policy`, policy);
-  }
-
-  public async get_proxy_policy(): Promise<ProxyPolicyView> {
-    return await this.client.get<any, ProxyPolicyView>('/proxy/policy');
-  }
-
-  public async update_proxy_policy(policy: ProxyPolicyBundle): Promise<ProxyPolicyView> {
-    return await this.client.put<any, ProxyPolicyView>('/proxy/policy', policy);
-  }
-
-  public async query_proxy_runtime(): Promise<ProxyRuntimeView> {
-    return await this.client.get<any, ProxyRuntimeView>('/proxy/runtime');
-  }
-
-  public async select_proxy_group_target(
-    group_name: string,
-    payload: { target_id: string; mode_override?: string },
-  ): Promise<{ active_target: string }> {
-    return await this.client.post<any, { active_target: string }>(
-      `/proxy/groups/${encodeURIComponent(group_name)}/select`,
-      payload,
-    );
-  }
-
-  public async trigger_proxy_probe(
-    payload: { group_name?: string; endpoint_id?: string } = {},
-  ): Promise<ProxyEndpointRuntimeDto[]> {
-    return await this.client.post<any, ProxyEndpointRuntimeDto[]>('/proxy/probe', payload);
-  }
-
-  public async list_proxy_exits(): Promise<StandaloneProxyExit[]> {
-    return await this.client.get<any, StandaloneProxyExit[]>('/proxy/exits');
-  }
-
-  public async create_proxy_exit(payload: UpsertProxyExitReq): Promise<StandaloneProxyExit> {
-    return await this.client.post<any, StandaloneProxyExit>('/proxy/exits', payload);
-  }
-
-  public async update_proxy_exit(
-    device_id: string,
-    payload: UpdateProxyExitReq,
-  ): Promise<StandaloneProxyExit> {
-    return await this.client.patch<any, StandaloneProxyExit>(
-      `/proxy/exits/${encodeURIComponent(device_id)}`,
-      payload,
-    );
-  }
-
-  public async delete_proxy_exit(device_id: string): Promise<undefined> {
-    await this.client.delete(`/proxy/exits/${encodeURIComponent(device_id)}`);
-  }
-
-  public async list_proxy_clients(): Promise<ProxyClientDevice[]> {
-    return await this.client.get<any, ProxyClientDevice[]>('/proxy/clients');
-  }
-
-  public async set_proxy_client(device_id: string, enabled: boolean): Promise<ProxyClientDevice> {
-    return await this.client.put<any, ProxyClientDevice>(
-      `/proxy/clients/${encodeURIComponent(device_id)}`,
-      { enabled },
-    );
-  }
-
-  public async list_proxy_providers(): Promise<ExternalProxyProviderRecord[]> {
-    return await this.client.get<any, ExternalProxyProviderRecord[]>('/proxy/providers');
-  }
-
-  public async upsert_proxy_provider(
-    provider: Partial<ExternalProxyProviderRecord> & { name: string; url: string },
-  ): Promise<ExternalProxyProviderRecord> {
-    return await this.client.post<any, ExternalProxyProviderRecord>('/proxy/providers', provider);
-  }
-
-  public async delete_proxy_provider(provider_id: string): Promise<undefined> {
-    await this.client.delete(`/proxy/providers/${encodeURIComponent(provider_id)}`);
-  }
-
-  public async sync_proxy_provider(provider_id: string): Promise<ExternalProxyProviderRecord> {
-    return await this.client.post<any, ExternalProxyProviderRecord>(
-      `/proxy/providers/${encodeURIComponent(provider_id)}/sync`,
-      {},
-    );
   }
 
   public async update_network_member(

@@ -17,7 +17,9 @@ use tokio::sync::Semaphore;
 use vela_proto::{
     acl::Acl,
     common::{Flags, PeerFeatureFlag, SecureModeConfig, StunInfo, TunnelInfo},
-    peer_rpc::{PeerGroupInfo, TrustedCredentialPubkeyProof},
+    peer_rpc::{
+        NativeProxyExitAd, NativeProxyExitWithdrawal, PeerGroupInfo, TrustedCredentialPubkeyProof,
+    },
 };
 
 pub use crate::config::{NetworkIdentity, NetworkSecretDigest};
@@ -143,6 +145,7 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
+            e2e_fec: true,
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {
@@ -261,25 +264,39 @@ pub(crate) struct CorePeerContextAdapters {
     pub credential_storage: Option<Arc<dyn CredentialStorage>>,
 }
 
-/// 节点级外层出口 PMTU 探测状态：严格保证单节点同时最多只有一条配置的中继/服务器 UDP 连接执行二分探测。
 #[derive(Default)]
-pub(crate) struct LocalPmtuProbeState {
+struct FamilyPmtuProbeSlot {
     active_owner: Mutex<Option<crate::peers::PeerConnId>>,
     probed_effective_mtu: AtomicU16,
 }
 
-/// 单连接探测租约，连接关闭或心跳任务结束时自动释放探测权。
+/// 节点级外层出口 PMTU 探测状态：按 IPv4 / IPv6 地址族各自维护至多一条配置中继/服务器 UDP 连接的
+/// 二分探测租约，避免双栈节点因单族先建链而漏探另一地址族的真实出口 MTU（如 IPv6 RA 1464 B）。
+#[derive(Default)]
+pub(crate) struct LocalPmtuProbeState {
+    ipv4: FamilyPmtuProbeSlot,
+    ipv6: FamilyPmtuProbeSlot,
+}
+
+/// 单连接探测租约，连接关闭或心跳任务结束时自动释放对应地址族探测权并清除过期探测值。
 pub(crate) struct LocalPmtuProbeLease {
     state: Arc<LocalPmtuProbeState>,
     conn_id: crate::peers::PeerConnId,
+    is_ipv6: bool,
 }
 
 impl LocalPmtuProbeState {
+    fn slot(&self, is_ipv6: bool) -> &FamilyPmtuProbeSlot {
+        if is_ipv6 { &self.ipv6 } else { &self.ipv4 }
+    }
+
     pub(crate) fn try_acquire_lease(
         self: &Arc<Self>,
         conn_id: crate::peers::PeerConnId,
+        is_ipv6: bool,
     ) -> Option<LocalPmtuProbeLease> {
-        let mut owner = self.active_owner.lock().unwrap();
+        let slot = self.slot(is_ipv6);
+        let mut owner = slot.active_owner.lock().unwrap();
         if owner.is_some() {
             return None;
         }
@@ -287,30 +304,54 @@ impl LocalPmtuProbeState {
         Some(LocalPmtuProbeLease {
             state: Arc::clone(self),
             conn_id,
+            is_ipv6,
         })
     }
 
-    pub(crate) fn publish_effective_mtu(&self, mtu: u16) {
-        self.probed_effective_mtu.store(mtu, Ordering::Relaxed);
+    pub(crate) fn publish_effective_mtu(&self, is_ipv6: bool, mtu: u16) {
+        self.slot(is_ipv6)
+            .probed_effective_mtu
+            .store(mtu, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probed_effective_mtu_for_family(&self, is_ipv6: bool) -> Option<u16> {
+        let mtu = self
+            .slot(is_ipv6)
+            .probed_effective_mtu
+            .load(Ordering::Relaxed);
+        (mtu > 0).then_some(mtu)
     }
 
     pub(crate) fn probed_effective_mtu(&self) -> Option<u16> {
-        let mtu = self.probed_effective_mtu.load(Ordering::Relaxed);
-        (mtu > 0).then_some(mtu)
+        let v4 = {
+            let mtu = self.ipv4.probed_effective_mtu.load(Ordering::Relaxed);
+            (mtu > 0).then_some(mtu)
+        };
+        let v6 = {
+            let mtu = self.ipv6.probed_effective_mtu.load(Ordering::Relaxed);
+            (mtu > 0).then_some(mtu)
+        };
+        match (v4, v6) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
 impl LocalPmtuProbeLease {
     pub(crate) fn publish_effective_mtu(&self, mtu: u16) {
-        self.state.publish_effective_mtu(mtu);
+        self.state.publish_effective_mtu(self.is_ipv6, mtu);
     }
 }
 
 impl Drop for LocalPmtuProbeLease {
     fn drop(&mut self) {
-        let mut owner = self.state.active_owner.lock().unwrap();
+        let slot = self.state.slot(self.is_ipv6);
+        let mut owner = slot.active_owner.lock().unwrap();
         if *owner == Some(self.conn_id) {
             *owner = None;
+            slot.probed_effective_mtu.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -328,6 +369,9 @@ pub(crate) struct CorePeerContext {
     trusted_keys: Arc<TrustedKeyMapManager>,
     send_queue_slots: Arc<Semaphore>,
     local_pmtu_state: Arc<LocalPmtuProbeState>,
+    local_native_proxy_exit_ad: parking_lot::RwLock<Option<NativeProxyExitAd>>,
+    local_withdrawn_native_exits: parking_lot::RwLock<Vec<NativeProxyExitWithdrawal>>,
+    local_native_exit_changes: tokio::sync::watch::Sender<u64>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
 }
@@ -381,9 +425,37 @@ impl CorePeerContext {
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             local_pmtu_state: Arc::new(LocalPmtuProbeState::default()),
+            local_native_proxy_exit_ad: parking_lot::RwLock::new(None),
+            local_withdrawn_native_exits: parking_lot::RwLock::new(Vec::new()),
+            local_native_exit_changes: tokio::sync::watch::channel(0u64).0,
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
         }
+    }
+
+    pub(crate) fn set_local_native_proxy_exit_ad(&self, ad: Option<NativeProxyExitAd>) {
+        let mut guard = self.local_native_proxy_exit_ad.write();
+        if *guard == ad {
+            return;
+        }
+        *guard = ad;
+        drop(guard);
+        self.local_native_exit_changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    pub(crate) fn set_local_withdrawn_native_exits(
+        &self,
+        withdrawals: Vec<NativeProxyExitWithdrawal>,
+    ) {
+        let mut guard = self.local_withdrawn_native_exits.write();
+        if *guard == withdrawals {
+            return;
+        }
+        *guard = withdrawals;
+        drop(guard);
+        self.local_native_exit_changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
@@ -837,6 +909,18 @@ pub(crate) trait PeerContext: Send + Sync {
         }
         Some(self.local_effective_mtu())
     }
+
+    fn advertised_native_proxy_exit(&self) -> Option<NativeProxyExitAd> {
+        None
+    }
+
+    fn withdrawn_native_proxy_exits(&self) -> Vec<NativeProxyExitWithdrawal> {
+        Vec::new()
+    }
+
+    fn subscribe_local_native_exit_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
 }
 
 pub(crate) type ArcPeerContext = Arc<dyn PeerContext>;
@@ -1172,6 +1256,18 @@ impl PeerContext for CorePeerContext {
 
     fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
         Some(self.peer_events.subscribe())
+    }
+
+    fn advertised_native_proxy_exit(&self) -> Option<NativeProxyExitAd> {
+        self.local_native_proxy_exit_ad.read().clone()
+    }
+
+    fn withdrawn_native_proxy_exits(&self) -> Vec<NativeProxyExitWithdrawal> {
+        self.local_withdrawn_native_exits.read().clone()
+    }
+
+    fn subscribe_local_native_exit_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.local_native_exit_changes.subscribe())
     }
 }
 

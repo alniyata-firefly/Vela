@@ -145,11 +145,17 @@ impl TcpStream {
     }
     pub fn poll_connected(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
         let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
-        if socket.state() == tcp::State::Established {
-            return Poll::Ready(Ok(()));
+        match socket.state() {
+            tcp::State::Established | tcp::State::CloseWait => Poll::Ready(Ok(())),
+            tcp::State::Closed => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "connection refused by peer",
+            ))),
+            _ => {
+                socket.register_send_waker(cx.waker());
+                Poll::Pending
+            }
         }
-        socket.register_send_waker(cx.waker());
-        Poll::Pending
     }
 }
 

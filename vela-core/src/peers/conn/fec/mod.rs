@@ -1,10 +1,10 @@
 //! 连接级 UDP 擦除恢复（FEC）：原始数据包无需等待编码批次即可直通交付，
 //! 修复包覆盖有界滑动窗口内的源包。
 
-mod codec;
+pub(crate) mod codec;
 mod io;
-mod send;
-mod wire;
+pub(crate) mod send;
+pub(crate) mod wire;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
@@ -57,35 +57,34 @@ enum Phase {
     Closed,
 }
 
-struct DeliveryWindow {
+pub(crate) struct DeliveryWindow {
     highest: Option<u64>,
     ids: Box<[Option<u64>]>,
 }
 
 impl DeliveryWindow {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             highest: None,
             ids: vec![None; DELIVERY_WINDOW].into_boxed_slice(),
         }
     }
 
-    fn contains(&self, id: u64) -> bool {
-        if self
-            .highest
+    pub(crate) fn is_below_window(&self, id: u64) -> bool {
+        self.highest
             .is_some_and(|highest| id < highest.saturating_sub((DELIVERY_WINDOW - 1) as u64))
-        {
+    }
+
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        if self.is_below_window(id) {
             return true;
         }
         let slot = id as usize % DELIVERY_WINDOW;
         self.ids[slot] == Some(id)
     }
 
-    fn insert(&mut self, id: u64) -> bool {
-        if self
-            .highest
-            .is_some_and(|highest| id < highest.saturating_sub((DELIVERY_WINDOW - 1) as u64))
-        {
+    pub(crate) fn insert(&mut self, id: u64) -> bool {
+        if self.is_below_window(id) {
             return false;
         }
         let slot = id as usize % DELIVERY_WINDOW;
@@ -119,7 +118,7 @@ impl Rx {
 /// 基于 128 位滑动序号位图的抗乱序丢包率与突发丢包估算器。
 /// 仅评估落后 `highest_id` 至少 `LOSS_REORDER_MARGIN` 个序号的样本，避免乱序抖动触发误报。
 #[derive(Default)]
-struct LossTracker {
+pub(crate) struct LossTracker {
     base_id: Option<u64>,
     highest_id: Option<u64>,
     bitmap: u128,
@@ -129,7 +128,7 @@ struct LossTracker {
 }
 
 impl LossTracker {
-    fn record(&mut self, id: u64, now: Instant) -> Option<wire::FecFeedback> {
+    pub(crate) fn record(&mut self, id: u64, now: Instant) -> Option<wire::FecFeedback> {
         let idle_reset = self
             .last_rx
             .is_some_and(|prev| now.saturating_duration_since(prev) > LOSS_IDLE_RESET);
@@ -143,19 +142,19 @@ impl LossTracker {
         }
         let highest = self.highest_id.unwrap();
         if id > highest {
-            let shift = (id - highest) as usize;
-            if shift >= 128 {
+            let delta = id - highest;
+            if delta >= 128 {
                 self.base_id = Some(id);
                 self.bitmap = 1;
             } else {
-                self.bitmap = (self.bitmap << shift) | 1;
+                self.bitmap = (self.bitmap << (delta as u32)) | 1;
             }
             self.highest_id = Some(id);
             self.sources_since_report = self.sources_since_report.saturating_add(1);
         } else {
-            let dist = (highest - id) as usize;
+            let dist = highest - id;
             if dist < 128 {
-                self.bitmap |= 1u128 << dist;
+                self.bitmap |= 1u128 << (dist as u32);
             }
         }
         self.last_rx = Some(now);
@@ -172,7 +171,11 @@ impl LossTracker {
 
         let highest = self.highest_id?;
         let base = self.base_id?;
-        let available = highest.saturating_sub(base) as usize + 1;
+        let available = highest
+            .saturating_sub(base)
+            .min((LOSS_REORDER_MARGIN + LOSS_MAX_EVAL_WINDOW) as u64)
+            as usize
+            + 1;
         if available < LOSS_REORDER_MARGIN + LOSS_MIN_MATURE_SAMPLES {
             return None;
         }
@@ -214,15 +217,15 @@ struct State {
 }
 
 pub(crate) struct PeerConnFecMetrics {
-    tx_sources: CounterHandle,
-    tx_source_bytes: CounterHandle,
-    tx_repairs: CounterHandle,
-    tx_repair_bytes: CounterHandle,
-    rx_sources: CounterHandle,
-    rx_source_bytes: CounterHandle,
-    rx_repairs: CounterHandle,
-    rx_repair_bytes: CounterHandle,
-    recovered: CounterHandle,
+    pub(crate) tx_sources: CounterHandle,
+    pub(crate) tx_source_bytes: CounterHandle,
+    pub(crate) tx_repairs: CounterHandle,
+    pub(crate) tx_repair_bytes: CounterHandle,
+    pub(crate) rx_sources: CounterHandle,
+    pub(crate) rx_source_bytes: CounterHandle,
+    pub(crate) rx_repairs: CounterHandle,
+    pub(crate) rx_repair_bytes: CounterHandle,
+    pub(crate) recovered: CounterHandle,
 }
 
 impl PeerConnFecMetrics {
@@ -482,6 +485,19 @@ impl PeerConnFec {
         }
     }
 
+    fn reject_unauthenticated(&self, meta: &AuthenticatedFecMeta) {
+        if !matches!(meta, AuthenticatedFecMeta::Recovered { .. }) {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return;
+        }
+        if let Some(rx) = state.rx.as_mut() {
+            rx.decoder.invalid_equations();
+        }
+    }
+
     fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<PendingFecPacket> {
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
@@ -622,5 +638,53 @@ mod adaptive_tests {
         let clean_fb = clean_fb.expect("expected clean feedback after idle reset");
         assert_eq!(clean_fb.loss_permille, 0);
         assert_eq!(clean_fb.max_burst, 0);
+    }
+
+    #[test]
+    fn loss_tracker_handles_large_u64_sequence_jumps_and_old_packets() {
+        let mut tracker = LossTracker::default();
+        let t0 = Instant::now();
+
+        assert!(tracker.record(0, t0).is_none());
+
+        // Jump by 2^32 (which would truncate to 0 on 32-bit `usize`) within idle window.
+        let jump_base: u64 = 1u64 << 32;
+        assert!(
+            tracker
+                .record(jump_base, t0 + Duration::from_millis(5))
+                .is_none()
+        );
+        assert_eq!(tracker.base_id, Some(jump_base));
+        assert_eq!(tracker.highest_id, Some(jump_base));
+        assert_eq!(tracker.bitmap, 1);
+
+        // Stale packet 2^32 behind highest must be ignored without corrupting bitmap.
+        assert!(tracker.record(0, t0 + Duration::from_millis(10)).is_none());
+        assert_eq!(tracker.bitmap, 1);
+
+        // Subsequent contiguous stream reports 0% loss without overflow.
+        let mut fb = None;
+        for offset in 1..=40u64 {
+            if let Some(report) = tracker.record(
+                jump_base + offset,
+                t0 + Duration::from_millis(10 + offset * 5),
+            ) {
+                fb = Some(report);
+            }
+        }
+        let fb = fb.expect("expected feedback after large jump");
+        assert_eq!(fb.loss_permille, 0);
+        assert_eq!(fb.max_burst, 0);
+        assert_eq!(fb.acked_highest, jump_base + 35);
+
+        // Also handle jumps near u64::MAX without overflow.
+        let near_max = u64::MAX - 50;
+        assert!(
+            tracker
+                .record(near_max, t0 + Duration::from_millis(220))
+                .is_none()
+        );
+        assert_eq!(tracker.base_id, Some(near_max));
+        assert_eq!(tracker.highest_id, Some(near_max));
     }
 }

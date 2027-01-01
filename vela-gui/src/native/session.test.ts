@@ -816,4 +816,53 @@ describe('native client lifecycle boundaries', () => {
     expect(order).toEqual(['mesh_paused:false', 'resume'])
     session.dispose()
   })
+
+  it('does not multiply poll chains when visibilitychange fires during an in-flight poll', async () => {
+    let visibilityHandler: (() => void) | undefined
+    const origDocument = globalThis.document
+    const mockDocument = {
+      hidden: false,
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        if (event === 'visibilitychange') visibilityHandler = cb
+      }),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('document', mockDocument)
+    try {
+      const { NativeSession } = await import('./session')
+      const session = new NativeSession()
+      await session.initialize()
+
+      let releaseInFlight!: (v: boolean) => void
+      let callCount = 0
+      fixture.isClientRunning.mockImplementation(() => {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise<boolean>(resolve => { releaseInFlight = resolve })
+        }
+        return Promise.resolve(true)
+      })
+
+      // Advance into first poll so it is suspended mid-await.
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(callCount).toBe(1)
+
+      // Trigger visibility wakeup while poll #1 is still awaiting.
+      visibilityHandler?.()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(callCount).toBe(2)
+
+      // Now finish poll #1; stale epoch must not schedule a duplicate chain.
+      releaseInFlight(true)
+      await Promise.resolve()
+      await Promise.resolve()
+
+      callCount = 0
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(callCount).toBe(1)
+      session.dispose()
+    } finally {
+      vi.stubGlobal('document', origDocument)
+    }
+  })
 })

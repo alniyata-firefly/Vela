@@ -20,6 +20,13 @@ pub struct ProbeResult {
 /// Platform/runtime-provided endpoint prober (e.g. HTTP 204 over native L3 tunnel or external L4 outbound).
 #[async_trait]
 pub trait EndpointProber: Send + Sync + 'static {
+    /// Whether this prober handles `endpoint` (e.g., `CompatEndpointProber` only probes
+    /// `OutboundKind::External` endpoints and leaves `OutboundKind::VelaNative` untouched so
+    /// native REALITY tunnel RTT is never overwritten by a direct HTTP probe).
+    fn supports_endpoint(&self, _endpoint: &OutboundEndpointSpec) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         endpoint: &OutboundEndpointSpec,
@@ -78,6 +85,7 @@ impl ProbeScheduler {
             .into_iter()
             .filter(|ep| ep.enabled)
             .filter(|ep| endpoint_filter.is_none_or(|id| ep.id == id))
+            .filter(|ep| self.prober.supports_endpoint(ep))
             .collect();
 
         let sem = Arc::new(Semaphore::new(self.max_concurrency));

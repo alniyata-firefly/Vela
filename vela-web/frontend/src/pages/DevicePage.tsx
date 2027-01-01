@@ -27,6 +27,7 @@ import {
   canEditInstance,
   normalizeInstanceMeta,
 } from '../components/InstancePermissions';
+import { isLocalProxyInstanceId } from '../lib/device-proxy';
 import { supportsUplinkSelectionForOs } from '../../../frontend-lib/src/modules/uplinkCapabilities';
 
 interface DevicePageProps {
@@ -126,7 +127,9 @@ export function DevicePage({
     (currentDevice?.running_network_instances ?? []).map(
       id => ({ id, running: true }) as InstanceRow,
     );
-  const selectedInstanceId = instanceId?.toLowerCase() ?? instanceRows[0]?.id;
+  const defaultInstanceRow =
+    instanceRows.find(row => !isLocalProxyInstanceId(row.id)) ?? instanceRows[0];
+  const selectedInstanceId = instanceId?.toLowerCase() ?? defaultInstanceRow?.id;
   const selectedInstance = instanceRows.find(row => row.id === selectedInstanceId);
   const isDeviceOnline = !!currentDevice?.online;
 
@@ -157,6 +160,9 @@ export function DevicePage({
   };
 
   const openActionDialog = (kind: InstanceAction, row?: InstanceRow) => {
+    if (row && isLocalProxyInstanceId(row.id)) {
+      return;
+    }
     setActionFailure(undefined);
     setPendingAction(kind);
     setActionTarget(
@@ -166,6 +172,9 @@ export function DevicePage({
 
   // 执行写操作前再次拉取最新状态，避免误操作中心托管实例或过期权限状态
   const verifyActionPermission = async (row: InstanceRow, kind: InstanceAction) => {
+    if (isLocalProxyInstanceId(row.id)) {
+      throw new Error('internal-proxy-instance');
+    }
     api.clear_snapshots();
     const [instanceIds, metas, consoleInfo] = await Promise.all([
       remoteClient.list_network_instance_ids(),
@@ -371,6 +380,7 @@ export function DevicePage({
               </thead>
               <tbody>
                 {instanceRows.map(row => {
+                  const isInternalProxy = isLocalProxyInstanceId(row.id);
                   const rowRuntimeState = getInstanceRuntimeState(row.id);
                   const rowStatusLabel =
                     rowRuntimeState === 'failed'
@@ -388,9 +398,13 @@ export function DevicePage({
                           href={`#${devicePath(deviceId, row.id)}`}
                           aria-current={isRowSelected ? 'page' : undefined}
                         >
-                          {row.meta?.instance_name ||
-                            row.meta?.network_name ||
-                            row.id.slice(0, 8)}
+                          {isInternalProxy
+                            ? row.meta?.instance_name ||
+                              row.meta?.network_name ||
+                              t('instance.internalProxyName')
+                            : row.meta?.instance_name ||
+                              row.meta?.network_name ||
+                              row.id.slice(0, 8)}
                         </a>
                         <div className="entity-secondary mono">{row.id}</div>
                       </td>
@@ -398,7 +412,9 @@ export function DevicePage({
                         <Status state={rowRuntimeState} label={rowStatusLabel} />
                       </td>
                       <td>
-                        {row.centralName ? (
+                        {isInternalProxy ? (
+                          <span className="proxy-tag">{t('instance.internalProxy')}</span>
+                        ) : row.centralName ? (
                           <a href={`#${networkPath(row.id)}`}>
                             {t('central.memberLabel', { name: row.centralName })}
                           </a>
@@ -474,9 +490,13 @@ export function DevicePage({
           <div className="toolbar">
             <div>
               <h2>
-                {selectedInstance.meta?.instance_name ||
-                  selectedInstance.meta?.network_name ||
-                  t('instance.detail')}
+                {isLocalProxyInstanceId(selectedInstance.id)
+                  ? selectedInstance.meta?.instance_name ||
+                    selectedInstance.meta?.network_name ||
+                    t('instance.internalProxyName')
+                  : selectedInstance.meta?.instance_name ||
+                    selectedInstance.meta?.network_name ||
+                    t('instance.detail')}
               </h2>
               <p className="muted small mono">{selectedInstance.id}</p>
             </div>

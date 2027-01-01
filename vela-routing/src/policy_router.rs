@@ -16,7 +16,8 @@ use crate::model::{
     PolicyGroupKind, PolicyGroupSpec, ProxyPolicyBundle, RoutingMode,
 };
 use crate::rules::{
-    BuiltinBypassContext, CompiledRuleEngine, CompiledRuleSet, RuleMatchResult, RuleSetData,
+    BpfIpPolicyPlan, BuiltinBypassContext, CompiledRuleEngine, CompiledRuleSet, RouteEvalOptions,
+    RuleMatchResult, RuleSetData,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +26,7 @@ pub struct EndpointHealth {
     pub rtt_ms: Option<u32>,
     pub last_checked_unix_ms: u64,
     pub consecutive_failures: u32,
+    pub passive_samples: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -210,9 +212,19 @@ pub struct PolicyRouter {
     lb_pools: ArcSwap<HashMap<String, Vec<String>>>,
     /// Monotonic generation bumped whenever policy, mode, manual selection, or any active winner changes.
     generation: AtomicU64,
+    change_tx: tokio::sync::watch::Sender<u64>,
     /// Bounded 5-tuple per-flow routing cache for zero-rule-scan steady-state packet forwarding.
     flow_cache: DashMap<FlowKey, (u64, FastPolicyDecision)>,
+    /// Per-flow count of uncached domain-less TCP decisions (waiting for the first sniffable payload).
+    sniff_pending: DashMap<FlowKey, (u64, u8)>,
+    /// Serializes `recompute_group_caches` / bundle swaps so stale health updates never overwrite
+    /// winners computed from a newer bundle.
+    recompute_lock: parking_lot::Mutex<()>,
 }
+
+/// Maximum number of consecutive domain-less TCP decisions per flow that are left uncached while
+/// the sniffer is enabled (covers SYN / ACK / early empty packets before the ClientHello).
+const SNIFF_PENDING_MAX_PACKETS: u8 = 16;
 
 impl Default for PolicyRouter {
     fn default() -> Self {
@@ -239,16 +251,25 @@ impl PolicyRouter {
             group_winners: ArcSwap::from_pointee(HashMap::new()),
             lb_pools: ArcSwap::from_pointee(HashMap::new()),
             generation: AtomicU64::new(1),
+            change_tx: tokio::sync::watch::channel(1u64).0,
             flow_cache: DashMap::new(),
+            sniff_pending: DashMap::new(),
+            recompute_lock: parking_lot::Mutex::new(()),
         };
-        let cur = router.compiled.load();
-        router.recompute_group_caches(&cur, false);
+        router.recompute_group_caches(false);
         router
     }
 
+    /// Subscribe to generation ticks fired whenever policy, mode, manual selection, or any
+    /// active group winner / endpoint health state changes (used by Linux eBPF dataplane sync).
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
     fn invalidate_flow_cache(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
+        let next = self.generation.fetch_add(1, Ordering::Release) + 1;
         self.flow_cache.clear();
+        let _ = self.change_tx.send(next);
     }
 
     pub fn update_bypass_context(&self, ctx: BuiltinBypassContext) {
@@ -258,8 +279,7 @@ impl PolicyRouter {
         self.bypass_ctx.store(Arc::new(ctx.clone()));
         let rebuilt = compile_policy_shared(bundle, &shared_sets, &ctx);
         let rebuilt_arc = Arc::new(rebuilt);
-        self.recompute_group_caches(&rebuilt_arc, true);
-        self.compiled.store(rebuilt_arc);
+        self.install_compiled(rebuilt_arc);
         self.invalidate_flow_cache();
     }
 
@@ -293,6 +313,7 @@ impl PolicyRouter {
                     rtt_ms: None,
                     last_checked_unix_ms: 0,
                     consecutive_failures: 0,
+                    passive_samples: 0,
                 });
             self.traffic
                 .entry(id.clone())
@@ -300,8 +321,7 @@ impl PolicyRouter {
         }
 
         let compiled_arc = Arc::new(compiled);
-        self.recompute_group_caches(&compiled_arc, true);
-        self.compiled.store(compiled_arc);
+        self.install_compiled(compiled_arc);
         self.invalidate_flow_cache();
         rev
     }
@@ -377,7 +397,7 @@ impl PolicyRouter {
         }
         self.manual_selections
             .insert(group_name.to_owned(), target_id.to_owned());
-        self.recompute_group_caches(&compiled, true);
+        self.recompute_group_caches(true);
         self.invalidate_flow_cache();
         Ok(target_id.to_owned())
     }
@@ -390,6 +410,7 @@ impl PolicyRouter {
                 entry.alive = alive;
                 entry.rtt_ms = if alive { rtt_ms } else { None };
                 entry.last_checked_unix_ms = now;
+                entry.passive_samples = entry.passive_samples.saturating_add(1);
                 if alive {
                     entry.consecutive_failures = 0;
                 } else {
@@ -401,16 +422,136 @@ impl PolicyRouter {
                 rtt_ms: if alive { rtt_ms } else { None },
                 last_checked_unix_ms: now,
                 consecutive_failures: u32::from(!alive),
+                passive_samples: 1,
             });
-        let compiled = self.compiled.load();
-        if self.recompute_group_caches(&compiled, false) {
+        if self.recompute_group_caches(false) {
             self.invalidate_flow_cache();
         }
     }
 
+    /// Passive real-traffic RTT/failure feedback (EWMA + fast failure escalation).
+    /// Updates endpoint health without extra probe traffic and immediately fails over after 3
+    /// consecutive connect failures or when EWMA RTT breaches the policy threshold.
+    pub fn record_passive_outcome(&self, endpoint_id: &str, rtt_ms: Option<u32>, ok: bool) {
+        const PASSIVE_FAIL_THRESHOLD: u32 = 3;
+        let now = unix_now_ms();
+        let mut need_recompute = false;
+        self.health
+            .entry(endpoint_id.to_owned())
+            .and_modify(|entry| {
+                entry.last_checked_unix_ms = now;
+                entry.passive_samples = entry.passive_samples.saturating_add(1);
+                if ok {
+                    let was_dead = !entry.alive;
+                    entry.alive = true;
+                    entry.consecutive_failures = 0;
+                    if let Some(sample) = rtt_ms {
+                        // EWMA alpha = 0.25 (3/4 old + 1/4 new) to smooth single-packet jitter.
+                        let next_rtt = match entry.rtt_ms {
+                            Some(prev) => (prev.saturating_mul(3).saturating_add(sample) + 2) / 4,
+                            None => sample,
+                        };
+                        if entry.rtt_ms != Some(next_rtt) {
+                            entry.rtt_ms = Some(next_rtt);
+                            need_recompute = true;
+                        }
+                    }
+                    if was_dead {
+                        need_recompute = true;
+                    }
+                } else {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    if entry.consecutive_failures >= PASSIVE_FAIL_THRESHOLD && entry.alive {
+                        entry.alive = false;
+                        entry.rtt_ms = None;
+                        need_recompute = true;
+                    }
+                }
+            })
+            .or_insert(EndpointHealth {
+                alive: ok,
+                rtt_ms: if ok { rtt_ms } else { None },
+                last_checked_unix_ms: now,
+                consecutive_failures: u32::from(!ok),
+                passive_samples: 1,
+            });
+        if need_recompute && self.recompute_group_caches(false) {
+            self.invalidate_flow_cache();
+        }
+    }
+
+    /// Passive EWMA-UCB probe prioritization: selects up to `max_count` enabled endpoints that
+    /// most benefit from active probing (approaching/breaching the 200ms failover threshold,
+    /// recently failed / awaiting high-priority recovery, or stale with low sample confidence).
+    pub fn recommend_probe_endpoints(&self, max_count: usize, stale_after_ms: u64) -> Vec<String> {
+        if max_count == 0 {
+            return Vec::new();
+        }
+        let compiled = self.compiled.load();
+        let now = unix_now_ms();
+        let stale_denom = stale_after_ms.max(1_000) as f64;
+        let total_samples: u64 = self
+            .health
+            .iter()
+            .map(|e| e.passive_samples)
+            .sum::<u64>()
+            .max(1);
+        let ln_total = ((total_samples + 2) as f64).ln();
+
+        let mut scored: Vec<(f64, String)> = Vec::with_capacity(compiled.endpoints.len());
+        for (id, ep) in &compiled.endpoints {
+            if !ep.enabled {
+                continue;
+            }
+            let score = match self.health.get(id) {
+                None => 10_000.0, // Never probed / zero samples -> highest priority
+                Some(h) => {
+                    let age_ms = now.saturating_sub(h.last_checked_unix_ms) as f64;
+                    let staleness = (age_ms / stale_denom).min(10.0);
+                    let ucb_explore = (ln_total / ((h.passive_samples + 1) as f64)).sqrt();
+                    let failure_boost = if !h.alive {
+                        500.0 // Monitor dead high-priority nodes for immediate recovery switchback
+                    } else if h.consecutive_failures > 0 {
+                        300.0 * f64::from(h.consecutive_failures)
+                    } else {
+                        0.0
+                    };
+                    let latency_boost = match h.rtt_ms {
+                        Some(rtt) if rtt >= 180 => 200.0 + f64::from(rtt - 180),
+                        _ => 0.0,
+                    };
+                    failure_boost + latency_boost + staleness * 25.0 + ucb_explore * 20.0
+                }
+            };
+            scored.push((score, id.clone()));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(max_count);
+        scored.into_iter().map(|(_, id)| id).collect()
+    }
+
     /// Recompute pre-evaluated active targets for every policy group.
     /// Returns `true` if any active winner or LB pool changed.
-    fn recompute_group_caches(&self, compiled: &CompiledPolicy, force_store: bool) -> bool {
+    ///
+    /// Serialized by `recompute_lock` and always computed from the currently installed bundle
+    /// (`self.compiled`), so a concurrent health update can never publish winners derived from a
+    /// bundle that has already been replaced.
+    fn recompute_group_caches(&self, force_store: bool) -> bool {
+        let _guard = self.recompute_lock.lock();
+        let compiled = self.compiled.load_full();
+        self.recompute_group_caches_locked(&compiled, force_store)
+    }
+
+    /// Atomically (w.r.t. other recomputations) publish a newly compiled bundle together with the
+    /// group caches computed from it.
+    fn install_compiled(&self, compiled: Arc<CompiledPolicy>) {
+        let _guard = self.recompute_lock.lock();
+        self.compiled.store(Arc::clone(&compiled));
+        let current = self.compiled.load_full();
+        self.recompute_group_caches_locked(&current, true);
+    }
+
+    fn recompute_group_caches_locked(&self, compiled: &CompiledPolicy, force_store: bool) -> bool {
         let mut new_winners = HashMap::with_capacity(compiled.groups.len());
         let mut new_lb_pools = HashMap::new();
         for (name, group) in &compiled.groups {
@@ -564,12 +705,38 @@ impl PolicyRouter {
         let compiled = self.compiled.load();
         let decision = self.evaluate_fast(&compiled, meta, flow);
         if let Some(fk) = flow {
+            if self.should_defer_flow_cache(fk, meta, cur_gen) {
+                return decision;
+            }
+            self.sniff_pending.remove(&fk);
             if self.flow_cache.len() >= FLOW_CACHE_MAX_ENTRIES {
                 self.flow_cache.clear();
             }
             self.flow_cache.insert(fk, (cur_gen, decision.clone()));
         }
         decision
+    }
+
+    /// A bare TCP packet (SYN/ACK without payload) cannot be sniffed, so a domain-less decision
+    /// made for it must not be pinned to the flow: the following ClientHello / HTTP request may
+    /// reveal the SNI/Host that the domain rules need. After a bounded number of packets the
+    /// decision is cached anyway to keep non-sniffable flows on the O(1) path.
+    fn should_defer_flow_cache(&self, fk: FlowKey, meta: &ConnectionMeta, cur_gen: u64) -> bool {
+        if meta.proto != 6 || meta.domain.is_some() || !self.sniffer_enabled() {
+            return false;
+        }
+        if self.sniff_pending.len() >= FLOW_CACHE_MAX_ENTRIES {
+            self.sniff_pending.clear();
+        }
+        let mut entry = self.sniff_pending.entry(fk).or_insert((cur_gen, 0));
+        if entry.0 != cur_gen {
+            *entry = (cur_gen, 0);
+        }
+        if entry.1 >= SNIFF_PENDING_MAX_PACKETS {
+            return false;
+        }
+        entry.1 += 1;
+        true
     }
 
     fn evaluate_fast(
@@ -581,8 +748,12 @@ impl PolicyRouter {
         if let Some(builtin) = compiled.rules.match_builtin(meta) {
             return match builtin {
                 RuleMatchResult::Mesh(_) => FastPolicyDecision::Mesh,
-                RuleMatchResult::Direct(_) => FastPolicyDecision::Direct,
-                RuleMatchResult::Reject(_) => FastPolicyDecision::Reject,
+                RuleMatchResult::Direct(_) | RuleMatchResult::HijackDns(_) => {
+                    FastPolicyDecision::Direct
+                }
+                RuleMatchResult::Reject(_) | RuleMatchResult::RejectDrop(_) => {
+                    FastPolicyDecision::Reject
+                }
                 RuleMatchResult::Target { target, .. } => {
                     self.resolve_target_fast(compiled, &target, flow)
                 }
@@ -604,16 +775,15 @@ impl PolicyRouter {
             RoutingMode::SmartRule => match compiled.rules.match_user_rules(meta) {
                 Some(RuleMatchResult::Mesh(_)) => FastPolicyDecision::Mesh,
                 Some(RuleMatchResult::Direct(_)) => FastPolicyDecision::Direct,
-                Some(RuleMatchResult::Reject(_)) => FastPolicyDecision::Reject,
+                Some(RuleMatchResult::Reject(_)) | Some(RuleMatchResult::RejectDrop(_)) => {
+                    FastPolicyDecision::Reject
+                }
+                Some(RuleMatchResult::HijackDns(_)) => FastPolicyDecision::Direct,
                 Some(RuleMatchResult::Target { target, .. }) => {
                     self.resolve_target_fast(compiled, &target, flow)
                 }
                 None => {
-                    let target = if compiled.bundle.default_group.is_empty() {
-                        "PROXY"
-                    } else {
-                        compiled.bundle.default_group.as_str()
-                    };
+                    let target = compiled.bundle.effective_final_target();
                     self.resolve_target_fast(compiled, target, flow)
                 }
             },
@@ -675,57 +845,117 @@ impl PolicyRouter {
 
     /// Evaluate routing rules and policy groups for a connection or packet metadata.
     pub fn route(&self, meta: &ConnectionMeta, flow: Option<FlowKey>) -> PolicyDecision {
+        self.route_with_options(meta, flow).0
+    }
+
+    /// Evaluate routing rules, policy groups, and accumulated non-terminal `RouteEvalOptions`.
+    pub fn route_with_options(
+        &self,
+        meta: &ConnectionMeta,
+        flow: Option<FlowKey>,
+    ) -> (PolicyDecision, RouteEvalOptions) {
         let compiled = self.compiled.load();
 
         // 1. Always enforce built-in anti-loop rules first (even in GlobalProxy or MeshOnly).
         if let Some(builtin) = compiled.rules.match_builtin(meta) {
-            return match builtin {
+            let dec = match builtin {
                 RuleMatchResult::Mesh(rule) => PolicyDecision::Mesh { matched_rule: rule },
-                RuleMatchResult::Direct(rule) => PolicyDecision::Direct { matched_rule: rule },
-                RuleMatchResult::Reject(rule) => PolicyDecision::Reject { matched_rule: rule },
+                RuleMatchResult::Direct(rule) | RuleMatchResult::HijackDns(rule) => {
+                    PolicyDecision::Direct { matched_rule: rule }
+                }
+                RuleMatchResult::Reject(rule) | RuleMatchResult::RejectDrop(rule) => {
+                    PolicyDecision::Reject { matched_rule: rule }
+                }
                 RuleMatchResult::Target { target, rule } => {
                     self.resolve_target(&compiled, &target, rule, flow)
                 }
             };
+            return (dec, RouteEvalOptions::default());
         }
 
         if !self.is_enabled() {
-            return PolicyDecision::Direct {
-                matched_rule: "PROXY_DISABLED".to_owned(),
-            };
+            return (
+                PolicyDecision::Direct {
+                    matched_rule: "PROXY_DISABLED".to_owned(),
+                },
+                RouteEvalOptions::default(),
+            );
         }
 
         match self.effective_mode() {
-            RoutingMode::MeshOnly => PolicyDecision::Direct {
-                matched_rule: "MODE_MESH_ONLY".to_owned(),
-            },
+            RoutingMode::MeshOnly => (
+                PolicyDecision::Direct {
+                    matched_rule: "MODE_MESH_ONLY".to_owned(),
+                },
+                RouteEvalOptions::default(),
+            ),
             RoutingMode::GlobalProxy => {
                 let target = if compiled.bundle.default_group.is_empty() {
                     "PROXY".to_owned()
                 } else {
                     compiled.bundle.default_group.clone()
                 };
-                self.resolve_target(&compiled, &target, "MODE_GLOBAL".to_owned(), flow)
+                (
+                    self.resolve_target(&compiled, &target, "MODE_GLOBAL".to_owned(), flow),
+                    RouteEvalOptions::default(),
+                )
             }
-            RoutingMode::SmartRule => match compiled.rules.match_user_rules(meta) {
-                Some(RuleMatchResult::Mesh(rule)) => PolicyDecision::Mesh { matched_rule: rule },
-                Some(RuleMatchResult::Direct(rule)) => {
-                    PolicyDecision::Direct { matched_rule: rule }
-                }
-                Some(RuleMatchResult::Reject(rule)) => {
-                    PolicyDecision::Reject { matched_rule: rule }
-                }
-                Some(RuleMatchResult::Target { target, rule }) => {
-                    self.resolve_target(&compiled, &target, rule, flow)
-                }
-                None => {
-                    let target = if compiled.bundle.default_group.is_empty() {
-                        "PROXY".to_owned()
-                    } else {
-                        compiled.bundle.default_group.clone()
-                    };
-                    self.resolve_target(&compiled, &target, "FINAL".to_owned(), flow)
-                }
+            RoutingMode::SmartRule => {
+                let (matched, opts) = compiled.rules.match_user_rules_with_options(meta);
+                let dec = match matched {
+                    Some(RuleMatchResult::Mesh(rule)) => {
+                        PolicyDecision::Mesh { matched_rule: rule }
+                    }
+                    Some(RuleMatchResult::Direct(rule))
+                    | Some(RuleMatchResult::HijackDns(rule)) => {
+                        PolicyDecision::Direct { matched_rule: rule }
+                    }
+                    Some(RuleMatchResult::Reject(rule))
+                    | Some(RuleMatchResult::RejectDrop(rule)) => {
+                        PolicyDecision::Reject { matched_rule: rule }
+                    }
+                    Some(RuleMatchResult::Target { target, rule }) => {
+                        self.resolve_target(&compiled, &target, rule, flow)
+                    }
+                    None => {
+                        let target = compiled.bundle.effective_final_target().to_owned();
+                        self.resolve_target(&compiled, &target, "FINAL".to_owned(), flow)
+                    }
+                };
+                (dec, opts)
+            }
+        }
+    }
+
+    /// Export compiled IP-level policy rules & effective final target for Linux TC-BPF offload.
+    pub fn extract_bpf_ip_policy(&self) -> BpfIpPolicyPlan {
+        let compiled = self.compiled.load();
+        if !self.is_enabled() {
+            return BpfIpPolicyPlan {
+                final_target: "DIRECT".to_owned(),
+                ip_rules: Vec::new(),
+                has_domain_or_l4_rules: false,
+            };
+        }
+        match self.effective_mode() {
+            RoutingMode::MeshOnly => BpfIpPolicyPlan {
+                final_target: "DIRECT".to_owned(),
+                ip_rules: Vec::new(),
+                has_domain_or_l4_rules: false,
+            },
+            RoutingMode::GlobalProxy => BpfIpPolicyPlan {
+                final_target: if compiled.bundle.default_group.is_empty() {
+                    "PROXY".to_owned()
+                } else {
+                    compiled.bundle.default_group.clone()
+                },
+                ip_rules: Vec::new(),
+                has_domain_or_l4_rules: false,
+            },
+            RoutingMode::SmartRule => BpfIpPolicyPlan {
+                final_target: compiled.bundle.effective_final_target().to_owned(),
+                ip_rules: compiled.rules.offload_ip_rules().to_vec(),
+                has_domain_or_l4_rules: compiled.rules.has_domain_or_l4_rules(),
             },
         }
     }
@@ -965,10 +1195,36 @@ impl PolicyRouter {
             return self.health.get(candidate).map(|h| h.alive).unwrap_or(true);
         }
         // Nested group is considered alive if at least one member is alive.
-        compiled.groups.get(candidate).is_some_and(|g| {
-            g.expanded_candidates
-                .iter()
-                .any(|sub| sub != candidate && self.is_candidate_alive(compiled, sub))
+        compiled.groups.contains_key(candidate) && {
+            let mut visited = HashSet::new();
+            self.group_alive(compiled, candidate, &mut visited)
+        }
+    }
+
+    /// Cycle-safe nested-group liveness (`visited` is shared across the whole traversal, so group
+    /// cycles such as A -> B -> A and diamond shapes terminate in O(groups)).
+
+    fn group_alive<'a>(
+        &self,
+        compiled: &'a CompiledPolicy,
+        group_name: &'a str,
+        visited: &mut HashSet<&'a str>,
+    ) -> bool {
+        if !visited.insert(group_name) {
+            return false;
+        }
+        let Some(group) = compiled.groups.get(group_name) else {
+            return false;
+        };
+        group.expanded_candidates.iter().any(|sub| {
+            let sub = sub.as_str();
+            if matches!(sub, "DIRECT" | "REJECT" | "MESH") {
+                return true;
+            }
+            if let Some(ep) = compiled.endpoints.get(sub) {
+                return ep.enabled && self.health.get(sub).map(|h| h.alive).unwrap_or(true);
+            }
+            self.group_alive(compiled, sub, visited)
         })
     }
 
@@ -993,15 +1249,38 @@ impl PolicyRouter {
         if let Some(h) = self.health.get(candidate) {
             return h.rtt_ms;
         }
-        if let Some(group) = compiled.groups.get(candidate) {
-            return group
-                .expanded_candidates
-                .iter()
-                .filter(|sub| sub.as_str() != candidate)
-                .filter_map(|sub| self.candidate_rtt(compiled, sub))
-                .min();
+        if compiled.groups.contains_key(candidate) {
+            let mut visited = HashSet::new();
+            return self.group_rtt(compiled, candidate, &mut visited);
         }
         None
+    }
+
+    /// Cycle-safe minimum RTT over a nested group (shared `visited` across the traversal).
+    fn group_rtt<'a>(
+        &self,
+        compiled: &'a CompiledPolicy,
+        group_name: &'a str,
+        visited: &mut HashSet<&'a str>,
+    ) -> Option<u32> {
+        if !visited.insert(group_name) {
+            return None;
+        }
+        let group = compiled.groups.get(group_name)?;
+        group
+            .expanded_candidates
+            .iter()
+            .filter_map(|sub| {
+                let sub = sub.as_str();
+                if let Some(h) = self.health.get(sub) {
+                    return h.rtt_ms;
+                }
+                if compiled.groups.contains_key(sub) {
+                    return self.group_rtt(compiled, sub, visited);
+                }
+                None
+            })
+            .min()
     }
 
     pub fn runtime_snapshot(&self, include_connections: bool) -> ProxyRuntimeSnapshot {
@@ -1139,8 +1418,25 @@ fn compile_policy_shared(
         );
     }
 
-    let rules =
-        CompiledRuleEngine::compile_with_shared_sets(&bundle.rules, compiled_rule_sets, bypass_ctx);
+    let (fakeip_v4, fakeip_v6) = bundle.configured_fakeip_ranges();
+    let mut effective_bypass = bypass_ctx.clone();
+    if effective_bypass.fakeip_v4.is_none() {
+        effective_bypass.fakeip_v4 = fakeip_v4;
+    }
+    if effective_bypass.fakeip_v6.is_none() {
+        effective_bypass.fakeip_v6 = fakeip_v6;
+    }
+    if effective_bypass.bypass_lan.is_none() {
+        effective_bypass.bypass_lan = Some(bundle.bypass_lan);
+    }
+
+    let rules = CompiledRuleEngine::compile_policy_rules(
+        &bundle.override_rules,
+        &bundle.rules,
+        &bundle.sub_rules,
+        compiled_rule_sets,
+        &effective_bypass,
+    );
 
     CompiledPolicy {
         revision_sha256,
@@ -1216,6 +1512,8 @@ mod tests {
             tags: vec![region.to_lowercase()],
             native_peer_ip: None,
             native_member_id: None,
+            source_network_id: None,
+            source_network_name: None,
             native_l3: None,
             external: None,
             weight: 1,
@@ -1312,13 +1610,12 @@ mod tests {
                 tolerance_ms: 0,
                 region_priority: vec![],
             }],
-            rules: vec![RuleSpec {
-                id: "catch-all".to_owned(),
-                name: "all".to_owned(),
-                enabled: true,
-                condition: RuleCondition::MatchAll,
-                target: "PROXY".to_owned(),
-            }],
+            rules: vec![RuleSpec::legacy(
+                "catch-all",
+                "all",
+                RuleCondition::MatchAll,
+                "PROXY",
+            )],
             ..Default::default()
         };
         router.apply_bundle(bundle, &HashMap::new());
@@ -1456,5 +1753,357 @@ mod tests {
             router.route_fast(&meta, None),
             FastPolicyDecision::Endpoint(_)
         ));
+    }
+
+    #[test]
+    fn ewma_ucb_prioritizes_degraded_and_stale_endpoints_for_probing() {
+        let router = PolicyRouter::new();
+        let bundle = ProxyPolicyBundle {
+            enabled: true,
+            mode: RoutingMode::GlobalProxy,
+            default_group: "PROXY".to_owned(),
+            endpoints: vec![
+                sample_ep("hk-1", "HK-1", OutboundKind::External, "HK"),
+                sample_ep("tw-1", "TW-1", OutboundKind::External, "TW"),
+                sample_ep("jp-1", "JP-1", OutboundKind::External, "JP"),
+            ],
+            groups: vec![PolicyGroupSpec {
+                name: "PROXY".to_owned(),
+                kind: PolicyGroupKind::Fallback,
+                candidates: vec!["hk-1".to_owned(), "tw-1".to_owned(), "jp-1".to_owned()],
+                filter: None,
+                default_target: None,
+                probe_url: crate::model::default_probe_url(),
+                probe_interval_secs: 300,
+                latency_threshold_ms: 200,
+                tolerance_ms: 0,
+                region_priority: vec!["HK".to_owned(), "TW".to_owned(), "JP".to_owned()],
+            }],
+            ..Default::default()
+        };
+        router.apply_bundle(bundle, &HashMap::new());
+
+        // Healthy low-latency JP node gets many samples; TW degrades >= 200ms; HK fails once.
+        for _ in 0..20 {
+            router.record_passive_outcome("jp-1", Some(40), true);
+        }
+        router.record_passive_outcome("tw-1", Some(220), true);
+        router.record_passive_outcome("hk-1", None, false);
+
+        let top = router.recommend_probe_endpoints(2, 300_000);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0], "hk-1", "failing node must be probed first");
+        assert_eq!(
+            top[1], "tw-1",
+            "degraded >=180ms node must be probed before healthy jp-1"
+        );
+
+        // Three consecutive passive failures mark HK dead -> immediate failover to healthy JP,
+        // and passive recovery immediately switches back to HK (zero hold time).
+        router.record_passive_outcome("hk-1", None, false);
+        router.record_passive_outcome("hk-1", None, false);
+        let meta = ConnectionMeta {
+            dst_ip: Some("142.250.190.78".parse().unwrap()),
+            ..Default::default()
+        };
+        match router.route(&meta, None) {
+            PolicyDecision::Endpoint { endpoint, .. } => assert_eq!(endpoint.id, "jp-1"),
+            other => panic!("expected failover to jp-1, got {other:?}"),
+        }
+        router.record_passive_outcome("hk-1", Some(35), true);
+        match router.route(&meta, None) {
+            PolicyDecision::Endpoint { endpoint, .. } => assert_eq!(endpoint.id, "hk-1"),
+            other => panic!("expected immediate switchback to hk-1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn override_rules_take_precedence_and_final_target_supports_gfwlist_vs_bypass_cn() {
+        let router = PolicyRouter::new();
+        let mut bundle = crate::model::preset_bypass_cn_bundle("PROXY");
+        bundle.enabled = true;
+        bundle.endpoints = vec![
+            sample_ep("hk-1", "HK-1", OutboundKind::VelaNative, "HK"),
+            sample_ep("us-1", "US-1", OutboundKind::External, "US"),
+        ];
+        bundle.groups = vec![
+            PolicyGroupSpec {
+                name: "PROXY".to_owned(),
+                kind: PolicyGroupKind::Select,
+                candidates: vec!["hk-1".to_owned()],
+                filter: None,
+                default_target: Some("hk-1".to_owned()),
+                probe_url: crate::model::default_probe_url(),
+                probe_interval_secs: 300,
+                latency_threshold_ms: 200,
+                tolerance_ms: 0,
+                region_priority: vec![],
+            },
+            PolicyGroupSpec {
+                name: "AI".to_owned(),
+                kind: PolicyGroupKind::Select,
+                candidates: vec!["us-1".to_owned()],
+                filter: None,
+                default_target: Some("us-1".to_owned()),
+                probe_url: crate::model::default_probe_url(),
+                probe_interval_secs: 300,
+                latency_threshold_ms: 200,
+                tolerance_ms: 0,
+                region_priority: vec![],
+            },
+        ];
+        bundle.override_rules = vec![RuleSpec::from_matcher(
+            "ov-cn-force-ai",
+            "Force special CN domain to AI",
+            crate::model::RuleMatch {
+                domain: vec!["special.baidu.com".to_owned()],
+                ..Default::default()
+            },
+            "AI",
+        )];
+
+        let mut sets = HashMap::new();
+        sets.insert(
+            "geosite-cn".to_owned(),
+            RuleSetData {
+                domain_suffixes: vec!["baidu.com".to_owned()],
+                ..Default::default()
+            },
+        );
+        sets.insert(
+            "geoip-cn".to_owned(),
+            RuleSetData {
+                ip_cidrs: vec!["110.242.0.0/16".parse().unwrap()],
+                ..Default::default()
+            },
+        );
+        sets.insert(
+            "geosite-geolocation-!cn".to_owned(),
+            RuleSetData {
+                domain_suffixes: vec!["google.com".to_owned()],
+                ..Default::default()
+            },
+        );
+
+        router.apply_bundle(bundle.clone(), &sets);
+
+        // 1. Override rule wins over geosite-cn DIRECT
+        let special_cn = ConnectionMeta {
+            domain: Some("special.baidu.com".to_owned()),
+            dst_ip: Some("110.242.68.66".parse().unwrap()),
+            ..Default::default()
+        };
+        match router.route(&special_cn, None) {
+            PolicyDecision::Endpoint { endpoint, .. } => assert_eq!(endpoint.id, "us-1"),
+            other => panic!("expected AI/us-1 override, got {other:?}"),
+        }
+
+        // 2. Normal CN domain goes DIRECT
+        let normal_cn = ConnectionMeta {
+            domain: Some("www.baidu.com".to_owned()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            router.route(&normal_cn, None),
+            PolicyDecision::Direct { .. }
+        ));
+
+        // 3. Unmatched overseas goes to BypassCn final_target = PROXY
+        let overseas = ConnectionMeta {
+            domain: Some("unknown.example.org".to_owned()),
+            dst_ip: Some("93.184.216.34".parse().unwrap()),
+            ..Default::default()
+        };
+        match router.route(&overseas, None) {
+            PolicyDecision::Endpoint { endpoint, .. } => assert_eq!(endpoint.id, "hk-1"),
+            other => panic!("expected PROXY/hk-1, got {other:?}"),
+        }
+
+        // 4. BPF offload plan captures geoip-cn -> DIRECT and final_target = PROXY
+        let bpf_plan = router.extract_bpf_ip_policy();
+        assert_eq!(bpf_plan.final_target, "PROXY");
+        assert!(bpf_plan.ip_rules.iter().any(|r| r.target == "DIRECT"));
+
+        // 5. Switch preset to GfwList: final_target becomes DIRECT, only !cn domains proxy!
+        crate::model::apply_proxy_preset(&mut bundle, crate::model::ProxyPresetMode::GfwList);
+        router.apply_bundle(bundle, &sets);
+        assert!(matches!(
+            router.route(&overseas, None),
+            PolicyDecision::Direct { .. }
+        ));
+        let google = ConnectionMeta {
+            domain: Some("www.google.com".to_owned()),
+            ..Default::default()
+        };
+        match router.route(&google, None) {
+            PolicyDecision::Endpoint { endpoint, .. } => assert_eq!(endpoint.id, "hk-1"),
+            other => panic!("expected PROXY/hk-1 for google.com in GfwList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_group_cycle_does_not_stack_overflow() {
+        let router = PolicyRouter::new();
+        let bundle = ProxyPolicyBundle {
+            enabled: true,
+            mode: RoutingMode::GlobalProxy,
+            default_group: "auto".to_owned(),
+            endpoints: vec![sample_ep("hk-1", "HK-1", OutboundKind::External, "HK")],
+            groups: vec![
+                PolicyGroupSpec {
+                    name: "auto".to_owned(),
+                    kind: PolicyGroupKind::UrlTest,
+                    candidates: vec!["proxy".to_owned(), "hk-1".to_owned()],
+                    filter: None,
+                    default_target: None,
+                    probe_url: crate::model::default_probe_url(),
+                    probe_interval_secs: 300,
+                    latency_threshold_ms: 200,
+                    tolerance_ms: 0,
+                    region_priority: vec![],
+                },
+                PolicyGroupSpec {
+                    name: "proxy".to_owned(),
+                    kind: PolicyGroupKind::Select,
+                    candidates: vec!["auto".to_owned(), "hk-1".to_owned()],
+                    filter: None,
+                    default_target: None,
+                    probe_url: crate::model::default_probe_url(),
+                    probe_interval_secs: 300,
+                    latency_threshold_ms: 200,
+                    tolerance_ms: 0,
+                    region_priority: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        router.apply_bundle(bundle, &HashMap::new());
+        router.update_endpoint_health("hk-1", true, Some(30));
+
+        let compiled = router.compiled.load();
+        assert!(router.is_candidate_alive(&compiled, "auto"));
+        assert_eq!(router.candidate_rtt(&compiled, "auto"), Some(30));
+        assert!(router.is_candidate_alive(&compiled, "proxy"));
+        assert_eq!(router.candidate_rtt(&compiled, "proxy"), Some(30));
+    }
+
+    #[test]
+    fn route_fast_defers_caching_domainless_tcp_when_sniffer_enabled() {
+        let router = PolicyRouter::new();
+        let bundle = ProxyPolicyBundle {
+            enabled: true,
+            sniffer_enabled: true,
+            mode: RoutingMode::SmartRule,
+            default_group: "PROXY".to_owned(),
+            endpoints: vec![sample_ep("hk-1", "HK-1", OutboundKind::External, "HK")],
+            groups: vec![PolicyGroupSpec {
+                name: "PROXY".to_owned(),
+                kind: PolicyGroupKind::Select,
+                candidates: vec!["hk-1".to_owned()],
+                filter: None,
+                default_target: None,
+                probe_url: crate::model::default_probe_url(),
+                probe_interval_secs: 300,
+                latency_threshold_ms: 200,
+                tolerance_ms: 0,
+                region_priority: vec![],
+            }],
+            rules: vec![RuleSpec::legacy(
+                "block-evil",
+                "evil",
+                RuleCondition::DomainSuffix {
+                    values: vec!["evil.example".to_owned()],
+                },
+                "REJECT",
+            )],
+            ..Default::default()
+        };
+        router.apply_bundle(bundle, &HashMap::new());
+
+        let flow = FlowKey {
+            proto: 6,
+            src_ip: "10.99.0.10".parse().unwrap(),
+            dst_ip: "93.184.216.34".parse().unwrap(),
+            src_port: 54321,
+            dst_port: 443,
+        };
+        // First packet is a bare TCP SYN with no domain yet.
+        let syn_meta = ConnectionMeta {
+            proto: 6,
+            src_ip: Some(flow.src_ip),
+            dst_ip: Some(flow.dst_ip),
+            src_port: flow.src_port,
+            dst_port: flow.dst_port,
+            domain: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            router.route_fast(&syn_meta, Some(flow)),
+            FastPolicyDecision::Direct | FastPolicyDecision::Endpoint(_)
+        ));
+        assert!(
+            router.lookup_flow(flow).is_none(),
+            "domain-less TCP SYN decision must not be cached while sniffer is enabled"
+        );
+
+        // Next packet carries sniffed SNI -> matches rule and gets cached.
+        let sni_meta = ConnectionMeta {
+            domain: Some("evil.example".to_owned()),
+            ..syn_meta
+        };
+        assert!(matches!(
+            router.route_fast(&sni_meta, Some(flow)),
+            FastPolicyDecision::Reject
+        ));
+        assert!(matches!(
+            router.lookup_flow(flow),
+            Some(FastPolicyDecision::Reject)
+        ));
+    }
+
+    #[test]
+    fn concurrent_health_update_and_bundle_swap_keep_new_bundle_winners() {
+        let router = Arc::new(PolicyRouter::new());
+        let mk_bundle = |group: &str, ep_id: &str| ProxyPolicyBundle {
+            enabled: true,
+            mode: RoutingMode::GlobalProxy,
+            default_group: group.to_owned(),
+            endpoints: vec![sample_ep(ep_id, ep_id, OutboundKind::External, "HK")],
+            groups: vec![PolicyGroupSpec {
+                name: group.to_owned(),
+                kind: PolicyGroupKind::Select,
+                candidates: vec![ep_id.to_owned()],
+                filter: None,
+                default_target: None,
+                probe_url: crate::model::default_probe_url(),
+                probe_interval_secs: 300,
+                latency_threshold_ms: 200,
+                tolerance_ms: 0,
+                region_priority: vec![],
+            }],
+            ..Default::default()
+        };
+        router.apply_bundle(mk_bundle("G1", "ep1"), &HashMap::new());
+        let r2 = Arc::clone(&router);
+        let h = std::thread::spawn(move || {
+            for i in 0..200 {
+                r2.update_endpoint_health("ep1", i % 2 == 0, Some(20 + (i % 50)));
+            }
+        });
+        for i in 0..100 {
+            router.apply_bundle(mk_bundle("G2", "ep2"), &HashMap::new());
+            if i == 99 {
+                break;
+            }
+        }
+        h.join().unwrap();
+        let meta = ConnectionMeta {
+            dst_ip: Some("1.1.1.1".parse().unwrap()),
+            ..Default::default()
+        };
+        match router.route_fast(&meta, None) {
+            FastPolicyDecision::Endpoint(ep) => assert_eq!(ep.id, "ep2"),
+            other => panic!("expected ep2 after bundle swap, got {other:?}"),
+        }
     }
 }

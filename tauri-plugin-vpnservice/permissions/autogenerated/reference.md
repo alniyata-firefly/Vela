@@ -45,6 +45,32 @@ Denies the consume_vpn_tile_action command without any pre-configured scope.
 <tr>
 <td>
 
+`vpnservice:allow-finalize-reconfigure-vpn`
+
+</td>
+<td>
+
+Enables the finalize_reconfigure_vpn command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`vpnservice:deny-finalize-reconfigure-vpn`
+
+</td>
+<td>
+
+Denies the finalize_reconfigure_vpn command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `vpnservice:allow-get-vpn-status`
 
 </td>
@@ -123,6 +149,32 @@ Denies the prepare_vpn command without any pre-configured scope.
 <tr>
 <td>
 
+`vpnservice:allow-reconfigure-vpn`
+
+</td>
+<td>
+
+Enables the reconfigure_vpn command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`vpnservice:deny-reconfigure-vpn`
+
+</td>
+<td>
+
+Denies the reconfigure_vpn command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `vpnservice:allow-registerListener`
 
 </td>
@@ -168,6 +220,32 @@ Enables the register_listener command without any pre-configured scope.
 <td>
 
 Denies the register_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`vpnservice:allow-rollback-reconfigure-vpn`
+
+</td>
+<td>
+
+Enables the rollback_reconfigure_vpn command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`vpnservice:deny-rollback-reconfigure-vpn`
+
+</td>
+<td>
+
+Denies the rollback_reconfigure_vpn command without any pre-configured scope.
 
 </td>
 </tr>

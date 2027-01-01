@@ -210,9 +210,10 @@ impl AuthzBackend for Backend {
 
     async fn get_group_permissions(
         &self,
-        _user: &Self::User,
+        user: &Self::User,
     ) -> Result<HashSet<Self::Permission>, Self::Error> {
         let permissions = entity::users::Entity::find()
+            .filter(entity::users::Column::Id.eq(user.id()))
             .column_as(entity::permissions::Column::Name, "name")
             .join(
                 JoinType::LeftJoin,
@@ -242,3 +243,74 @@ impl AuthzBackend for Backend {
 //
 // Note that we've supplied our concrete backend here.
 pub type AuthSession = axum_login::AuthSession<Backend>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_group_permissions_is_scoped_to_requested_user() {
+        let db = crate::db::Db::memory_db().await;
+        let admin_model = db.auto_create_user("perm-admin").await.unwrap();
+        let regular_model = db.auto_create_user("perm-regular").await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO permissions (name) VALUES ('perm:admin_only'), ('perm:regular_only')",
+        )
+        .execute(&db.inner())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO groups (name) VALUES ('perm_group_admin'), ('perm_group_regular')",
+        )
+        .execute(&db.inner())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO groups_permissions (group_id, permission_id) \
+             SELECT g.id, p.id FROM groups g, permissions p \
+             WHERE (g.name = 'perm_group_admin' AND p.name = 'perm:admin_only') \
+                OR (g.name = 'perm_group_regular' AND p.name = 'perm:regular_only')",
+        )
+        .execute(&db.inner())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO users_groups (user_id, group_id) \
+             SELECT ?, id FROM groups WHERE name = 'perm_group_admin'",
+        )
+        .bind(admin_model.id)
+        .execute(&db.inner())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO users_groups (user_id, group_id) \
+             SELECT ?, id FROM groups WHERE name = 'perm_group_regular'",
+        )
+        .bind(regular_model.id)
+        .execute(&db.inner())
+        .await
+        .unwrap();
+
+        let backend = Backend::new(db);
+        let admin_perms = backend
+            .get_group_permissions(&User {
+                db_user: admin_model,
+                tokens: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let regular_perms = backend
+            .get_group_permissions(&User {
+                db_user: regular_model,
+                tokens: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        assert!(admin_perms.contains(&Permission::from("perm:admin_only")));
+        assert!(!admin_perms.contains(&Permission::from("perm:regular_only")));
+        assert!(regular_perms.contains(&Permission::from("perm:regular_only")));
+        assert!(!regular_perms.contains(&Permission::from("perm:admin_only")));
+    }
+}

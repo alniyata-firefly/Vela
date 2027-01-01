@@ -449,6 +449,46 @@ message TriggerProxyProbeResponse {
   repeated ProxyEndpointRuntime endpoints = 1;
 }
 
+message SyncDeviceProxyStateRequest {
+  uint32 schema_version = 1;
+  uint64 sync_seq = 2;
+  string controller_revision_sha256 = 3;
+  bytes payload_json = 4;
+  bool check_only = 5;
+  repeated RuleSetBlobRef rule_sets = 6;
+}
+
+message SyncDeviceProxyStateResponse {
+  bool accepted = 1;
+  bool need_full_payload = 2;
+  uint64 accepted_sync_seq = 3;
+  string persisted_controller_revision_sha256 = 4;
+  string desired_effective_revision_sha256 = 5;
+  string applied_effective_revision_sha256 = 6;
+  string apply_state = 7; // "pending" | "applied" | "degraded" | "failed"
+  optional string last_apply_error = 8;
+  repeated string missing_ruleset_tags = 9;
+}
+
+message GetDeviceProxySyncStateRequest {}
+
+message GetDeviceProxySyncStateResponse {
+  uint64 state_generation = 1;
+  bytes snapshot_json = 2;
+}
+
+message SaveLocalProxyBaselineRequest {
+  bytes baseline_json = 1;
+}
+
+message SaveLocalProxyBaselineResponse {
+  bool ok = 1;
+  string desired_effective_revision_sha256 = 2;
+  string applied_effective_revision_sha256 = 3;
+  string apply_state = 4;
+  optional string last_apply_error = 5;
+}
+
 service ProxyPolicyRpc {
   rpc SyncProxyPolicy(SyncProxyPolicyRequest)
       returns (SyncProxyPolicyResponse) {}
@@ -458,4 +498,11 @@ service ProxyPolicyRpc {
       returns (SelectProxyGroupTargetResponse) {}
   rpc TriggerProxyProbe(TriggerProxyProbeRequest)
       returns (TriggerProxyProbeResponse) {}
+  // Append new methods: existing method indices are part of the wire protocol.
+  rpc SyncDeviceProxyState(SyncDeviceProxyStateRequest)
+      returns (SyncDeviceProxyStateResponse) {}
+  rpc GetDeviceProxySyncState(GetDeviceProxySyncStateRequest)
+      returns (GetDeviceProxySyncStateResponse) {}
+  rpc SaveLocalProxyBaseline(SaveLocalProxyBaselineRequest)
+      returns (SaveLocalProxyBaselineResponse) {}
 }

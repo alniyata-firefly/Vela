@@ -26,7 +26,10 @@ use crate::{
         api_input::NetworkConfigExt as _,
         toml::{ConfigLoader as _, ConfigSource, TomlConfig},
     },
-    instance::{CoreInstance, CoreInstanceHost, manager::InstanceFactory},
+    instance::{
+        CoreInstance, CoreInstanceHost,
+        manager::{InstanceFactory, InstanceOwner},
+    },
 };
 
 use super::{
@@ -189,6 +192,9 @@ where
         instance_id: uuid::Uuid,
         control: &ConfigFileControl,
     ) -> bool {
+        if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+            return false;
+        }
         if control.is_read_only() || !control.is_deletable() {
             return false;
         }
@@ -208,6 +214,9 @@ where
         control: &ConfigFileControl,
         require_deletable: bool,
     ) -> anyhow::Result<()> {
+        if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+            anyhow::bail!("cannot overwrite device proxy instance {instance_id} via mesh API");
+        }
         if control.is_read_only() {
             anyhow::bail!("instance {instance_id} is read-only, cannot be overwritten");
         }
@@ -368,6 +377,9 @@ where
         let instance_id = requested_id.unwrap_or_else(|| config.get_id());
         config.set_id(instance_id);
         let _mutation = self.mutation_lock.lock().await;
+        if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+            anyhow::bail!("cannot modify device proxy instance {instance_id} via mesh API");
+        }
         let live = self.instances.config(instance_id);
         let control = self
             .persisted_config_control(instance_id)
@@ -437,6 +449,9 @@ where
     /// 仅停止实例并保留控制信息，使远程客户端无需 GUI 缓存即可读取并重新启动已停止的单文件实例。
     pub async fn stop_network_instance(&self, instance_id: uuid::Uuid) -> anyhow::Result<()> {
         let _mutation = self.mutation_lock.lock().await;
+        if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+            anyhow::bail!("cannot stop device proxy instance {instance_id} via mesh API");
+        }
         if self.instances.instance(instance_id).is_none()
             && self.instances.is_explicitly_stopped(instance_id)
         {
@@ -486,6 +501,9 @@ where
             config.set_id(instance_id);
         }
         let _mutation = self.mutation_lock.lock().await;
+        if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+            anyhow::bail!("cannot overwrite device proxy instance {instance_id} via mesh API");
+        }
         let remote_managed = self.hooks.manages_remote_config_instances();
         let restore_explicit_stop = self.instances.is_explicitly_stopped(instance_id)
             && self.instances.instance(instance_id).is_none();
@@ -666,7 +684,10 @@ where
     ) -> anyhow::Result<InstanceMutationResult> {
         let before = self.instances.instance_ids();
         if !self.hooks.manages_remote_config_instances() {
-            for instance_id in before.iter().filter(|id| !retained.contains(id)) {
+            for instance_id in before.iter().filter(|id| {
+                !retained.contains(id)
+                    && self.instances.instance_owner(**id) != Some(InstanceOwner::DeviceProxy)
+            }) {
                 if let Some(control) = self.instances.config_control(*instance_id) {
                     self.instances.retain_config_control(*instance_id, control);
                 }
@@ -688,6 +709,10 @@ where
         let mut removed = Vec::new();
         for instance in self.instances.instances() {
             let instance_id = instance.instance_id();
+            if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+                retained.insert(instance_id);
+                continue;
+            }
             if retained.contains(&instance_id) {
                 continue;
             }
@@ -720,6 +745,11 @@ where
         let mut removed = Vec::new();
         let mut files = Vec::new();
         for instance_id in requested.iter().copied() {
+            if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+                anyhow::bail!(
+                    "instance {instance_id} is owned by device proxy and cannot be deleted via mesh API"
+                );
+            }
             let Some(control) = self
                 .instances
                 .config_control(instance_id)
@@ -782,6 +812,9 @@ where
     ) -> anyhow::Result<uuid::Uuid> {
         let _mutation = self.mutation_lock.lock().await;
         let instance_id = config.get_id();
+        if self.instances.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+            anyhow::bail!("cannot overwrite device proxy instance {instance_id} via mesh API");
+        }
         if self.instances.instance(instance_id).is_some() {
             anyhow::bail!("instance {instance_id} already exists");
         }

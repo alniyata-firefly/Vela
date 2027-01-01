@@ -29,11 +29,11 @@ use vela::proto::api::instance::{
     VpnPortalRpcClientFactory, instance_identifier,
 };
 use vela::proto::api::manage::{
-    CollectNetworkInfoResponse, GetNetworkInterfacesResponse, ProxyEndpointRuntime, ProxyPolicyRpc,
-    ProxyPolicyRpcClientFactory, QueryProxyRuntimeRequest, QueryProxyRuntimeResponse,
-    SelectProxyGroupTargetRequest, SelectProxyGroupTargetResponse, SyncProxyPolicyRequest,
-    SyncProxyPolicyResponse, TriggerProxyProbeRequest, ValidateConfigResponse,
-    VpnPortalClientConfig,
+    CollectNetworkInfoResponse, GetDeviceProxySyncStateRequest, GetNetworkInterfacesResponse,
+    ProxyEndpointRuntime, ProxyPolicyRpc, ProxyPolicyRpcClientFactory, QueryProxyRuntimeRequest,
+    QueryProxyRuntimeResponse, SaveLocalProxyBaselineRequest, SelectProxyGroupTargetRequest,
+    SelectProxyGroupTargetResponse, SyncProxyPolicyRequest, SyncProxyPolicyResponse,
+    TriggerProxyProbeRequest, ValidateConfigResponse, VpnPortalClientConfig,
 };
 use vela::proto::rpc_types::controller::BaseController;
 use vela::web_client::{self, WebClient};
@@ -52,7 +52,6 @@ use vela_core::management::application_client::{ManagementStatus, OperationOutco
 use vela_core::management::remote_client::{
     GetNetworkMetasResponse, ListNetworkInstanceIdsJsonResp, RemoteClientError, RemoteClientManager,
 };
-use vela_core::process_runtime::CoreProcessRuntime;
 use vela_core::{
     connectivity::protocol::raw::TunnelDialer as _, socket::SocketListener, tunnel::Tunnel,
 };
@@ -90,6 +89,37 @@ static RPC_SERVER: once_cell::sync::Lazy<Mutex<Option<RpcServer>>> =
 static WEB_CLIENT: once_cell::sync::Lazy<RwLock<Option<WebClient>>> =
     once_cell::sync::Lazy::new(|| RwLock::new(None));
 
+static CURRENT_CONTROLLER_URL: once_cell::sync::Lazy<RwLock<Option<String>>> =
+    once_cell::sync::Lazy::new(|| RwLock::new(None));
+
+static DEVICE_PROXY_STATE_LISTENER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn ensure_device_proxy_state_listener(app: AppHandle) {
+    if DEVICE_PROXY_STATE_LISTENER_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let mut rx = vela::subscribe_device_proxy_state_changes();
+    tauri::async_runtime::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let rev = *rx.borrow_and_update();
+            let _ = app.emit("managed_proxy_state_changed", rev);
+        }
+    });
+}
+
+fn read_persisted_proxy_controller_scope(state_dir: &std::path::Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ScopeHeader {
+        #[serde(default)]
+        controller_scope: Option<String>,
+    }
+    let raw = std::fs::read(state_dir.join("device_proxy_state.json")).ok()?;
+    serde_json::from_slice::<ScopeHeader>(&raw)
+        .ok()
+        .and_then(|header| header.controller_scope)
+}
+
 #[cfg(target_os = "android")]
 static LOCAL_CLIENT_LIFECYCLE: local_client_lifecycle::LocalClientLifecycle =
     local_client_lifecycle::LocalClientLifecycle::new();
@@ -111,17 +141,25 @@ async fn stop_current_android_networks() -> Result<(), String> {
             ANDROID_TUN_LEASES.cancel_matching(lease.instance_id, &lease.request_id);
             detach_android_tun_locked(&lease).await?;
         }
-        // 仅关闭系统网卡仍会残留节点会话与转发任务；此处停止全部本地数据面实例，保留 GUI 配置与独立管理连接。
+        // 仅关闭系统网卡仍会残留节点会话与转发任务；此处停止全部本地数据面实例（含专属代理实例），保留 GUI 配置与独立管理连接。
         manager
-            .retain_network_instances(&[])
+            .shutdown_all_instances()
+            .await
+            .map_err(|error| error.to_string())?;
+        vela::suspend_global_device_proxy_mobile_runtime()
             .await
             .map_err(|error| error.to_string())?;
         if !manager.instance_ids().is_empty() {
             return Err("local VPN instances are still stopping".to_owned());
         }
-    } else if let Some(lease) = ANDROID_TUN_LEASES.current() {
-        ANDROID_TUN_LEASES.cancel_matching(lease.instance_id, &lease.request_id);
-        detach_android_tun_locked(&lease).await?;
+    } else {
+        if let Some(lease) = ANDROID_TUN_LEASES.current() {
+            ANDROID_TUN_LEASES.cancel_matching(lease.instance_id, &lease.request_id);
+            detach_android_tun_locked(&lease).await?;
+        }
+        vela::suspend_global_device_proxy_mobile_runtime()
+            .await
+            .map_err(|error| error.to_string())?;
     }
     if ANDROID_TUN_LEASES.current().is_some() {
         return Err("Android VPN TUN cleanup is incomplete".to_owned());
@@ -164,7 +202,10 @@ async fn set_managed_mesh_paused(paused: bool) -> Result<(), String> {
 async fn resume_local_client() -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        LOCAL_CLIENT_LIFECYCLE.resume().await
+        LOCAL_CLIENT_LIFECYCLE.resume().await?;
+        vela::resume_global_device_proxy_mobile_runtime()
+            .await
+            .map_err(|error| error.to_string())
     }
     #[cfg(not(target_os = "android"))]
     Err("local client suspension is only supported on Android".to_owned())
@@ -297,9 +338,10 @@ async fn stop_local_instances() -> anyhow::Result<()> {
     let manager = INSTANCE_MANAGER.write().await.take();
     drop(RPC_SERVER.lock().await.take());
     drop(WEB_CLIENT.write().await.take());
+    *CURRENT_CONTROLLER_URL.write().await = None;
     if let Some(manager) = manager {
         let _mutation = manager.mutation_lock().lock_owned().await;
-        let stopped = manager.retain_network_instances(&[]).await;
+        let stopped = manager.shutdown_all_instances().await;
         manager.wait().await;
         stopped?;
     }
@@ -337,6 +379,23 @@ macro_rules! get_client_manager {
         RwLockReadGuard::try_map(guard, |cm| cm.as_ref())
             .map_err(|_| "RPC connection not initialized".to_string())
     }};
+}
+
+fn collect_enabled_tun_ids(instance_manager: &NativeInstanceManager) -> Result<Vec<Uuid>, String> {
+    let mut ids: Vec<Uuid> = {
+        let client_manager = get_client_manager!()?;
+        client_manager
+            .get_enabled_instances_with_tun_ids()
+            .collect()
+    };
+    if !ids.contains(&vela::LOCAL_PROXY_INSTANCE_ID)
+        && instance_manager
+            .instance(vela::LOCAL_PROXY_INSTANCE_ID)
+            .is_some_and(|inst| inst.state() == vela_core::instance::CoreInstanceState::Running)
+    {
+        ids.push(vela::LOCAL_PROXY_INSTANCE_ID);
+    }
+    Ok(ids)
 }
 
 #[tauri::command]
@@ -461,6 +520,113 @@ async fn get_vpn_portal_info(instance_id: String) -> Result<Option<VpnPortalInfo
         .await
         .map_err(|e| e.to_string())?;
     Ok(response.vpn_portal_info)
+}
+
+#[derive(serde::Serialize)]
+struct DeviceProxySyncStateJson {
+    state_generation: u64,
+    snapshot: serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+struct SaveLocalProxyBaselineJson {
+    ok: bool,
+    desired_effective_revision_sha256: String,
+    applied_effective_revision_sha256: String,
+    apply_state: String,
+    last_apply_error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct RealityKeypairJson {
+    private_key: String,
+    public_key: String,
+    short_id: String,
+}
+
+#[tauri::command]
+async fn get_device_proxy_sync_state() -> Result<DeviceProxySyncStateJson, String> {
+    let client = {
+        let client_manager = get_client_manager!()?;
+        client_manager
+            .rpc_manager
+            .rpc_client()
+            .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string())
+    };
+    let resp = client
+        .get_device_proxy_sync_state(BaseController::default(), GetDeviceProxySyncStateRequest {})
+        .await
+        .map_err(|e| e.to_string())?;
+    let snapshot: serde_json::Value = serde_json::from_slice(&resp.snapshot_json)
+        .map_err(|e| format!("failed to parse device proxy snapshot JSON: {e}"))?;
+    Ok(DeviceProxySyncStateJson {
+        state_generation: resp.state_generation,
+        snapshot,
+    })
+}
+
+#[tauri::command]
+async fn save_local_proxy_baseline(
+    baseline: serde_json::Value,
+) -> Result<SaveLocalProxyBaselineJson, String> {
+    use vela::proto::rpc_types::controller::Controller as _;
+
+    let baseline_json = serde_json::to_vec(&baseline)
+        .map_err(|e| format!("failed to serialize local proxy baseline: {e}"))?;
+    let client = {
+        let client_manager = get_client_manager!()?;
+        client_manager
+            .rpc_manager
+            .rpc_client()
+            .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, "".to_string())
+    };
+    let mut ctrl = BaseController::default();
+    ctrl.set_timeout_ms(25_000);
+    let resp = client
+        .save_local_proxy_baseline(ctrl, SaveLocalProxyBaselineRequest { baseline_json })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(SaveLocalProxyBaselineJson {
+        ok: resp.ok,
+        desired_effective_revision_sha256: resp.desired_effective_revision_sha256,
+        applied_effective_revision_sha256: resp.applied_effective_revision_sha256,
+        apply_state: resp.apply_state,
+        last_apply_error: resp.last_apply_error,
+    })
+}
+
+#[tauri::command]
+async fn notify_android_vpn_proxy_applied(
+    effective_revision_sha256: String,
+    error: Option<String>,
+) -> Result<(), String> {
+    if INSTANCE_MANAGER.read().await.is_none() || vela::global_device_proxy_manager().is_none() {
+        return Ok(());
+    }
+    vela::notify_android_vpn_proxy_applied(effective_revision_sha256, error)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn purge_mesh_network_proxy_cache(network_id: String) -> Result<(), String> {
+    if INSTANCE_MANAGER.read().await.is_none() {
+        return Ok(());
+    }
+    vela::purge_mesh_network_proxy_cache(network_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn generate_reality_keypair() -> Result<RealityKeypairJson, String> {
+    let (private_key, public_key, short_id) = vela::generate_reality_keypair()
+        .ok_or_else(|| "REALITY keypair generation is not enabled in this build".to_owned())?;
+    Ok(RealityKeypairJson {
+        private_key,
+        public_key,
+        short_id,
+    })
 }
 
 #[tauri::command]
@@ -736,8 +902,93 @@ static NATIVE_TUN_STOP_LISTENER: Mutex<NativeTunStopListener> =
     });
 
 #[cfg(target_os = "android")]
+struct NativeNetworkListener {
+    ready: bool,
+    registering: Option<tokio::task::JoinHandle<Result<(), String>>>,
+}
+
+#[cfg(target_os = "android")]
+static NATIVE_NETWORK_LISTENER: Mutex<NativeNetworkListener> =
+    Mutex::const_new(NativeNetworkListener {
+        ready: false,
+        registering: None,
+    });
+
+#[cfg(target_os = "android")]
+pub(crate) async fn register_native_network_listener(app: &AppHandle) -> Result<(), String> {
+    use tauri_plugin_vpnservice::VpnserviceExt;
+
+    let mut listener = NATIVE_NETWORK_LISTENER.lock().await;
+    if listener.ready {
+        return Ok(());
+    }
+    if listener.registering.is_none() {
+        let app = app.clone();
+        listener.registering = Some(tokio::task::spawn_blocking(move || {
+            app.vpnservice()
+                .register_network_listener(|event| {
+                    let flush_caches = event.network_changed.unwrap_or(true);
+                    let physical_mtu = event.mtu.filter(|&m| m >= 1280);
+                    let dns_servers = event
+                        .dns_servers
+                        .map(|servers| {
+                            servers
+                                .into_iter()
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|servers| !servers.is_empty());
+                    let physical_networks = event.physical_networks.map(|nets| {
+                        nets.into_iter()
+                            .map(|item| AndroidPhysicalNetworkPayload {
+                                network_handle: item.network_handle,
+                                interface_name: item.interface_name,
+                                is_wifi: item.is_wifi,
+                                is_cellular: item.is_cellular,
+                                is_primary: item.is_primary,
+                            })
+                            .collect()
+                    });
+                    // Do not block Android's ConnectivityManager/binder thread while flushing caches.
+                    tauri::async_runtime::spawn(async move {
+                        apply_network_changed(
+                            flush_caches,
+                            physical_mtu,
+                            dns_servers,
+                            physical_networks,
+                        );
+                    });
+                })
+                .map_err(|_| "native VPN network listener registration failed".to_owned())
+        }));
+    }
+    let registration = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        listener
+            .registering
+            .as_mut()
+            .expect("registration is initialized"),
+    )
+    .await;
+    match registration {
+        Ok(result) => {
+            listener.registering.take();
+            result.map_err(|_| "native VPN network listener task failed")??;
+            listener.ready = true;
+            Ok(())
+        }
+        Err(_) => Err("native VPN network listener is still registering".to_owned()),
+    }
+}
+
+#[cfg(target_os = "android")]
 async fn ensure_native_tun_stop_listener(app: &AppHandle) -> Result<(), String> {
     use tauri_plugin_vpnservice::VpnserviceExt;
+
+    if let Err(error) = register_native_network_listener(app).await {
+        eprintln!("Native VPN network listener registration warning: {error}");
+    }
 
     let mut listener = NATIVE_TUN_STOP_LISTENER.lock().await;
     if listener.ready {
@@ -749,20 +1000,37 @@ async fn ensure_native_tun_stop_listener(app: &AppHandle) -> Result<(), String> 
             app.vpnservice()
                 .register_native_stop_listener(|status| {
                     let system_revoked = status.stop_reason.as_deref() == Some("system_revoked");
-                    let Some(instance_id) =
-                        status.instance_id.and_then(|id| id.parse::<Uuid>().ok())
-                    else {
+                    let instance_id = status
+                        .instance_id
+                        .as_deref()
+                        .and_then(|id| id.parse::<Uuid>().ok());
+                    let request_id = status.request_id.as_deref();
+                    let pending_request_id = status.pending_request_id.as_deref();
+
+                    let matched_lease = match (instance_id, request_id) {
+                        (Some(inst_id), Some(req_id)) => {
+                            ANDROID_TUN_LEASES.cancel_matching(inst_id, req_id)
+                        }
+                        _ => None,
+                    }
+                    .or_else(|| {
+                        if system_revoked {
+                            pending_request_id
+                                .and_then(|req| ANDROID_TUN_LEASES.cancel_matching_request_id(req))
+                                .or_else(|| ANDROID_TUN_LEASES.cancel_current())
+                        } else {
+                            None
+                        }
+                    });
+
+                    if !system_revoked && matched_lease.is_none() {
                         return;
-                    };
-                    let Some(request_id) = status.request_id else {
-                        return;
-                    };
-                    let Some(lease) = ANDROID_TUN_LEASES.cancel_matching(instance_id, &request_id)
-                    else {
-                        return;
-                    };
+                    }
                     let pause_for_revocation =
                         system_revoked && LOCAL_CLIENT_LIFECYCLE.pause_for_native_stop();
+                    if !pause_for_revocation && matched_lease.is_none() {
+                        return;
+                    }
                     // 同步取消租约后立即释放 Android 主线程；即使 WebView 未收到 JS 事件也能完成清理。
                     tauri::async_runtime::spawn(async move {
                         let result = if pause_for_revocation {
@@ -772,8 +1040,10 @@ async fn ensure_native_tun_stop_listener(app: &AppHandle) -> Result<(), String> 
                                     stop_current_android_networks(),
                                 )
                                 .await
-                        } else {
+                        } else if let Some(lease) = matched_lease {
                             cleanup_android_tun(lease).await
+                        } else {
+                            Ok(())
                         };
                         if let Err(error) = result {
                             eprintln!("Native VPN TUN cleanup failed: {error}");
@@ -890,18 +1160,21 @@ async fn set_tun_fd(
         return Err("local client is paused".to_owned());
     }
     let target = {
-        let client_manager = get_client_manager!()?;
-        let mut enabled = client_manager.get_enabled_instances_with_tun_ids();
+        let enabled = collect_enabled_tun_ids(&instance_manager)?;
         match instance_id {
             Some(value) => {
                 let requested = value
                     .parse::<Uuid>()
                     .map_err(|_| "invalid TUN instance id")?;
                 enabled
+                    .into_iter()
                     .find(|id| *id == requested)
                     .ok_or("requested TUN instance is not enabled")?
             }
-            None => enabled.next().ok_or("no enabled TUN instance")?,
+            None => enabled
+                .into_iter()
+                .next()
+                .ok_or("no enabled TUN instance")?,
         }
     };
     #[cfg(target_os = "android")]
@@ -935,7 +1208,9 @@ async fn set_tun_fd(
             let snapshot = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 tokio::task::spawn_blocking(move || {
-                    handle.vpnservice().get_vpn_status(tauri_plugin_vpnservice::VoidRequest {})
+                    handle
+                        .vpnservice()
+                        .get_vpn_status(tauri_plugin_vpnservice::VoidRequest {})
                 }),
             )
             .await
@@ -946,15 +1221,20 @@ async fn set_tun_fd(
                 || snapshot.established != Some(true)
                 || snapshot.state.as_deref() != Some("established")
                 || snapshot.request_id.as_deref() != Some(lease.request_id.as_str())
-                || snapshot.instance_id.as_deref().and_then(|id| id.parse::<Uuid>().ok()) != Some(target)
+                || snapshot
+                    .instance_id
+                    .as_deref()
+                    .and_then(|id| id.parse::<Uuid>().ok())
+                    != Some(target)
                 || snapshot.fd != Some(fd)
                 || lease.is_cancelled()
                 || LOCAL_CLIENT_LIFECYCLE.is_paused()
             {
                 return Err("TUN request is no longer current".to_owned());
             }
-            if !instance_manager.instance(target)
-                .is_some_and(|current| Arc::ptr_eq(&instance, &current) && lease.matches_instance(&current)) {
+            if !instance_manager.instance(target).is_some_and(|current| {
+                Arc::ptr_eq(&instance, &current) && lease.matches_instance(&current)
+            }) {
                 return Err("TUN Core instance was replaced".to_owned());
             }
             tokio::select! {
@@ -964,7 +1244,7 @@ async fn set_tun_fd(
                     std::time::Duration::from_secs(5),
                     async {
                         use std::os::fd::AsRawFd;
-                        let ids = { get_client_manager!()?.get_enabled_instances_with_tun_ids().collect::<Vec<_>>() };
+                        let ids = collect_enabled_tun_ids(&instance_manager)?;
                         // 在发起成员挂载操作前先绑定全部目标实例，确保取消时可清理已完成与进行中的成员。
                         for id in &ids {
                             if let Some(member) = instance_manager.instance(*id) {
@@ -990,7 +1270,8 @@ async fn set_tun_fd(
                     .map_err(|_| "Core TUN installation timed out")?
                     .map_err(|_| "Core TUN installation failed".to_owned()),
             }
-        }.await;
+        }
+        .await;
         if result.is_err()
             || lease.is_cancelled()
             || LOCAL_CLIENT_LIFECYCLE.is_paused()
@@ -1016,12 +1297,314 @@ async fn set_tun_fd(
 }
 
 #[tauri::command]
+async fn reconfigure_tun_fd(
+    app: AppHandle,
+    fd: i32,
+    instance_id: String,
+    request_id: String,
+    instance_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, fd, instance_id, request_id, instance_ids);
+        Err("reconfigure_tun_fd is only supported on Android".to_owned())
+    }
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use tauri_plugin_vpnservice::VpnserviceExt;
+
+        if fd <= 0 {
+            return Err("invalid TUN file descriptor".to_owned());
+        }
+        if instance_id.trim().is_empty() || request_id.trim().is_empty() {
+            return Err("Android TUN reconfiguration requires instance and request ids".to_owned());
+        }
+        ensure_native_tun_stop_listener(&app).await?;
+        let Some(instance_manager) = INSTANCE_MANAGER.read().await.clone() else {
+            return Err("reconfigure_tun_fd is not supported in remote mode".to_owned());
+        };
+        let _mutation = instance_manager.mutation_lock().lock_owned().await;
+        if LOCAL_CLIENT_LIFECYCLE.is_paused() {
+            return Err("local client is paused".to_owned());
+        }
+
+        let target = instance_id
+            .parse::<Uuid>()
+            .map_err(|_| "invalid TUN instance id")?;
+        let enabled_ids = collect_enabled_tun_ids(&instance_manager)?;
+        if !enabled_ids.contains(&target) {
+            return Err("requested TUN instance is not enabled".to_owned());
+        }
+        let ids = match instance_ids {
+            Some(explicit) if !explicit.is_empty() => {
+                let mut filtered = Vec::with_capacity(explicit.len() + 1);
+                for raw in explicit {
+                    if let Ok(parsed) = raw.trim().parse::<Uuid>() {
+                        if enabled_ids.contains(&parsed) && !filtered.contains(&parsed) {
+                            filtered.push(parsed);
+                        }
+                    }
+                }
+                if !filtered.contains(&target) {
+                    filtered.insert(0, target);
+                }
+                filtered
+            }
+            _ => enabled_ids,
+        };
+        let instance = instance_manager
+            .instance(target)
+            .ok_or("requested TUN instance is no longer available")?;
+
+        let existing_lease = ANDROID_TUN_LEASES.current();
+        if existing_lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_cancelled())
+        {
+            return Err("TUN request was canceled".to_owned());
+        }
+
+        // Duplicate the incoming fd BEFORE verifying pending_fd / pending_request_id against Android.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 1) };
+        if duplicate < 0 {
+            return Err("TUN descriptor is no longer available".to_owned());
+        }
+        let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) };
+
+        let handle = app.clone();
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                handle
+                    .vpnservice()
+                    .get_vpn_status(tauri_plugin_vpnservice::VoidRequest {})
+            }),
+        )
+        .await
+        .map_err(|_| "VPN status query timed out")?
+        .map_err(|_| "VPN status query task failed")?
+        .map_err(|_| "VPN status is unavailable")?;
+
+        if !snapshot.running
+            || snapshot.state.as_deref() != Some("established")
+            || snapshot.pending_fd != Some(fd)
+            || snapshot.pending_request_id.as_deref() != Some(request_id.as_str())
+            || existing_lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_cancelled())
+            || LOCAL_CLIENT_LIFECYCLE.is_paused()
+        {
+            return Err("TUN request is no longer current".to_owned());
+        }
+        if !instance_manager
+            .instance(target)
+            .is_some_and(|current| Arc::ptr_eq(&instance, &current))
+        {
+            return Err("TUN Core instance was replaced".to_owned());
+        }
+
+        // Bind all candidate members onto existing_lease BEFORE calling reconfigure_mobile_tun_fd
+        // so that any concurrent cancellation/cleanup detaches newly attached members as well.
+        // If reconfigure fails before replace_in_place commits, detach only newly attempted
+        // members (preserving previous_members for rollback) and restore existing_lease members.
+        let previous_members: Vec<Arc<NativeCoreInstance>> = existing_lease
+            .as_ref()
+            .map(|lease| {
+                let mut prev = lease.bound_members::<NativeCoreInstance>();
+                if prev.is_empty() {
+                    prev.extend(lease.bound_instance::<NativeCoreInstance>());
+                }
+                prev
+            })
+            .unwrap_or_default();
+        let candidate_members: Vec<Arc<NativeCoreInstance>> = ids
+            .iter()
+            .filter_map(|id| instance_manager.instance(*id))
+            .collect();
+        if let Some(lease) = existing_lease.as_ref() {
+            for member in &candidate_members {
+                lease.bind_member(member);
+            }
+        }
+
+        // In-place descriptor swap: NEVER call detach_android_tun_locked on the previous lease;
+        // retain existing ANDROID_TUN_LEASES members intact if installation fails so caller can retry/rollback.
+        let attach_outcome: Result<MobileTunConfig, String> = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(lease) = existing_lease.as_ref() {
+                    lease.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Err("TUN request was canceled".to_owned()),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                vela::instance::factory::reconfigure_mobile_tun_fd(
+                    instance_manager.as_ref(),
+                    owned_fd.as_raw_fd(),
+                    Some(&ids),
+                ),
+            ) => match result {
+                Err(_) => Err("Core TUN installation timed out".to_owned()),
+                Ok(Err(error)) => {
+                    eprintln!("reconfigure_tun_fd attach_mobile_tun_fd failed: {error:#}");
+                    Err("Core TUN installation failed".to_owned())
+                }
+                Ok(Ok(attached)) => Ok(attached),
+            },
+        };
+
+        let attached = match attach_outcome {
+            Ok(attached) => attached,
+            Err(err) => {
+                detach_uncommitted_android_tun_members(
+                    &candidate_members,
+                    &previous_members,
+                    existing_lease.as_ref(),
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        if !attached.instance_ids.contains(&target) {
+            detach_uncommitted_android_tun_members(
+                &candidate_members,
+                &previous_members,
+                existing_lease.as_ref(),
+            )
+            .await;
+            return Err("requested network conflicts with the shared TUN configuration".to_owned());
+        }
+        if LOCAL_CLIENT_LIFECYCLE.is_paused()
+            || !instance_manager
+                .instance(target)
+                .is_some_and(|current| Arc::ptr_eq(&instance, &current))
+        {
+            detach_uncommitted_android_tun_members(
+                &candidate_members,
+                &previous_members,
+                existing_lease.as_ref(),
+            )
+            .await;
+            return Err("TUN request was canceled".to_owned());
+        }
+
+        let attached_members: Vec<Arc<NativeCoreInstance>> = attached
+            .instance_ids
+            .iter()
+            .filter_map(|id| instance_manager.instance(*id))
+            .collect();
+        if let Some(lease) = existing_lease.as_ref() {
+            let mut keep = previous_members.clone();
+            for member in &attached_members {
+                if !keep.iter().any(|k| Arc::ptr_eq(k, member)) {
+                    keep.push(member.clone());
+                }
+            }
+            lease.retain_members(&keep);
+        }
+        if ANDROID_TUN_LEASES
+            .replace_in_place(
+                existing_lease.as_ref(),
+                target,
+                request_id,
+                &instance,
+                &attached_members,
+            )
+            .is_err()
+        {
+            detach_uncommitted_android_tun_members(
+                &candidate_members,
+                &previous_members,
+                existing_lease.as_ref(),
+            )
+            .await;
+            return Err("TUN request was canceled".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn detach_uncommitted_android_tun_members(
+    candidate_members: &[Arc<NativeCoreInstance>],
+    previous_members: &[Arc<NativeCoreInstance>],
+    existing_lease: Option<&Arc<android_tun_lease::AndroidTunLease>>,
+) {
+    for member in candidate_members {
+        let was_previous = previous_members
+            .iter()
+            .any(|prev| Arc::ptr_eq(prev, member));
+        if !was_previous {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                vela::instance::factory::detach_native_tun_fd_confirmed(member),
+            )
+            .await;
+        }
+    }
+    if let Some(lease) = existing_lease
+        && !lease.is_cancelled()
+    {
+        lease.retain_members(previous_members);
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidPhysicalNetworkPayload {
+    network_handle: String,
+    #[serde(default)]
+    interface_name: String,
+    #[serde(default)]
+    is_wifi: bool,
+    #[serde(default)]
+    is_cellular: bool,
+    #[serde(default)]
+    is_primary: bool,
+}
+
+fn apply_network_changed(
+    flush_caches: bool,
+    physical_mtu: Option<u32>,
+    dns_servers: Option<Vec<String>>,
+    physical_networks: Option<Vec<AndroidPhysicalNetworkPayload>>,
+) {
+    if let Some(networks) = physical_networks {
+        let parsed = networks
+            .into_iter()
+            .filter_map(|item| {
+                let handle = item.network_handle.trim().parse::<u64>().ok()?;
+                Some(vela::AndroidPhysicalNetwork {
+                    network_handle: handle,
+                    interface_name: item.interface_name,
+                    is_wifi: item.is_wifi,
+                    is_cellular: item.is_cellular,
+                    is_primary: item.is_primary,
+                })
+            })
+            .collect();
+        vela::set_android_physical_networks(parsed);
+    }
+    vela::on_network_changed(flush_caches, physical_mtu, dns_servers);
+}
+
+#[tauri::command]
 fn on_network_changed(
     flush_caches: Option<bool>,
     physical_mtu: Option<u32>,
     dns_servers: Option<Vec<String>>,
+    physical_networks: Option<Vec<AndroidPhysicalNetworkPayload>>,
 ) {
-    vela::on_network_changed(flush_caches.unwrap_or(true), physical_mtu, dns_servers);
+    apply_network_changed(
+        flush_caches.unwrap_or(true),
+        physical_mtu,
+        dns_servers,
+        physical_networks,
+    );
 }
 
 #[tauri::command]
@@ -1244,11 +1827,22 @@ async fn get_config(app: AppHandle, instance_id: String) -> Result<NetworkConfig
     let instance_id = instance_id
         .parse()
         .map_err(|e: uuid::Error| e.to_string())?;
-    let cfg = get_client_manager!()?
+    let res = get_client_manager!()?
         .handle_get_network_config(manager::GuiHost(app), instance_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(cfg)
+        .await;
+    match res {
+        Ok(cfg) => Ok(cfg),
+        Err(err) => {
+            if instance_id == vela::LOCAL_PROXY_INSTANCE_ID {
+                if let Some(instance_manager) = INSTANCE_MANAGER.read().await.clone() {
+                    if let Some(toml) = instance_manager.config(instance_id) {
+                        return NetworkConfig::new_from_config(&toml).map_err(|e| e.to_string());
+                    }
+                }
+            }
+            Err(err.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -1369,7 +1963,7 @@ async fn resolve_rpc_bind_url(url: &url::Url) -> Result<std::net::SocketAddr, St
 
 #[tauri::command]
 async fn init_rpc_connection(
-    _app: AppHandle,
+    app: AppHandle,
     is_normal_mode: bool,
     url: Option<String>,
 ) -> Result<(), String> {
@@ -1377,7 +1971,7 @@ async fn init_rpc_connection(
     let repository: Option<
         Arc<dyn vela_core::management::application_client::ConfigRepository>,
     > = {
-        let repository = _app
+        let repository = app
             .try_state::<Arc<android_management::Repository>>()
             .ok_or("Android management storage is not initialized")?
             .inner()
@@ -1404,11 +1998,60 @@ async fn init_rpc_connection(
     let mut client_url = url.clone();
     let mut local_process_runtime = None;
     if is_normal_mode {
+        let created_instance_manager = instance_manager_guard.is_none();
         let instance_manager = if let Some(im) = instance_manager_guard.as_ref().cloned() {
             im
         } else {
             Arc::new(native_instance_manager())
         };
+
+        if created_instance_manager || vela::global_device_proxy_manager().is_none() {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+            let proxy_state_dir =
+                vela::common::resolve_proxy_state_dir(Some(app_data_dir.as_path()), None)
+                    .map_err(|e| format!("Failed to resolve proxy state directory: {e:#}"))?;
+            let resolved_machine_id = match gui_machine_id_options(&app) {
+                Ok(opts) => tokio::task::spawn_blocking(move || {
+                    vela::common::resolve_machine_id(&opts).ok()
+                })
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            };
+            vela::set_proxy_host_identity(Some(proxy_state_dir.clone()), resolved_machine_id);
+            let current_controller_url = CURRENT_CONTROLLER_URL.read().await.clone();
+            let controller_scope = match (current_controller_url.as_ref(), resolved_machine_id) {
+                (Some(ctrl_url), Some(machine_id)) => {
+                    vela::compute_controller_scope(std::slice::from_ref(ctrl_url), None, machine_id)
+                }
+                _ => read_persisted_proxy_controller_scope(&proxy_state_dir),
+            };
+            ensure_device_proxy_state_listener(app.clone());
+            #[cfg(target_os = "android")]
+            if let Err(error) = register_native_network_listener(&app).await {
+                eprintln!("Native VPN network listener registration warning: {error}");
+            }
+            #[cfg(target_os = "android")]
+            let initial_paused = LOCAL_CLIENT_LIFECYCLE.is_paused();
+            #[cfg(not(target_os = "android"))]
+            let initial_paused = false;
+            vela::init_global_device_proxy_manager(
+                instance_manager.clone(),
+                vela::DeviceProxyManagerConfig {
+                    state_dir: proxy_state_dir,
+                    controller_scope,
+                    mobile_vpn_coordinated: cfg!(target_os = "android"),
+                    initial_paused,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("Failed to initialize device proxy manager: {e:#}"))?;
+        }
 
         let portal = url.and_then(|s| {
             let trimmed = s.trim().to_string();
@@ -1490,9 +2133,10 @@ async fn init_rpc_connection(
     if !is_normal_mode {
         *rpc_server_guard = None;
         drop(WEB_CLIENT.write().await.take());
+        *CURRENT_CONTROLLER_URL.write().await = None;
         if let Some(instance_manager) = instance_manager_guard.take() {
             instance_manager
-                .retain_network_instances(&[])
+                .shutdown_all_instances()
                 .await
                 .map_err(|e| e.to_string())?;
             drop(instance_manager);
@@ -1538,8 +2182,17 @@ async fn init_web_client(
     public_key: Option<String>,
 ) -> Result<(), String> {
     let mut web_client_guard = WEB_CLIENT.write().await;
-    let Some(url) = url else {
+    let normalized_url = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let Some(url) = normalized_url else {
         *web_client_guard = None;
+        *CURRENT_CONTROLLER_URL.write().await = None;
+        if let Err(err) = vela::update_global_device_proxy_controller_scope(None).await {
+            eprintln!("Failed to clear device proxy controller scope: {err:#}");
+        }
         return Ok(());
     };
     let instance_manager = INSTANCE_MANAGER
@@ -1548,10 +2201,41 @@ async fn init_web_client(
         .clone()
         .ok_or_else(|| "Instance manager is not available".to_string())?;
 
+    // Validate endpoints and optional pinned public key before dropping the previous session or changing scope.
+    web_client::parse_config_server_endpoints(&[url.as_str()], None)
+        .map_err(|e| format!("{:#}", e))?;
+    if let Some(pubkey) = public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        vela_core::tunnel::web_security::parse_key_32(pubkey)
+            .with_context(|| "invalid --config-server-pubkey")
+            .map_err(|e| format!("{:#}", e))?;
+    }
+
     let hooks = Arc::new(manager::GuiHooks { app: app.clone() });
     let machine_id_options = gui_machine_id_options(&app).map_err(|e| format!("{:#}", e))?;
+    let scope_machine_id_options = machine_id_options.clone();
+    let resolved_machine_id = tokio::task::spawn_blocking(move || {
+        vela::common::resolve_machine_id(&scope_machine_id_options)
+    })
+    .await
+    .map_err(|e| format!("Failed to resolve machine id task: {e}"))?
+    .map_err(|e| format!("{:#}", e))?;
 
-    let web_client = web_client::run_web_client_with_options(
+    let scope =
+        vela::compute_controller_scope(std::slice::from_ref(&url), None, resolved_machine_id);
+
+    // Tear down any previous controller session and synchronize controller scope BEFORE starting
+    // the new WebClient so the incoming initial SyncDeviceProxyState targets the new scope cleanly.
+    *web_client_guard = None;
+    *CURRENT_CONTROLLER_URL.write().await = Some(url.clone());
+    if let Err(err) = vela::update_global_device_proxy_controller_scope(scope).await {
+        eprintln!("Failed to update device proxy controller scope: {err:#}");
+    }
+
+    let web_client = match web_client::run_web_client_with_options(
         &[url.as_str()],
         None,
         public_key.as_deref(),
@@ -1563,7 +2247,14 @@ async fn init_web_client(
     )
     .await
     .with_context(|| "Failed to initialize web client")
-    .map_err(|e| format!("{:#}", e))?;
+    {
+        Ok(client) => client,
+        Err(err) => {
+            *CURRENT_CONTROLLER_URL.write().await = None;
+            let _ = vela::update_global_device_proxy_controller_scope(None).await;
+            return Err(format!("{:#}", err));
+        }
+    };
     *web_client_guard = Some(web_client);
     Ok(())
 }
@@ -1681,6 +2372,21 @@ mod manager {
         }
         fn shared_tun(&self) -> bool {
             cfg!(target_os = "android")
+        }
+        fn has_other_active_tun(&self) -> bool {
+            let Ok(guard) = super::INSTANCE_MANAGER.try_read() else {
+                return false;
+            };
+            guard.as_ref().is_some_and(|manager| {
+                manager
+                    .instance(vela::LOCAL_PROXY_INSTANCE_ID)
+                    .is_some_and(|inst| {
+                        inst.state() == vela_core::instance::CoreInstanceState::Running
+                    })
+                    && manager
+                        .config(vela::LOCAL_PROXY_INSTANCE_ID)
+                        .is_none_or(|cfg| !cfg.get_flags().no_tun)
+            })
         }
         async fn observe_instance(&self, instance_id: Uuid) {
             #[cfg(not(target_os = "android"))]
@@ -2010,6 +2716,30 @@ pub fn run_gui() -> std::process::ExitCode {
         eprintln!("Could not restore system DNS before startup: {error}");
     }
 
+    #[cfg(target_os = "android")]
+    {
+        // Converge Tokio worker pool on Android big.LITTLE SoCs to 4 prioritized threads so hot
+        // TUN/proxy tasks remain warm on Mid/Prime cores without 8-thread migration jitter.
+        static ANDROID_TOKIO_RUNTIME: once_cell::sync::OnceCell<tokio::runtime::Runtime> =
+            once_cell::sync::OnceCell::new();
+        let mut newly_created = false;
+        if let Ok(rt) = ANDROID_TOKIO_RUNTIME.get_or_try_init(|| {
+            newly_created = true;
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_name("vela-rt")
+                .on_thread_start(|| unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -4);
+                })
+                .enable_all()
+                .build()
+        }) {
+            if newly_created {
+                tauri::async_runtime::set(rt.handle().clone());
+            }
+        }
+    }
+
     let mut builder = tauri::Builder::default();
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2100,6 +2830,11 @@ pub fn run_gui() -> std::process::ExitCode {
             get_vpn_portal_info,
             patch_vpn_portal_clients,
             query_proxy_runtime,
+            get_device_proxy_sync_state,
+            save_local_proxy_baseline,
+            notify_android_vpn_proxy_applied,
+            purge_mesh_network_proxy_cache,
+            generate_reality_keypair,
             sync_local_proxy_policy,
             stop_local_mesh_instances,
             import_local_proxy_subscription,
@@ -2107,6 +2842,7 @@ pub fn run_gui() -> std::process::ExitCode {
             trigger_proxy_probe,
             set_logging_level,
             set_tun_fd,
+            reconfigure_tun_fd,
             clear_tun_fd,
             get_mobile_tun_config,
             on_network_changed,

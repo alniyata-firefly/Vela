@@ -133,11 +133,21 @@ impl SessionAuthState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PushedDeviceProxySync {
+    pub(super) user_id: i32,
+    pub(super) machine_id: uuid::Uuid,
+    pub(super) binding_version: Option<u64>,
+    pub(super) sync_seq: u64,
+    pub(super) controller_revision_sha256: String,
+}
+
 pub struct SessionData {
     storage: WeakRefStorage,
     feature_flags: Arc<FeatureFlags>,
     webhook_config: SharedWebhookConfig,
     client_url: url::Url,
+    controller_scope: String,
 
     storage_token: Option<StorageToken>,
     binding_version: Option<u64>,
@@ -149,6 +159,10 @@ pub struct SessionData {
     direct_run_failed_instance_ids: HashSet<String>,
     notifier: broadcast::Sender<()>,
     req: Option<HeartbeatRequest>,
+    device_proxy_sync_schema_version: u32,
+    exit_enforcements: Vec<vela::proto::web::ExitEnforcementReport>,
+    proxy_sync_notify: Arc<Notify>,
+    last_pushed_proxy_sync: Option<PushedDeviceProxySync>,
     location: Option<Location>,
     heartbeat_count: std::sync::atomic::AtomicU32,
     session_identity: Option<HeartbeatIdentity>,
@@ -190,6 +204,7 @@ impl SessionData {
             feature_flags,
             webhook_config,
             client_url,
+            controller_scope: "vela-controller:local".to_owned(),
             storage_token: None,
             binding_version: None,
             webhook_config_revision: None,
@@ -197,6 +212,10 @@ impl SessionData {
             direct_run_failed_instance_ids: HashSet::new(),
             notifier: tx,
             req: None,
+            device_proxy_sync_schema_version: 0,
+            exit_enforcements: Vec::new(),
+            proxy_sync_notify: Arc::new(Notify::new()),
+            last_pushed_proxy_sync: None,
             location,
             heartbeat_count: std::sync::atomic::AtomicU32::new(0),
             session_identity: None,
@@ -327,6 +346,71 @@ async fn connected_delivery_is_current(
     };
     let data = session_data.read().await;
     connected_delivery_state_matches(&data, storage_token, binding_version)
+}
+
+pub(super) fn proxy_sync_delivery_state_matches(
+    data: &SessionData,
+    storage_token: &StorageToken,
+    binding_version: Option<u64>,
+    session_epoch: u64,
+) -> bool {
+    match binding_version {
+        Some(version) => connected_delivery_state_matches(data, storage_token, version),
+        None => {
+            data.auth_state.is_authorized()
+                && data.binding_version.is_none()
+                && data.session_epoch == session_epoch
+                && data
+                    .storage_token
+                    .as_ref()
+                    .is_some_and(|current| storage_tokens_match(current, storage_token))
+                && data.storage.upgrade().is_some_and(|storage| {
+                    storage.owns_authorized_session(storage_token, data.session_epoch)
+                })
+        }
+    }
+}
+
+pub(super) async fn proxy_sync_delivery_is_current(
+    session_data: &std::sync::Weak<RwLock<SessionData>>,
+    storage_token: &StorageToken,
+    binding_version: Option<u64>,
+    session_epoch: u64,
+) -> bool {
+    let session_matches = match binding_version {
+        Some(version) => connected_delivery_is_current(session_data, storage_token, version).await,
+        None => {
+            let Some(session_data) = session_data.upgrade() else {
+                return false;
+            };
+            let data = session_data.read().await;
+            proxy_sync_delivery_state_matches(&data, storage_token, None, session_epoch)
+        }
+    };
+    if !session_matches {
+        return false;
+    }
+    let Some(session_data) = session_data.upgrade() else {
+        return false;
+    };
+    let (identity, storage) = {
+        let data = session_data.read().await;
+        (data.device_token_identity.clone(), data.storage.upgrade())
+    };
+    if let Some(identity) = identity {
+        let Some(storage) = storage else {
+            return false;
+        };
+        return storage
+            .db
+            .resolve_device_access_token(&storage_token.token, identity.machine_id)
+            .await
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(&identity);
+    }
+    true
 }
 
 enum ConnectedBindingRecord {
@@ -650,6 +734,8 @@ impl SessionRpcService {
             runtime.runtime_config_epoch = runtime.runtime_config_epoch.wrapping_add(1);
             runtime.runtime_config_cache_epoch = runtime.runtime_config_cache_epoch.wrapping_add(1);
         }
+        data.device_proxy_sync_schema_version = req.device_proxy_sync_schema_version;
+        data.exit_enforcements = req.exit_enforcements.clone();
         data.req = Some(req);
         data.req
             .clone()
@@ -925,7 +1011,7 @@ impl SessionRpcService {
                 }
             }
         }
-        let (notify, runtime_notify) = {
+        let (notify, runtime_notify, proxy_notify) = {
             let mut data = self.data.write().await;
             Self::ensure_session_identity_locked(&mut data, &req, machine_id)
                 .map_err(rpc_types::error::Error::from)?;
@@ -961,11 +1047,20 @@ impl SessionRpcService {
             }
             let runtime_notify =
                 (authorized && data.storage_token.is_some()).then(|| data.notifier.clone());
-            (notify, runtime_notify)
+            let proxy_notify = (authorized
+                && data.storage_token.is_some()
+                && !data.webhook_config.has_external_endpoint()
+                && data.device_proxy_sync_schema_version
+                    >= vela_routing::DEVICE_PROXY_SYNC_SCHEMA_VERSION)
+                .then(|| data.proxy_sync_notify.clone());
+            (notify, runtime_notify, proxy_notify)
         };
 
         if let Some(notifier) = runtime_notify {
             let _ = notifier.send(());
+        }
+        if let Some(notify) = proxy_notify {
+            notify.notify_one();
         }
         if let Some(notify) = notify {
             notify.notify_one();
@@ -1024,7 +1119,15 @@ impl SessionRpcService {
             }
         };
 
-        let (storage_token, notifier, runtime_req, session_epoch, validation_notify, is_new) = {
+        let (
+            storage_token,
+            notifier,
+            proxy_notify,
+            runtime_req,
+            session_epoch,
+            validation_notify,
+            is_new,
+        ) = {
             let mut data = self.data.write().await;
             let is_new_storage_token = data.storage_token.is_none();
             let validation_notify =
@@ -1061,9 +1164,14 @@ impl SessionRpcService {
                 tracing::error!("Heartbeat succeeded before session token was initialized");
                 return Ok(self.heartbeat_response());
             };
+            let proxy_notify = (!data.webhook_config.has_external_endpoint()
+                && data.device_proxy_sync_schema_version
+                    >= vela_routing::DEVICE_PROXY_SYNC_SCHEMA_VERSION)
+                .then(|| data.proxy_sync_notify.clone());
             (
                 storage_token,
                 data.notifier.clone(),
+                proxy_notify,
                 runtime_req,
                 data.session_epoch,
                 validation_notify,
@@ -1077,6 +1185,9 @@ impl SessionRpcService {
             management_events::record_authorized(&self.data).await;
         }
         let _ = notifier.send(());
+        if let Some(notify) = proxy_notify {
+            notify.notify_one();
+        }
         if let Some(notify) = validation_notify {
             notify.notify_one();
         }
@@ -1150,6 +1261,7 @@ pub struct Session {
 
     webhook_validation_task: Option<AbortOnDropHandle<()>>,
     config_reconcile_task: Option<AbortOnDropHandle<()>>,
+    proxy_sync_task: Option<AbortOnDropHandle<()>>,
     route_ready: Arc<Notify>,
 }
 
@@ -1196,8 +1308,17 @@ impl Session {
             data,
             webhook_validation_task: None,
             config_reconcile_task: None,
+            proxy_sync_task: None,
             route_ready: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn with_controller_scope(self, controller_scope: String) -> Self {
+        self.data
+            .try_write()
+            .expect("new session data should not be contended")
+            .controller_scope = controller_scope;
+        self
     }
 
     pub async fn serve(&mut self, tunnel: Box<dyn Tunnel>) {
@@ -1224,6 +1345,17 @@ impl Session {
                     self.scoped_client::<PeerManageRpcClientFactory<BaseController>>(),
                 ),
             )));
+        if !data.webhook_config.has_external_endpoint() {
+            self.proxy_sync_task
+                .replace(AbortOnDropHandle::new(tokio::spawn(
+                    runtime_revision::reconcile_device_proxy_state_on_notify(
+                        Arc::downgrade(&self.data),
+                        data.proxy_sync_notify.clone(),
+                        data.storage.clone(),
+                        self.scoped_proxy_policy_client(),
+                    ),
+                )));
+        }
     }
 
     pub fn mark_route_ready(&self) {
@@ -1264,6 +1396,7 @@ impl Session {
                 }
             }
             data.webhook_validation_notify.notify_waiters();
+            data.proxy_sync_notify.notify_waiters();
             let token = data.storage_token.clone();
             data.webhook_connected_binding_version
                 .take()
@@ -1278,6 +1411,9 @@ impl Session {
             task.abort();
         }
         if let Some(task) = &self.config_reconcile_task {
+            task.abort();
+        }
+        if let Some(task) = &self.proxy_sync_task {
             task.abort();
         }
         self.rpc_mgr.stop().await;
@@ -1334,6 +1470,87 @@ impl Session {
             .req
             .as_ref()
             .is_some_and(|req| req.support_proxy_compat)
+    }
+
+    pub async fn device_proxy_sync_schema_version(&self) -> u32 {
+        self.data.read().await.device_proxy_sync_schema_version
+    }
+
+    pub async fn exit_enforcements(&self) -> Vec<vela::proto::web::ExitEnforcementReport> {
+        self.data.read().await.exit_enforcements.clone()
+    }
+
+    pub async fn binding_version(&self) -> Option<u64> {
+        self.data.read().await.binding_version
+    }
+
+    pub async fn client_url(&self) -> url::Url {
+        self.data.read().await.client_url.clone()
+    }
+
+    pub(crate) async fn proxy_delivery_snapshot(
+        &self,
+    ) -> Option<(StorageToken, Option<u64>, u64, u32)> {
+        let data = self.data.read().await;
+        if !data.auth_state.is_authorized() {
+            return None;
+        }
+        let token = data.storage_token.clone()?;
+        Some((
+            token,
+            data.binding_version,
+            data.session_epoch,
+            data.device_proxy_sync_schema_version,
+        ))
+    }
+
+    pub(crate) async fn is_proxy_delivery_current(
+        &self,
+        storage_token: &StorageToken,
+        binding_version: Option<u64>,
+        session_epoch: u64,
+    ) -> bool {
+        proxy_sync_delivery_is_current(
+            &Arc::downgrade(&self.data),
+            storage_token,
+            binding_version,
+            session_epoch,
+        )
+        .await
+    }
+
+    pub(crate) async fn record_pushed_device_proxy_sync(
+        &self,
+        storage_token: &StorageToken,
+        binding_version: Option<u64>,
+        session_epoch: u64,
+        sync_seq: u64,
+        controller_revision_sha256: String,
+    ) {
+        let mut data = self.data.write().await;
+        if proxy_sync_delivery_state_matches(&data, storage_token, binding_version, session_epoch) {
+            data.last_pushed_proxy_sync = Some(PushedDeviceProxySync {
+                user_id: storage_token.user_id,
+                machine_id: storage_token.machine_id,
+                binding_version,
+                sync_seq,
+                controller_revision_sha256,
+            });
+        }
+    }
+
+    pub(crate) async fn notify_device_proxy_sync(&self) {
+        let notify = {
+            let data = self.data.read().await;
+            (data.auth_state.is_authorized()
+                && !data.webhook_config.has_external_endpoint()
+                && data.device_proxy_sync_schema_version
+                    >= vela_routing::DEVICE_PROXY_SYNC_SCHEMA_VERSION)
+                .then(|| data.proxy_sync_notify.clone())
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 
     pub(super) async fn notify_managed_runtime_state_changed(

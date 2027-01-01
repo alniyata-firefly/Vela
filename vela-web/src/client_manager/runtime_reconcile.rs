@@ -743,10 +743,14 @@ pub(super) async fn get_runtime_config(
             rule.bind_ip.parse::<std::net::Ipv6Addr>().is_ok()
                 || rule.dst_ip.parse::<std::net::Ipv6Addr>().is_ok()
         })
+        && let Ok(table) = toml::from_str::<toml::Table>(&response.toml_config)
+        && let Some(port_forward) = table.get("port_forward")
+        && port_forward.to_string().contains('%')
     {
         #[derive(serde::Deserialize)]
         struct Forwards {
             instance_id: uuid::Uuid,
+            #[serde(default)]
             port_forward: Vec<RuntimePortForwardConfig>,
         }
         let raw: Forwards = toml::from_str(&response.toml_config)
@@ -755,7 +759,9 @@ pub(super) async fn get_runtime_config(
             raw.instance_id == inst_id.parse::<uuid::Uuid>()?,
             "runtime returned port-forward TOML for a different instance"
         );
-        config.port_forwards = raw.port_forward.into_iter().map(Into::into).collect();
+        if !raw.port_forward.is_empty() {
+            config.port_forwards = raw.port_forward.into_iter().map(Into::into).collect();
+        }
     }
     if !support_manual_routes_patch && config.routes.is_empty() {
         // Released 2.6.4 omits the manual-mode bit for routes=[]. Its

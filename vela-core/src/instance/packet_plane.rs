@@ -1,4 +1,6 @@
 use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
+#[cfg(feature = "proxy-smoltcp-stack")]
+use std::{net::SocketAddr, time::Duration};
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
@@ -15,6 +17,8 @@ use crate::{
         peer_manager::{PeerManagerCore, PipelineRegistrationGuard},
     },
 };
+
+pub use crate::peers::route::NativeExitRouteSnapshot;
 
 #[cfg(feature = "proxy-packet")]
 use crate::gateway::magic_dns::{
@@ -67,12 +71,24 @@ pub struct PacketRouteHookRegistration {
     _pipeline: PipelineRegistrationGuard,
 }
 
+#[cfg(feature = "proxy-smoltcp-stack")]
+#[async_trait]
+pub(crate) trait DataPlaneTcpConnector: Send + Sync + 'static {
+    async fn connect_tcp(
+        &self,
+        dst_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<crate::gateway::DataPlaneTcpStream, crate::gateway::DataPlaneError>;
+}
+
 /// Stable packet- and route-plane projection for platform integrations.
 pub struct CorePacketPlane {
     peer_manager: Arc<PeerManagerCore>,
     runtime_config: CoreRuntimeConfigStore,
     proxy_cidr_monitor_available: bool,
     route_hook: ArcSwapOption<HookSlot>,
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    data_plane_tcp_connector: Option<Arc<dyn DataPlaneTcpConnector>>,
 }
 
 impl CorePacketPlane {
@@ -80,13 +96,33 @@ impl CorePacketPlane {
         peer_manager: Arc<PeerManagerCore>,
         runtime_config: CoreRuntimeConfigStore,
         proxy_cidr_monitor_available: bool,
+        #[cfg(feature = "proxy-smoltcp-stack")] data_plane_tcp_connector: Option<
+            Arc<dyn DataPlaneTcpConnector>,
+        >,
     ) -> Self {
         Self {
             peer_manager,
             runtime_config,
             proxy_cidr_monitor_available,
             route_hook: ArcSwapOption::empty(),
+            #[cfg(feature = "proxy-smoltcp-stack")]
+            data_plane_tcp_connector,
         }
+    }
+
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    pub async fn data_plane_tcp_connect(
+        &self,
+        dst_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<crate::gateway::DataPlaneTcpStream, crate::gateway::DataPlaneError> {
+        let Some(connector) = self.data_plane_tcp_connector.as_ref() else {
+            return Err(crate::gateway::DataPlaneError::new(
+                crate::gateway::DataPlaneErrorKind::PathNotReady,
+                "data-plane TCP connector is unavailable on this packet plane",
+            ));
+        };
+        connector.connect_tcp(dst_addr, timeout).await
     }
 
     pub async fn install_packet_route_hook(
@@ -243,6 +279,29 @@ impl CorePacketPlane {
 
     pub async fn public_ipv6_addr(&self) -> Option<cidr::Ipv6Inet> {
         self.peer_manager.public_ipv6_addr().await
+    }
+
+    pub fn set_local_native_proxy_exit_ad(
+        &self,
+        ad: Option<vela_proto::peer_rpc::NativeProxyExitAd>,
+    ) {
+        self.peer_manager.set_local_native_proxy_exit_ad(ad);
+    }
+
+    pub fn set_local_withdrawn_native_exits(
+        &self,
+        withdrawals: Vec<vela_proto::peer_rpc::NativeProxyExitWithdrawal>,
+    ) {
+        self.peer_manager
+            .set_local_withdrawn_native_exits(withdrawals);
+    }
+
+    pub async fn remote_native_proxy_exit_snapshot(&self) -> NativeExitRouteSnapshot {
+        self.peer_manager.remote_native_proxy_exit_snapshot().await
+    }
+
+    pub fn subscribe_remote_native_proxy_exits(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.peer_manager.subscribe_remote_native_proxy_exits()
     }
 
     #[cfg(feature = "proxy-packet")]

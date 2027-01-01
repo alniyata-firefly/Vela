@@ -13,6 +13,8 @@ mod management_state;
 pub mod manager;
 pub(crate) mod packet_io;
 mod packet_plane;
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub(crate) use packet_plane::DataPlaneTcpConnector;
 #[cfg(feature = "proxy-packet")]
 mod packet_proxy_extension;
 #[cfg(feature = "public-ipv6-provider")]
@@ -115,10 +117,12 @@ use crate::gateway::{
 use crate::peers::public_ipv6::provider::PublicIpv6ProviderRuntime;
 pub use config::CoreInstanceHostConfig;
 use management_state::ManagementState;
+pub use manager::InstanceOwner;
 pub use packet_io::PacketEgressHost;
 use packet_io::PacketSinkEgress;
 pub use packet_plane::{
-    CorePacketPlane, PacketRouteAction, PacketRouteHook, PacketRouteHookRegistration,
+    CorePacketPlane, NativeExitRouteSnapshot, PacketRouteAction, PacketRouteHook,
+    PacketRouteHookRegistration,
 };
 
 /// Complete Host capability set required by one portable core instance.
@@ -872,6 +876,8 @@ where
             peer_manager.clone(),
             runtime_config.clone(),
             proxy_cidr_monitor_available,
+            #[cfg(feature = "proxy-smoltcp-stack")]
+            Some(data_plane_runtime.clone()),
         ));
 
         Ok(Arc::new(Self {

@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
 use crate::socket::{IpVersion, SocketContext};
@@ -87,6 +87,33 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
     /// without the extra byte.
     async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
         recv_portable_datagram(self, MAX_UDP_SESSION_DATAGRAM_SIZE + 1).await
+    }
+
+    /// Receives up to `max_batch` datagrams in a single batched I/O round (`recvmmsg` + `UDP_GRO`
+    /// on Linux/Android; falls back to receiving 1 datagram on portable hosts).
+    async fn recv_session_datagrams_batch(
+        &self,
+        out: &mut Vec<UdpSocketDatagram>,
+        max_batch: usize,
+    ) -> std::io::Result<usize> {
+        if max_batch == 0 {
+            return Ok(0);
+        }
+        let dgram = self.recv_session_datagram().await?;
+        out.push(dgram);
+        Ok(1)
+    }
+
+    /// Sends a batch of datagrams to the same destination (`UDP_SEGMENT` GSO / `sendmmsg` on
+    /// Linux/Android; falls back to per-datagram `send_to` on portable hosts).
+    /// Returns the number of datagrams successfully submitted.
+    async fn send_batch_to(&self, datagrams: &[Bytes], addr: SocketAddr) -> std::io::Result<usize> {
+        let mut sent = 0usize;
+        for dgram in datagrams {
+            self.send_to(dgram, addr).await?;
+            sent += 1;
+        }
+        Ok(sent)
     }
 }
 

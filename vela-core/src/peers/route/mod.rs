@@ -21,8 +21,9 @@ use crate::{
     proto::{
         core_peer::peer::{ListPublicIpv6InfoResponse, Route as CoreRoute},
         peer_rpc::{
-            ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
-            RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo,
+            ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, NativeProxyExitAd,
+            NativeProxyExitWithdrawal, PeerIdentityType, RouteForeignNetworkInfos,
+            RouteForeignNetworkSummary, RoutePeerInfo,
         },
     },
 };
@@ -38,6 +39,12 @@ pub struct RoutePeerIdentity {
     pub peer_id: PeerId,
     pub noise_static_pubkey: Option<[u8; 32]>,
     pub is_credential_peer: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeExitRouteSnapshot {
+    pub exits: Vec<(PeerId, String, NativeProxyExitAd)>,
+    pub withdrawals: Vec<NativeProxyExitWithdrawal>,
 }
 
 impl From<&RoutePeerInfo> for RoutePeerIdentity {
@@ -186,6 +193,11 @@ pub trait Route {
         None
     }
 
+    /// 返回对端节点是否通过 OSPF 路由同步通告支持端到端 FEC（`PeerFeatureFlag.e2e_fec`）。
+    async fn peer_supports_e2e_fec(&self, _peer_id: PeerId) -> bool {
+        false
+    }
+
     async fn set_route_cost_fn(&self, _cost_fn: RouteCostCalculator) {}
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
@@ -207,6 +219,14 @@ pub trait Route {
 
     async fn dump(&self) -> String {
         "this route implementation does not support dump".to_string()
+    }
+
+    async fn remote_native_proxy_exit_snapshot(&self) -> NativeExitRouteSnapshot {
+        NativeExitRouteSnapshot::default()
+    }
+
+    fn subscribe_remote_native_proxy_exits(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
     }
 }
 

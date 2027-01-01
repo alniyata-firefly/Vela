@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use vela_routing::{
     DnsServerSpec, DnsUpstreamResolver, PolicyDecision, PolicyRouter,
     dns::{
@@ -112,6 +113,8 @@ pub(crate) fn set_platform_system_nameservers(servers: Vec<SocketAddr>) {
 
 pub(crate) struct UnifiedDnsUpstreamResolver {
     router: Arc<PolicyRouter>,
+    #[cfg(feature = "reality")]
+    native_l3: Option<Arc<vela_reality::NativeL3ClientPool>>,
     v4_pool: Mutex<Vec<UdpSocket>>,
     v6_pool: Mutex<Vec<UdpSocket>>,
     #[cfg(feature = "dns-tls")]
@@ -126,9 +129,12 @@ pub(crate) struct UnifiedDnsUpstreamResolver {
 }
 
 impl UnifiedDnsUpstreamResolver {
+    #[allow(dead_code)]
     pub(crate) fn new(router: Arc<PolicyRouter>) -> Self {
         Self {
             router,
+            #[cfg(feature = "reality")]
+            native_l3: None,
             v4_pool: Mutex::new(Vec::with_capacity(16)),
             v6_pool: Mutex::new(Vec::with_capacity(16)),
             #[cfg(feature = "dns-tls")]
@@ -141,6 +147,16 @@ impl UnifiedDnsUpstreamResolver {
             #[cfg(all(test, feature = "dns-tls"))]
             tls_connector_override: None,
         }
+    }
+
+    #[cfg(feature = "reality")]
+    pub(crate) fn new_with_native(
+        router: Arc<PolicyRouter>,
+        native_l3: Option<Arc<vela_reality::NativeL3ClientPool>>,
+    ) -> Self {
+        let mut resolver = Self::new(router);
+        resolver.native_l3 = native_l3;
+        resolver
     }
 
     #[inline]
@@ -207,7 +223,7 @@ impl UnifiedDnsUpstreamResolver {
             return Ok(sock);
         }
         let bind_addr = if is_v6 { "[::]:0" } else { "0.0.0.0:0" };
-        UdpSocket::bind(bind_addr).await
+        super::tc_nat::bind_udp_with_linux_bypass(bind_addr).await
     }
 
     fn release_udp(&self, is_v6: bool, sock: UdpSocket) {
@@ -248,6 +264,19 @@ impl UnifiedDnsUpstreamResolver {
     ) -> anyhow::Result<Vec<u8>> {
         let is_v6 = target.is_ipv6();
         let sock = self.acquire_udp(is_v6).await?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            super::tc_nat::apply_linux_proxy_bypass_mark_fd(sock.as_raw_fd(), Some(target.ip()));
+        }
+        #[cfg(all(target_os = "android", feature = "proxy-compat"))]
+        {
+            use std::os::fd::AsRawFd;
+            vela_proxy_compat::transport::apply_outbound_bypass_mark(
+                sock.as_raw_fd(),
+                Some(target.ip()),
+            );
+        }
         let expected_txid = (wire_query.len() >= 2).then(|| [wire_query[0], wire_query[1]]);
         let res = tokio::time::timeout(DNS_IO_TIMEOUT, async {
             sock.send_to(wire_query, target).await?;
@@ -278,10 +307,13 @@ impl UnifiedDnsUpstreamResolver {
 
         // RFC 1035: if TC (truncated) bit is set in flags byte 2 (0x02), retry over TCP.
         if resp.len() >= 3 && (resp[2] & 0x02) != 0 {
-            if let Ok(mut tcp) = tokio::time::timeout(DNS_IO_TIMEOUT, TcpStream::connect(target))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r.map_err(anyhow::Error::from))
+            if let Ok(mut tcp) = tokio::time::timeout(
+                DNS_IO_TIMEOUT,
+                super::tc_nat::connect_tcp_with_linux_bypass(target),
+            )
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r.map_err(anyhow::Error::from))
             {
                 let _ = tcp.set_nodelay(true);
                 if let Ok(tcp_resp) = exchange_dns_tcp_stream(&mut tcp, wire_query).await {
@@ -292,19 +324,60 @@ impl UnifiedDnsUpstreamResolver {
         Ok(resp)
     }
 
+    async fn exchange_udp_race(
+        &self,
+        targets: &[SocketAddr],
+        wire_query: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
+        if targets.is_empty() {
+            bail!("no UDP DNS target addresses");
+        }
+        if targets.len() == 1 {
+            return self.exchange_udp_direct(targets[0], wire_query).await;
+        }
+        let mut pending = FuturesUnordered::new();
+        for &target in targets.iter().take(4) {
+            pending.push(self.exchange_udp_direct(target, wire_query));
+        }
+        let mut last_resp: Option<Vec<u8>> = None;
+        let mut last_err: Option<anyhow::Error> = None;
+        while let Some(outcome) = pending.next().await {
+            match outcome {
+                Ok(resp) => {
+                    // Return immediately on NOERROR (rcode == 0) or NXDOMAIN (rcode == 3);
+                    // keep racing if a server returned SERVFAIL / REFUSED.
+                    let rcode = resp.get(3).map(|b| b & 0x0f).unwrap_or(2);
+                    if rcode == 0 || rcode == 3 {
+                        return Ok(resp);
+                    }
+                    last_resp = Some(resp);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(resp) = last_resp {
+            Ok(resp)
+        } else {
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all UDP DNS targets failed")))
+        }
+    }
+
     async fn exchange_local(&self, wire_query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let nameservers = self.system_nameservers();
         let mut last_err = None;
-        for ns in &nameservers {
-            match self.exchange_udp_direct(*ns, wire_query).await {
+        if !nameservers.is_empty() {
+            match self.exchange_udp_race(&nameservers, wire_query).await {
                 Ok(resp) => return Ok(resp),
                 Err(err) => last_err = Some(err),
             }
         }
 
         // Fallback when no direct system nameservers are reachable (e.g., restricted container/mobile):
-        // resolve A / AAAA natively through OS `getaddrinfo`.
-        if let Some((domain, is_a, is_aaaa)) = parse_query_domain(wire_query) {
+        // resolve A / AAAA natively through OS `getaddrinfo`, ONLY when local port-53 hijack is
+        // NOT active (otherwise unmarked OS getaddrinfo loops right back into TUN port-53 hijack).
+        if !self.router.hijack_port_53()
+            && let Some((domain, is_a, is_aaaa)) = parse_query_domain(wire_query)
+        {
             if is_a || is_aaaa {
                 if let Ok(Ok(addrs)) = tokio::time::timeout(
                     DNS_IO_TIMEOUT,
@@ -428,6 +501,23 @@ impl UnifiedDnsUpstreamResolver {
                     bail!("DNS upstream detour '{detour_tag}' resolved to REJECT");
                 }
                 PolicyDecision::Endpoint { endpoint, .. } => {
+                    #[cfg(feature = "reality")]
+                    if endpoint.kind == vela_routing::OutboundKind::VelaNative {
+                        if let Some(pool) = &self.native_l3 {
+                            if pool.has_endpoint(&endpoint.id) {
+                                let target = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                                    vela_reality::NativeL4Target::Ip(SocketAddr::new(ip, port))
+                                } else {
+                                    vela_reality::NativeL4Target::Domain(trimmed.to_owned(), port)
+                                };
+                                let stream = pool
+                                    .open_l4_stream(&endpoint.id, target, DNS_IO_TIMEOUT)
+                                    .await
+                                    .context("DNS detour dial via Native v2 failed")?;
+                                return Ok(Box::new(stream));
+                            }
+                        }
+                    }
                     #[cfg(feature = "proxy-compat")]
                     if let Some(ext) = endpoint.external.as_ref() {
                         let target = if let Ok(ip) = trimmed.parse::<IpAddr>() {
@@ -448,8 +538,13 @@ impl UnifiedDnsUpstreamResolver {
                         .context("DNS detour dial timed out")??;
                         return Ok(Box::new(stream));
                     }
-                    // For VelaNative / Mesh endpoints, direct TCP dial follows OS/TUN route into the mesh exit.
-                    let _ = endpoint;
+                    // Never silently fall through to `connect_tcp_with_linux_bypass` when an
+                    // explicit detour resolved to an undialable endpoint (would leak detoured DNS
+                    // directly over the physical NIC).
+                    bail!(
+                        "DNS upstream detour '{detour_tag}' resolved to endpoint '{}' with no dialable L4 backend",
+                        endpoint.id
+                    );
                 }
                 PolicyDecision::Direct { .. } | PolicyDecision::Mesh { .. } => {}
             }
@@ -460,7 +555,12 @@ impl UnifiedDnsUpstreamResolver {
             .await?;
         let mut last_err = None;
         for addr in addrs {
-            match tokio::time::timeout(DNS_IO_TIMEOUT, TcpStream::connect(addr)).await {
+            match tokio::time::timeout(
+                DNS_IO_TIMEOUT,
+                super::tc_nat::connect_tcp_with_linux_bypass(addr),
+            )
+            .await
+            {
                 Ok(Ok(tcp)) => {
                     let _ = tcp.set_nodelay(true);
                     return Ok(Box::new(tcp));
@@ -606,7 +706,20 @@ impl DnsUpstreamResolver for UnifiedDnsUpstreamResolver {
                             bail!("DNS UDP upstream detour '{detour_tag}' resolved to REJECT");
                         }
                         PolicyDecision::Endpoint { endpoint, .. }
-                            if endpoint.external.is_some() =>
+                            if endpoint.external.is_some() || {
+                                #[cfg(feature = "reality")]
+                                {
+                                    endpoint.kind == vela_routing::OutboundKind::VelaNative
+                                        && self
+                                            .native_l3
+                                            .as_ref()
+                                            .is_some_and(|p| p.has_endpoint(&endpoint.id))
+                                }
+                                #[cfg(not(feature = "reality"))]
+                                {
+                                    false
+                                }
+                            } =>
                         {
                             let mut stream = self
                                 .dial_tcp_with_detour(
@@ -624,14 +737,7 @@ impl DnsUpstreamResolver for UnifiedDnsUpstreamResolver {
                 let addrs = self
                     .resolve_server_addrs(server, *server_port, domain_resolver)
                     .await?;
-                let mut last_err = None;
-                for addr in addrs {
-                    match self.exchange_udp_direct(addr, wire_query).await {
-                        Ok(resp) => return Ok(resp),
-                        Err(e) => last_err = Some(e),
-                    }
-                }
-                Err(last_err.unwrap_or_else(|| anyhow::anyhow!("UDP DNS query to {server} failed")))
+                self.exchange_udp_race(&addrs, wire_query).await
             }
             DnsServerSpec::Tls {
                 server,
@@ -874,14 +980,38 @@ fn try_decode_chunked(buf: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
             }
             return Ok(None);
         }
-        if out.len() + chunk_size > MAX_DNS_TCP_FRAME {
+        if out
+            .len()
+            .checked_add(chunk_size)
+            .is_none_or(|n| n > MAX_DNS_TCP_FRAME)
+        {
             bail!("chunked DoH payload exceeds 65535 bytes");
         }
-        if buf.len() < pos + chunk_size + 2 {
+        let Some(chunk_end) = pos.checked_add(chunk_size) else {
+            bail!("chunked DoH chunk size overflow");
+        };
+        let Some(next_pos) = chunk_end.checked_add(2) else {
+            bail!("chunked DoH chunk end overflow");
+        };
+        if buf.len() < next_pos {
             return Ok(None);
         }
-        out.extend_from_slice(&buf[pos..pos + chunk_size]);
-        pos += chunk_size + 2;
+        if &buf[chunk_end..next_pos] != b"\r\n" {
+            bail!("malformed DoH chunk delimiter");
+        }
+        out.extend_from_slice(&buf[pos..chunk_end]);
+        pos = next_pos;
+    }
+}
+
+fn is_forbidden_local_dns_upstream(ip: IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    if canonical.is_loopback() || canonical.is_unspecified() {
+        return true;
+    }
+    match canonical {
+        IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::new(172, 19, 0, 2),
+        IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2),
     }
 }
 
@@ -917,14 +1047,15 @@ fn discover_system_nameservers() -> Vec<SocketAddr> {
         }
     }
 
-    // Prefer non-loopback upstream servers so local port-53 hijacking never loops back onto itself.
-    let non_loopback: Vec<SocketAddr> = all
+    // Exclude loopback and Vela's own virtual proxy DNS IPs so local port-53 hijacking
+    // never loops back onto itself.
+    let usable: Vec<SocketAddr> = all
         .iter()
         .copied()
-        .filter(|a| !a.ip().is_loopback())
+        .filter(|a| !is_forbidden_local_dns_upstream(a.ip()))
         .collect();
-    if !non_loopback.is_empty() {
-        return non_loopback;
+    if !usable.is_empty() {
+        return usable;
     }
 
     // On Linux hosts using systemd-resolved (`/etc/resolv.conf` points to 127.0.0.53),
@@ -933,14 +1064,15 @@ fn discover_system_nameservers() -> Vec<SocketAddr> {
     if let Ok(content) = std::fs::read_to_string("/run/systemd/resolve/resolv.conf") {
         let real_upstream: Vec<SocketAddr> = parse_resolv_conf_nameservers(&content)
             .into_iter()
-            .filter(|a| !a.ip().is_loopback())
+            .filter(|a| !is_forbidden_local_dns_upstream(a.ip()))
             .collect();
         if !real_upstream.is_empty() {
             return real_upstream;
         }
     }
 
-    all
+    // Never fall back to loopback/virtual-proxy nameservers (causes self-loop).
+    Vec::new()
 }
 
 fn parse_resolv_conf_nameservers(content: &str) -> Vec<SocketAddr> {
@@ -1299,7 +1431,7 @@ mod tests {
                 u16::from_be_bytes([ip_port[4], ip_port[5]]),
             );
             assert_eq!(dst, dns_addr);
-            let mut upstream = TcpStream::connect(dst).await.unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(dst).await.unwrap();
             let _ = tokio::io::copy_bidirectional(&mut ss, &mut upstream).await;
         });
 
@@ -1315,6 +1447,8 @@ mod tests {
             tags: Vec::new(),
             native_peer_ip: None,
             native_member_id: None,
+            source_network_id: None,
+            source_network_name: None,
             native_l3: None,
             external: Some(ExternalOutboundConfig {
                 server: "127.0.0.1".into(),
@@ -1488,5 +1622,36 @@ mod tests {
             1,
             "expected all 3 DoH queries to reuse a single Keep-Alive TLS connection"
         );
+    }
+
+    #[cfg(feature = "dns-tls")]
+    #[test]
+    fn doh_chunked_decoder_rejects_usize_max_overflow_without_panic() {
+        let crafted = format!("1\r\nA\r\n{:x}\r\n", usize::MAX);
+        let res = try_decode_chunked(crafted.as_bytes());
+        assert!(res.is_err(), "expected overflow error, got {res:?}");
+    }
+
+    #[test]
+    fn forbidden_local_dns_upstreams_exclude_loopback_and_proxy_virtual_dns() {
+        assert!(is_forbidden_local_dns_upstream(
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_forbidden_local_dns_upstream(
+            "127.0.0.53".parse().unwrap()
+        ));
+        assert!(is_forbidden_local_dns_upstream("::1".parse().unwrap()));
+        assert!(is_forbidden_local_dns_upstream(
+            "172.19.0.2".parse().unwrap()
+        ));
+        assert!(is_forbidden_local_dns_upstream(
+            "fdfe:dcba:9876::2".parse().unwrap()
+        ));
+        assert!(!is_forbidden_local_dns_upstream(
+            "223.5.5.5".parse().unwrap()
+        ));
+        assert!(!is_forbidden_local_dns_upstream(
+            "2400:3200::1".parse().unwrap()
+        ));
     }
 }

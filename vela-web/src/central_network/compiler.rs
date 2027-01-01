@@ -119,7 +119,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 .map(|subnet| i32::from(subnet.prefix))
                 .or(Some(24));
 
-            let mut member_peer_urls = peer_urls.clone();
+            let member_peer_urls = peer_urls.clone();
             let mut member_listeners = Vec::new();
             let mut enable_exit_node = None;
             let mut proxy_forward_by_system = None;
@@ -127,7 +127,7 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
             let mut disable_inner_encryption_on_tls = None;
             let mut parallel_reality_lanes = None;
 
-            let mut member_networking_method = networking_method;
+            let member_networking_method = networking_method;
             match member.role {
                 MemberRole::ProxyExit => {
                     if let Some(exit) = &member.proxy_exit {
@@ -138,15 +138,51 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                             } else {
                                 exit.reality_sni.as_str()
                             };
+                            super::model::validate_reality_sni(sni).map_err(|reason| {
+                                CompileError::InvalidMemberConfig {
+                                    member_id: member.id,
+                                    reason,
+                                }
+                            })?;
+                            for endpoint in &exit.public_endpoints {
+                                let trimmed = endpoint.trim();
+                                if !trimmed.is_empty() {
+                                    super::model::validate_public_endpoint(trimmed).map_err(
+                                        |reason| CompileError::InvalidMemberConfig {
+                                            member_id: member.id,
+                                            reason,
+                                        },
+                                    )?;
+                                }
+                            }
                             let port = if exit.reality_listen_port == 0 {
                                 443
                             } else {
                                 exit.reality_listen_port
                             };
-                            member_listeners.push(format!(
-                                "reality://0.0.0.0:{port}?dest={sni}:443&private_key={}&short_id={}",
-                                exit.reality_private_key, exit.reality_short_id
-                            ));
+                            let service_id = format!("native:{}:{}", intent.id, member.device_id);
+                            let region = encode_query_component(exit.region.trim());
+                            let endpoints = encode_query_component(
+                                &exit
+                                    .public_endpoints
+                                    .iter()
+                                    .map(|ep| ep.trim())
+                                    .filter(|ep| !ep.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                            );
+                            let mut listener = format!(
+                                "reality://0.0.0.0:{port}?dest={}:443&private_key={}&short_id={}&mode=l3&service_id={}&revocation_epoch={}&region={region}&endpoints={endpoints}",
+                                encode_query_component(sni),
+                                exit.reality_private_key,
+                                exit.reality_short_id,
+                                encode_query_component(&service_id),
+                                exit.revocation_epoch,
+                            );
+                            if exit.restrict_to_allowed_members {
+                                listener.push_str("&advertise=0");
+                            }
+                            member_listeners.push(listener);
                         }
                         disable_inner_encryption_on_tls =
                             Some(exit.disable_inner_encryption_on_tls);
@@ -158,27 +194,8 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 }
                 MemberRole::Gateway => {
                     proxy_forward_by_system = Some(true);
-                    let allowed_exits =
-                        build_proxy_exit_peer_urls_for_member(&members, &member.device_id);
-                    if !allowed_exits.is_empty() {
-                        member_peer_urls.extend(allowed_exits);
-                        disable_inner_encryption_on_tls = Some(true);
-                        if member_networking_method == NetworkingMethod::Standalone {
-                            member_networking_method = NetworkingMethod::Manual;
-                        }
-                    }
                 }
-                MemberRole::Mesh => {
-                    let allowed_exits =
-                        build_proxy_exit_peer_urls_for_member(&members, &member.device_id);
-                    if !allowed_exits.is_empty() {
-                        member_peer_urls.extend(allowed_exits);
-                        disable_inner_encryption_on_tls = Some(true);
-                        if member_networking_method == NetworkingMethod::Standalone {
-                            member_networking_method = NetworkingMethod::Manual;
-                        }
-                    }
-                }
+                MemberRole::Mesh => {}
             }
 
             let base_config = NetworkConfig {
@@ -244,135 +261,19 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
     })
 }
 
-/// Compile the tenant's standalone proxy plane (completely decoupled from user mesh networks).
-///
-/// Standalone `ProxyExit` nodes expose direct pure-L3 REALITY listeners (`mode=l3`, handled by
-/// `NativeL3ExitServer` with exit-local `100.127.0.0/16` + `fd7e:5645:4c41:e000::/64` slot
-/// isolation), while `ProxyClient` devices run in pure `Standalone` mode with zero mesh peering
-/// to exits — dialing `VelaNative` exits directly through `NativeL3ClientPool` and coexisting
-/// cleanly with arbitrary user mesh networks via shared TUN LPM.
-pub fn compile_standalone_proxy_plane(
-    plane: &crate::db::ProxyPlaneConfigRecord,
-    exits: &[crate::db::ProxyExitRecord],
-    clients: &[crate::db::ProxyClientRecord],
-) -> Result<CompiledNetwork, CompileError> {
-    let active_exits: Vec<&crate::db::ProxyExitRecord> =
-        exits.iter().filter(|e| e.enabled).collect();
-    let exit_device_ids: HashSet<&str> =
-        active_exits.iter().map(|e| e.device_id.as_str()).collect();
-    let active_clients: Vec<&crate::db::ProxyClientRecord> = clients
-        .iter()
-        .filter(|c| c.enabled && !exit_device_ids.contains(c.device_id.as_str()))
-        .collect();
-
-    if active_exits.is_empty() && active_clients.is_empty() {
-        return Ok(CompiledNetwork {
-            members: Vec::new(),
-        });
-    }
-
-    let mut compiled_members = Vec::with_capacity(active_exits.len() + active_clients.len());
-
-    for exit in active_exits {
-        let member_id = Uuid::new_v5(
-            &plane.plane_instance_id,
-            format!("exit:{}", exit.device_id).as_bytes(),
-        );
-        let mut listener_urls = Vec::new();
-        if !exit.spec.reality_private_key.is_empty() && !exit.spec.reality_short_id.is_empty() {
-            let sni = if exit.spec.reality_sni.is_empty() {
-                "www.microsoft.com"
-            } else {
-                exit.spec.reality_sni.as_str()
-            };
-            let port = if exit.spec.reality_listen_port == 0 {
-                443
-            } else {
-                exit.spec.reality_listen_port
-            };
-            listener_urls.push(format!(
-                "reality://0.0.0.0:{port}?dest={sni}:443&private_key={}&short_id={}&mode=l3",
-                exit.spec.reality_private_key, exit.spec.reality_short_id
-            ));
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':' | b',' | b'[' | b']')
+        {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{byte:02X}");
         }
-        let mut network_config = NetworkConfig {
-            prefer_ipv6: Some(true),
-            instance_id: Some(plane.plane_instance_id.to_string()),
-            dhcp: Some(false),
-            virtual_ipv4: Some(exit.virtual_ipv4.clone()),
-            network_length: Some(16),
-            hostname: Some(exit.name.clone()),
-            network_name: Some(plane.plane_network_name.clone()),
-            network_secret: Some(plane.plane_network_secret.clone()),
-            networking_method: Some(NetworkingMethod::Standalone as i32),
-            listener_urls,
-            enable_exit_node: Some(true),
-            proxy_forward_by_system: Some(true),
-            disable_udp_hole_punching: Some(true),
-            member_role: Some(MemberRole::ProxyExit.as_str().to_owned()),
-            parallel_reality_lanes: Some(exit.spec.parallel_lanes.clamp(1, 8)),
-            disable_inner_encryption_on_tls: Some(exit.spec.disable_inner_encryption_on_tls),
-            ..Default::default()
-        };
-        ensure_p2p_listener(&mut network_config);
-        validate_member_config(&network_config).map_err(|error| {
-            CompileError::InvalidMemberConfig {
-                member_id,
-                reason: format!("{error:#}"),
-            }
-        })?;
-        compiled_members.push(CompiledMember {
-            member_id,
-            device_id: exit.device_id.clone(),
-            network_config,
-        });
     }
-
-    for client in active_clients {
-        let member_id = Uuid::new_v5(
-            &plane.plane_instance_id,
-            format!("client:{}", client.device_id).as_bytes(),
-        );
-        let mut network_config = NetworkConfig {
-            prefer_ipv6: Some(true),
-            instance_id: Some(plane.plane_instance_id.to_string()),
-            dhcp: Some(false),
-            virtual_ipv4: Some(client.virtual_ipv4.clone()),
-            // Tiny /30 point-to-point local proxy TUN IP so it never claims 100.127.0.0/16
-            // or collides with any user mesh subnet.
-            network_length: Some(30),
-            hostname: None,
-            network_name: Some(plane.plane_network_name.clone()),
-            network_secret: Some(plane.plane_network_secret.clone()),
-            networking_method: Some(NetworkingMethod::Standalone as i32),
-            peer_urls: Vec::new(),
-            member_role: Some("proxy_client".to_owned()),
-            disable_udp_hole_punching: Some(true),
-            ..Default::default()
-        };
-        ensure_p2p_listener(&mut network_config);
-        validate_member_config(&network_config).map_err(|error| {
-            CompileError::InvalidMemberConfig {
-                member_id,
-                reason: format!("{error:#}"),
-            }
-        })?;
-        compiled_members.push(CompiledMember {
-            member_id,
-            device_id: client.device_id.clone(),
-            network_config,
-        });
-    }
-
-    compiled_members.sort_by(|left, right| {
-        left.device_id
-            .cmp(&right.device_id)
-            .then_with(|| left.member_id.cmp(&right.member_id))
-    });
-
-    Ok(CompiledNetwork {
-        members: compiled_members,
-    })
+    out
 }
 
 fn ensure_p2p_listener(config: &mut NetworkConfig) {
@@ -394,6 +295,16 @@ fn validate_member_config(config: &NetworkConfig) -> anyhow::Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn is_native_l3_reality_listener(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "reality"
+        && url
+            .query_pairs()
+            .any(|(k, v)| k == "mode" && v.eq_ignore_ascii_case("l3"))
 }
 
 fn apply_member_override(
@@ -422,6 +333,31 @@ fn apply_member_override(
     merged.secure_mode = base.secure_mode;
     merged.managed_credentials = base.managed_credentials;
     merged.acl = base.acl;
+    merged.member_role = base.member_role;
+    merged.enable_exit_node = base.enable_exit_node.or(merged.enable_exit_node);
+    merged.proxy_forward_by_system = base
+        .proxy_forward_by_system
+        .or(merged.proxy_forward_by_system);
+    merged.disable_udp_hole_punching = base
+        .disable_udp_hole_punching
+        .or(merged.disable_udp_hole_punching);
+    merged.parallel_reality_lanes = base
+        .parallel_reality_lanes
+        .or(merged.parallel_reality_lanes);
+    merged.disable_inner_encryption_on_tls = base
+        .disable_inner_encryption_on_tls
+        .or(merged.disable_inner_encryption_on_tls);
+    // Keep any non-native-L3 override listeners while making controller-compiled
+    // native L3 REALITY listeners authoritative (prevents member overrides from
+    // wiping out ProxyExit listeners or pinning stale/unrevoked short_ids).
+    merged
+        .listener_urls
+        .retain(|u| !is_native_l3_reality_listener(u));
+    for listener in base.listener_urls {
+        if !merged.listener_urls.contains(&listener) {
+            merged.listener_urls.push(listener);
+        }
+    }
     merged.credential_file = None;
     merged
 }
@@ -678,7 +614,7 @@ fn parse_ipv4_cidr(value: &str) -> Result<Ipv4Subnet, CompileError> {
     let prefix: u8 = prefix
         .parse()
         .ok()
-        .filter(|prefix| *prefix <= 32)
+        .filter(|prefix| *prefix <= 30)
         .ok_or_else(|| CompileError::InvalidVirtualSubnet(value.to_owned()))?;
     let mask = if prefix == 0 {
         0
@@ -908,64 +844,6 @@ fn validate_protocol_target(rule_id: &str, target: &AclProtocolTarget) -> Result
         }
     }
     Ok(())
-}
-
-fn build_proxy_exit_peer_urls_for_member(
-    members: &[&NetworkMemberIntent],
-    target_device_id: &str,
-) -> Vec<String> {
-    let mut urls = Vec::new();
-    for member in members {
-        if member.role != MemberRole::ProxyExit {
-            continue;
-        }
-        let Some(exit) = &member.proxy_exit else {
-            continue;
-        };
-        if !exit.allows_member(target_device_id) {
-            continue;
-        }
-        if exit.reality_public_key.is_empty() || exit.reality_short_id.is_empty() {
-            continue;
-        }
-        let sni = if exit.reality_sni.is_empty() {
-            "www.microsoft.com"
-        } else {
-            exit.reality_sni.as_str()
-        };
-        let port = if exit.reality_listen_port == 0 {
-            443
-        } else {
-            exit.reality_listen_port
-        };
-        let lanes = exit.parallel_lanes.clamp(1, 4);
-        for raw_ep in &exit.public_endpoints {
-            let trimmed = raw_ep.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let addr_port = if trimmed.contains("://") {
-                trimmed.to_owned()
-            } else if trimmed.starts_with('[') && trimmed.contains("]:") {
-                format!("reality://{trimmed}")
-            } else if trimmed.matches(':').count() == 1 {
-                format!("reality://{trimmed}")
-            } else if trimmed.contains(':') && !trimmed.starts_with('[') {
-                format!("reality://[{trimmed}]:{port}")
-            } else {
-                format!("reality://{trimmed}:{port}")
-            };
-            let sep = if addr_port.contains('?') { '&' } else { '?' };
-            let url = format!(
-                "{addr_port}{sep}sni={sni}&public_key={}&short_id={}",
-                exit.reality_public_key, exit.reality_short_id
-            );
-            for _ in 0..lanes {
-                urls.push(url.clone());
-            }
-        }
-    }
-    urls
 }
 
 fn build_effective_acl_policy(
@@ -2287,17 +2165,38 @@ mod tests {
             compiled_exit.network_config.disable_inner_encryption_on_tls,
             Some(true)
         );
-        assert!(compiled_exit.network_config.listener_urls.iter().any(|u| {
-            u.starts_with("reality://0.0.0.0:443?dest=www.microsoft.com:443&private_key=")
-        }));
-
-        let reality_peers: Vec<_> = compiled_client
+        let exit_listener = compiled_exit
             .network_config
-            .peer_urls
+            .listener_urls
             .iter()
-            .filter(|u| u.starts_with("reality://203.0.113.10:443?"))
+            .find(|u| {
+                u.starts_with("reality://0.0.0.0:443?dest=www.microsoft.com:443&private_key=")
+            })
+            .expect("exit listener must be compiled");
+        let parsed = url::Url::parse(exit_listener).expect("exit listener must be valid URL");
+        let query: HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
-        assert_eq!(reality_peers.len(), 2);
+        assert_eq!(query.get("mode").map(String::as_str), Some("l3"));
+        assert_eq!(
+            query.get("service_id").map(String::as_str),
+            Some(format!("native:{}:vps-tw", intent.id).as_str())
+        );
+        assert_eq!(query.get("revocation_epoch").map(String::as_str), Some("0"));
+        assert_eq!(query.get("region").map(String::as_str), Some("TW"));
+        assert_eq!(
+            query.get("endpoints").map(String::as_str),
+            Some("203.0.113.10:443")
+        );
+        assert!(!query.contains_key("advertise"));
+
+        // Mesh members must NOT receive mode=l3 proxy_exit URLs in mesh peer_urls.
+        assert!(compiled_client.network_config.peer_urls.is_empty());
+        assert_eq!(
+            compiled_client.network_config.networking_method,
+            Some(NetworkingMethod::Standalone as i32)
+        );
         let client_acl = compiled_client
             .network_config
             .acl
@@ -2311,95 +2210,18 @@ mod tests {
     }
 
     #[test]
-    fn compiles_standalone_proxy_plane_without_any_mesh_network() {
+    fn proxy_exit_member_allowlist_sets_advertise_zero_and_does_not_inject_mesh_peer_urls() {
         let mut exit_spec = super::super::model::ProxyExitSpec {
             region: "HK".to_owned(),
-            public_endpoints: vec!["198.51.100.20:443".to_owned()],
-            isolation: ProxyIsolationMode::ProxyOnly,
-            parallel_lanes: 2,
-            ..Default::default()
-        };
-        exit_spec.ensure_generated_keys();
-
-        let plane = crate::db::ProxyPlaneConfigRecord {
-            plane_instance_id: Uuid::from_u128(555),
-            plane_network_name: "vela-proxy-test".to_owned(),
-            plane_network_secret: "secret-proxy-only".to_owned(),
-            policy: vela_routing::ProxyPolicyBundle::default(),
-            revision_sha256: "rev".to_owned(),
-        };
-        let exits = vec![crate::db::ProxyExitRecord {
-            device_id: Uuid::from_u128(1).to_string(),
-            name: "hk-exit".to_owned(),
-            region: "HK".to_owned(),
-            virtual_ipv4: "100.127.0.10".to_owned(),
-            spec: exit_spec,
-            enabled: true,
-        }];
-        let clients = vec![crate::db::ProxyClientRecord {
-            device_id: Uuid::from_u128(2).to_string(),
-            virtual_ipv4: "100.127.1.1".to_owned(),
-            enabled: true,
-        }];
-
-        let compiled = compile_standalone_proxy_plane(&plane, &exits, &clients).unwrap();
-        assert_eq!(compiled.members.len(), 2);
-        let c_exit = compiled
-            .members
-            .iter()
-            .find(|m| m.device_id == exits[0].device_id)
-            .unwrap();
-        let c_client = compiled
-            .members
-            .iter()
-            .find(|m| m.device_id == clients[0].device_id)
-            .unwrap();
-        assert_eq!(
-            c_exit.network_config.networking_method,
-            Some(NetworkingMethod::Standalone as i32)
-        );
-        assert!(
-            c_exit
-                .network_config
-                .listener_urls
-                .iter()
-                .any(|u| u.starts_with("reality://") && u.contains("mode=l3"))
-        );
-        // Proxy client runs in pure Standalone mode with zero mesh peer_urls — it dials
-        // VelaNative exits directly through NativeL3ClientPool.
-        assert_eq!(
-            c_client.network_config.networking_method,
-            Some(NetworkingMethod::Standalone as i32)
-        );
-        assert!(c_client.network_config.peer_urls.is_empty());
-        assert_eq!(
-            c_client.network_config.member_role.as_deref(),
-            Some("proxy_client")
-        );
-        assert_eq!(
-            c_client.network_config.virtual_ipv4.as_deref(),
-            Some("100.127.1.1")
-        );
-        assert_eq!(c_client.network_config.network_length, Some(30));
-
-        // Pure external-subscription client (0 native exits) compiles cleanly in Standalone mode.
-        let ext_only = compile_standalone_proxy_plane(&plane, &[], &clients).unwrap();
-        assert_eq!(ext_only.members.len(), 1);
-        assert_eq!(
-            ext_only.members[0].network_config.networking_method,
-            Some(NetworkingMethod::Standalone as i32)
-        );
-    }
-
-    #[test]
-    fn proxy_exit_member_allowlist_excludes_unauthorized_mobile_member() {
-        let mut exit_spec = super::super::model::ProxyExitSpec {
-            region: "HK".to_owned(),
-            public_endpoints: vec!["198.51.100.30:443".to_owned()],
+            public_endpoints: vec![
+                "198.51.100.30:443".to_owned(),
+                "[2001:db8::30]:443".to_owned(),
+            ],
             isolation: ProxyIsolationMode::ProxyOnly,
             parallel_lanes: 2,
             restrict_to_allowed_members: true,
             allowed_member_device_ids: vec!["gateway-linux".to_owned()],
+            revocation_epoch: 3,
             ..Default::default()
         };
         exit_spec.ensure_generated_keys();
@@ -2480,11 +2302,35 @@ mod tests {
             .unwrap()
             .network_config;
 
-        // Authorized gateway receives the 2 REALITY lanes to the proxy exit.
-        assert_eq!(gw_cfg.peer_urls.len(), 2);
-        // Unauthorized mobile phone receives ZERO proxy exit peer URLs (pure mesh only).
+        // Neither Gateway nor Mesh receives mode=l3 proxy_exit peer URLs in mesh peer_urls.
+        assert!(gw_cfg.peer_urls.is_empty());
         assert!(mobile_cfg.peer_urls.is_empty());
-        // Exit ACL blocks unauthorized mobile member from reaching the exit.
+
+        // Restricted exit listener includes advertise=0, service_id, revocation_epoch, region, endpoints.
+        let exit_listener = exit_cfg
+            .listener_urls
+            .iter()
+            .find(|u| u.starts_with("reality://"))
+            .expect("exit listener must exist");
+        let parsed = url::Url::parse(exit_listener).expect("valid reality listener URL");
+        let query: HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(query.get("mode").map(String::as_str), Some("l3"));
+        assert_eq!(
+            query.get("service_id").map(String::as_str),
+            Some(format!("native:{}:vps-hk", intent.id).as_str())
+        );
+        assert_eq!(query.get("revocation_epoch").map(String::as_str), Some("3"));
+        assert_eq!(query.get("region").map(String::as_str), Some("HK"));
+        assert_eq!(
+            query.get("endpoints").map(String::as_str),
+            Some("198.51.100.30:443,[2001:db8::30]:443")
+        );
+        assert_eq!(query.get("advertise").map(String::as_str), Some("0"));
+
+        // Exit ACL still blocks unauthorized mobile member from reaching the exit.
         let exit_acl = exit_cfg.acl.as_ref().expect("exit ACL must exist");
         let inbound_rules = &exit_acl.acl_v1.as_ref().unwrap().chains[0].rules;
         assert!(inbound_rules.iter().any(|r| {
@@ -2492,5 +2338,137 @@ mod tests {
                 && r.source_groups
                     .contains(&member_group_name(mobile_member.id))
         }));
+    }
+
+    #[test]
+    fn proxy_exit_preserves_role_and_reality_listener_with_member_config_override() {
+        let mut exit_member = member(20, "vps-override", None);
+        exit_member.role = MemberRole::ProxyExit;
+        let mut exit_spec = super::super::model::ProxyExitSpec {
+            region: "TW".to_owned(),
+            public_endpoints: vec!["10.250.0.1:18444".to_owned()],
+            reality_listen_port: 18444,
+            reality_private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            reality_short_id: "0102030405060708".to_owned(),
+            parallel_lanes: 4,
+            ..Default::default()
+        };
+        exit_spec.ensure_generated_keys();
+        exit_member.proxy_exit = Some(exit_spec);
+        // Member override sets manual uplink + no_tun and even attempts to inject a stale mode=l3 listener.
+        exit_member.config_override = Some(NetworkConfig {
+            no_tun: Some(true),
+            uplink: Some(vela::proto::api::manage::UplinkConfig {
+                mode: "manual".to_owned(),
+                interfaces: vec!["veth0".to_owned()],
+            }),
+            listener_urls: vec![
+                "tcp://0.0.0.0:19000".to_owned(),
+                "reality://0.0.0.0:443?dest=www.microsoft.com:443&private_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&short_id=deadbeefcafebabe&mode=l3".to_owned(),
+            ],
+            ..Default::default()
+        });
+
+        let intent = CentralNetworkIntent {
+            id: Uuid::from_u128(1001),
+            user_id: 1,
+            display_name: "override-exit".to_owned(),
+            network_name: "override-exit".to_owned(),
+            network_secret: "secret".to_owned(),
+            mode: NetworkMode::Standalone,
+            virtual_cidr: Some("10.127.0.0/24".to_owned()),
+            prefer_ipv6: true,
+            transport: Default::default(),
+            secure_mode: false,
+            acl_policy: None,
+            members: vec![exit_member],
+            credentials: Vec::new(),
+        };
+
+        let compiled = compile(&intent).expect("compile must succeed");
+        let exit_cfg = &compiled.members[0].network_config;
+        assert_eq!(exit_cfg.member_role.as_deref(), Some("proxy_exit"));
+        assert_eq!(exit_cfg.no_tun, Some(true));
+        assert_eq!(exit_cfg.parallel_reality_lanes, Some(4));
+        assert_eq!(exit_cfg.enable_exit_node, Some(true));
+        assert!(
+            exit_cfg
+                .listener_urls
+                .iter()
+                .any(|u| u == "tcp://0.0.0.0:19000")
+        );
+        let l3_listeners: Vec<&String> = exit_cfg
+            .listener_urls
+            .iter()
+            .filter(|u| is_native_l3_reality_listener(u))
+            .collect();
+        assert_eq!(
+            l3_listeners.len(),
+            1,
+            "stale override mode=l3 listener must be stripped"
+        );
+        assert!(
+            l3_listeners[0].contains("short_id=0102030405060708"),
+            "controller-authoritative mode=l3 listener must be preserved: {}",
+            l3_listeners[0]
+        );
+    }
+
+    #[test]
+    fn reject_prefix_31_and_32_virtual_cidr() {
+        for bad in ["10.42.0.0/31", "10.42.0.1/32"] {
+            assert!(matches!(
+                parse_ipv4_cidr(bad),
+                Err(CompileError::InvalidVirtualSubnet(_))
+            ));
+        }
+        assert!(parse_ipv4_cidr("10.42.0.0/30").is_ok());
+    }
+
+    #[test]
+    fn compile_rejects_invalid_reality_sni_and_public_endpoints() {
+        let mut exit_spec = super::super::model::ProxyExitSpec {
+            reality_sni: "evil.com&advertise=1".to_owned(),
+            public_endpoints: vec!["198.51.100.10:443".to_owned()],
+            ..Default::default()
+        };
+        exit_spec.ensure_generated_keys();
+        let mut exit_member = member(99, "exit-node", None);
+        exit_member.role = MemberRole::ProxyExit;
+        exit_member.proxy_exit = Some(exit_spec);
+
+        let mut net = CentralNetworkIntent {
+            id: Uuid::from_u128(1002),
+            user_id: 1,
+            display_name: "sni-test".to_owned(),
+            network_name: "sni-test".to_owned(),
+            network_secret: "secret".to_owned(),
+            mode: NetworkMode::Standalone,
+            virtual_cidr: Some("10.127.1.0/24".to_owned()),
+            prefer_ipv6: false,
+            transport: Default::default(),
+            secure_mode: false,
+            acl_policy: None,
+            members: vec![exit_member],
+            credentials: Vec::new(),
+        };
+        assert!(matches!(
+            compile(&net),
+            Err(CompileError::InvalidMemberConfig { .. })
+        ));
+
+        net.members[0].proxy_exit.as_mut().unwrap().reality_sni = "example.com:8443".to_owned();
+        assert!(matches!(
+            compile(&net),
+            Err(CompileError::InvalidMemberConfig { .. })
+        ));
+
+        net.members[0].proxy_exit.as_mut().unwrap().reality_sni = "www.microsoft.com".to_owned();
+        net.members[0].proxy_exit.as_mut().unwrap().public_endpoints =
+            vec!["https://198.51.100.10:443".to_owned()];
+        assert!(matches!(
+            compile(&net),
+            Err(CompileError::InvalidMemberConfig { .. })
+        ));
     }
 }

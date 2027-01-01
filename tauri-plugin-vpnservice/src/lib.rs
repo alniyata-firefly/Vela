@@ -16,7 +16,11 @@ mod error;
 mod models;
 
 pub use error::{Error, Result};
-pub use models::{InstalledAppInfo, InstalledAppsResponse, VoidRequest, VpnStatus};
+pub use models::{
+    InstalledAppInfo, InstalledAppsResponse, ReconfigureRequestId, ReconfigureVpnResponse,
+    RollbackVpnResponse, StartVpnRequest, Status, VoidRequest, VpnNetworkChangedEvent,
+    VpnPhysicalNetwork, VpnStatus,
+};
 
 /// Extensions to [`tauri::App`], [`tauri::AppHandle`] and [`tauri::Window`] to access the vpnservice APIs.
 #[cfg(mobile)]

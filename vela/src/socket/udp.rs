@@ -56,6 +56,11 @@ pub(crate) fn new_runtime_udp_session_listener(
 pub struct RuntimeUdpSocket {
     socket: Arc<UdpSocket>,
     context: SocketContext,
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(target_env = "ohos")
+    ))]
+    udp_gro_enabled: std::sync::OnceLock<bool>,
     bound_interface: Option<String>,
     uplink_sockets: RwLock<Vec<(u32, Arc<UdpSocket>)>>,
     uplink_bind: Option<UdpBindOptions>,
@@ -80,6 +85,11 @@ impl RuntimeUdpSocket {
         Self {
             socket,
             context,
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                not(target_env = "ohos")
+            ))]
+            udp_gro_enabled: std::sync::OnceLock::new(),
             bound_interface: None,
             uplink_sockets: RwLock::new(Vec::new()),
             uplink_bind: None,
@@ -425,6 +435,73 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
             }
         }
     }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(target_env = "ohos")
+    ))]
+    async fn recv_session_datagrams_batch(
+        &self,
+        out: &mut Vec<UdpSocketDatagram>,
+        max_batch: usize,
+    ) -> std::io::Result<usize> {
+        if self.uplink_bind.is_some() {
+            let dgram = self.recv_session_datagram().await?;
+            out.push(dgram);
+            return Ok(1);
+        }
+        // Enable UDP_GRO lazily ONLY on sockets that actually consume GRO-split batch receives.
+        // Sockets with `uplink_bind.is_some()` or callers using single-datagram recv_from/recv_datagram
+        // must never have UDP_GRO enabled, otherwise incoming UDP_SEGMENT GSO skbs arrive un-split.
+        let gro_enabled = *self
+            .udp_gro_enabled
+            .get_or_init(|| udp_src::linux_batch::try_enable_udp_gro(&self.socket));
+        let mut raw = Vec::with_capacity(max_batch.min(16));
+        loop {
+            raw.clear();
+            udp_src::linux_batch::recv_datagrams_batch(
+                &self.socket,
+                MAX_UDP_SESSION_DATAGRAM_SIZE,
+                gro_enabled,
+                max_batch,
+                &mut raw,
+            )
+            .await?;
+            let before = out.len();
+            for (payload, remote_addr, dst_ip) in raw.drain(..) {
+                if self.destination_allowed(dst_ip).await? {
+                    out.push(UdpSocketDatagram {
+                        payload,
+                        remote_addr,
+                        meta: UdpSocketRecvMeta { dst_ip },
+                    });
+                }
+            }
+            if out.len() > before {
+                return Ok(out.len() - before);
+            }
+        }
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(target_env = "ohos")
+    ))]
+    async fn send_batch_to(
+        &self,
+        datagrams: &[bytes::Bytes],
+        addr: SocketAddr,
+    ) -> std::io::Result<usize> {
+        if self.context.uplink.is_some() && !normalized_ip(addr.ip()).is_loopback() {
+            let mut sent = 0usize;
+            for d in datagrams {
+                self.send_to(d, addr).await?;
+                sent += 1;
+            }
+            return Ok(sent);
+        }
+        udp_src::linux_batch::send_datagrams_batch(&self.socket, datagrams, addr).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -509,19 +586,23 @@ impl VirtualUdpSocketFactory for RuntimeUdpSocketFactory {
         if !uses_uplink_policy(&options) {
             options.context.uplink = None;
         }
-        #[cfg(target_os = "android")]
-        if options.context.uplink.is_some() {
-            anyhow::bail!(
-                "strict uplink policy requires an Android underlying-Network socket binder"
-            );
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         let per_interface_sockets = options.context.uplink.is_some()
             && options
                 .local_addr
                 .is_none_or(|address| address.ip().is_unspecified())
             && options.bind_device.as_deref().is_none_or(str::is_empty);
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
         let per_interface_sockets = false;
         if per_interface_sockets {
             options.reuse_addr = true;

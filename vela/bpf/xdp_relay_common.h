@@ -4,7 +4,7 @@
 
 #include <linux/types.h>
 
-#define ET_MAX_LISTEN_PORTS 8
+#define ET_MAX_LISTEN_PORTS 16
 #define ET_MAX_ROUTES 16384
 #define ET_MAX_DEVMAP_ENTRIES 4096
 
@@ -22,13 +22,17 @@
 #define ET_PKT_KCP_DST 12
 #define ET_PKT_QUIC_SRC 16
 #define ET_PKT_QUIC_DST 17
+#define ET_PKT_DATA_VNET 22
+#define ET_PKT_FEC_SOURCE 23
+#define ET_PKT_FEC_REPAIR 24
+#define ET_PKT_FEC_FEEDBACK 25
 
 #define ET_FEC_KIND_MASK 0xC0
 #define ET_FLAG_ENCRYPTED 0x01
 #define ET_FLAG_LATENCY_FIRST 0x02
 #define ET_FLAG_COMPRESSED 0x10
 #define ET_AEAD_TAIL_SIZE 28
-#define ET_MAX_PKT_TYPE 21
+#define ET_MAX_PKT_TYPE 25
 #define ET_MAX_FORWARD_COUNTER 7
 
 struct et_xdp_config {
@@ -40,7 +44,7 @@ struct et_xdp_config {
     __u32 num_ports;
     __u8  allow_kcp;        /* 1 = allow fast-path relay of KCP proxy packets */
     __u8  allow_quic;       /* 1 = allow fast-path relay of QUIC proxy packets */
-    __u8  _pad[2];
+    __u16 max_v6_udp_len;   /* host byte order: max UDP length (egress IPv6 MTU - 40) for v4->v6; 0 = fallback */
 };
 
 struct et_route_entry {

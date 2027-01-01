@@ -3,11 +3,13 @@ package com.plugin.vpnservice
 import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
+import android.os.Bundle
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.Command
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
@@ -44,6 +46,16 @@ class StartVpnArgs {
 @InvokeArg
 class SetClientEnabledArgs {
     var enabled: Boolean = false
+}
+
+@InvokeArg
+class ReconfigureRequestIdArgs {
+    var requestId: String = ""
+}
+
+@InvokeArg
+class RegisterNetworkListenerArgs {
+    lateinit var handler: Channel
 }
 
 @TauriPlugin
@@ -134,6 +146,32 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(ret)
     }
 
+    private fun buildVpnArgsBundle(args: StartVpnArgs, requestId: String, instanceId: String): Bundle {
+        return Bundle().apply {
+            putString(TauriVpnService.REQUEST_ID, requestId)
+            putString(TauriVpnService.INSTANCE_ID, instanceId)
+            putString(TauriVpnService.IPV4_ADDR, args.ipv4Addr)
+            putStringArray(TauriVpnService.IPV4_ADDRS, args.ipv4Addrs)
+            putStringArray(TauriVpnService.ROUTES, args.routes)
+            putStringArray(TauriVpnService.EXCLUDED_ROUTES, args.excludedRoutes)
+            putStringArray(TauriVpnService.LEGACY_ROUTES, args.legacyRoutes)
+            putString(TauriVpnService.DNS, args.dns)
+            putStringArray(TauriVpnService.DISALLOWED_APPLICATIONS, args.disallowedApplications)
+            args.mtu?.let { mtu ->
+                putInt(TauriVpnService.MTU, mtu)
+            }
+            args.httpProxyHost?.let { host ->
+                putString(TauriVpnService.HTTP_PROXY_HOST, host)
+            }
+            args.httpProxyPort?.let { port ->
+                putInt(TauriVpnService.HTTP_PROXY_PORT, port)
+            }
+            if (args.httpProxyBypassList.isNotEmpty()) {
+                putStringArray(TauriVpnService.HTTP_PROXY_BYPASS_LIST, args.httpProxyBypassList)
+            }
+        }
+    }
+
     @Command
     fun startVpn(invoke: Invoke) {
         val args = invoke.parseArgs(StartVpnArgs::class.java)
@@ -153,25 +191,7 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
                     return@runOnUiThread
                 }
                 val intent = Intent(activity, TauriVpnService::class.java)
-                intent.putExtra(TauriVpnService.REQUEST_ID, requestId)
-                intent.putExtra(TauriVpnService.INSTANCE_ID, instanceId)
-                intent.putExtra(TauriVpnService.IPV4_ADDR, args.ipv4Addr)
-                intent.putExtra(TauriVpnService.IPV4_ADDRS, args.ipv4Addrs)
-                intent.putExtra(TauriVpnService.ROUTES, args.routes)
-                intent.putExtra(TauriVpnService.EXCLUDED_ROUTES, args.excludedRoutes)
-                intent.putExtra(TauriVpnService.LEGACY_ROUTES, args.legacyRoutes)
-                intent.putExtra(TauriVpnService.DNS, args.dns)
-                intent.putExtra(TauriVpnService.DISALLOWED_APPLICATIONS, args.disallowedApplications)
-                intent.putExtra(TauriVpnService.MTU, args.mtu)
-                args.httpProxyHost?.let { host ->
-                    intent.putExtra(TauriVpnService.HTTP_PROXY_HOST, host)
-                }
-                args.httpProxyPort?.let { port ->
-                    intent.putExtra(TauriVpnService.HTTP_PROXY_PORT, port)
-                }
-                if (args.httpProxyBypassList.isNotEmpty()) {
-                    intent.putExtra(TauriVpnService.HTTP_PROXY_BYPASS_LIST, args.httpProxyBypassList)
-                }
+                intent.putExtras(buildVpnArgsBundle(args, requestId, instanceId))
 
                 try {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -185,6 +205,41 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
             invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun reconfigureVpn(invoke: Invoke) {
+        val args = invoke.parseArgs(StartVpnArgs::class.java)
+        activity.runOnUiThread {
+            val prepareIntent = VpnService.prepare(activity)
+            if (prepareIntent != null) {
+                val ret = JSObject()
+                ret.put("stage", "establish_failed")
+                ret.put("errorMsg", "need_prepare")
+                invoke.resolve(ret)
+                return@runOnUiThread
+            }
+            val requestId = args.requestId ?: java.util.UUID.randomUUID().toString()
+            val instanceId = args.instanceId ?: "legacy"
+            val bundle = buildVpnArgsBundle(args, requestId, instanceId)
+            invoke.resolve(TauriVpnService.reconfigure(bundle))
+        }
+    }
+
+    @Command
+    fun finalizeReconfigureVpn(invoke: Invoke) {
+        val args = invoke.parseArgs(ReconfigureRequestIdArgs::class.java)
+        activity.runOnUiThread {
+            invoke.resolve(TauriVpnService.finalizeReconfigure(args.requestId))
+        }
+    }
+
+    @Command
+    fun rollbackReconfigureVpn(invoke: Invoke) {
+        val args = invoke.parseArgs(ReconfigureRequestIdArgs::class.java)
+        activity.runOnUiThread {
+            invoke.resolve(TauriVpnService.rollbackReconfigure(args.requestId))
         }
     }
 
@@ -220,6 +275,24 @@ class VpnServicePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun getVpnStatus(invoke: Invoke) {
         activity.runOnUiThread { invoke.resolve(TauriVpnService.statusSnapshot()) }
+    }
+
+    @Command
+    fun registerNetworkListener(invoke: Invoke) {
+        val args = invoke.parseArgs(RegisterNetworkListenerArgs::class.java)
+        val channel = args.handler
+        TauriVpnService.nativeNetworkCallback = { payload ->
+            channel.send(payload)
+        }
+        val cached = TauriVpnService.latestNetworkChangedSnapshot()
+        invoke.resolve()
+        if (cached != null) {
+            try {
+                channel.send(cached)
+            } catch (_: Exception) {
+                // Ignore replay failure if the channel is already closed.
+            }
+        }
     }
 
     @Command

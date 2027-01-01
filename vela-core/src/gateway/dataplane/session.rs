@@ -1153,21 +1153,30 @@ where
         state.retained_result_bytes = 0;
         drop(state);
         self.completion_condvar.notify_all();
-        self.completion_notify.notify_one();
+        self.completion_notify.notify_waiters();
     }
 
     pub async fn completion_notified(&self) {
+        let mut wake_generation = None;
         loop {
-            if self.has_completions() {
-                return;
-            }
+            let notified = self.completion_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let state = self.lock_state();
-                if state.lifecycle == SessionLifecycle::Stopped {
+                if state.broker.has_completions() || state.lifecycle == SessionLifecycle::Stopped {
                     return;
                 }
+                let current_generation = state.broker.wake_generation();
+                if let Some(initial_generation) = wake_generation {
+                    if current_generation != initial_generation {
+                        return;
+                    }
+                } else {
+                    wake_generation = Some(current_generation);
+                }
             }
-            self.completion_notify.notified().await;
+            notified.await;
         }
     }
 
@@ -1265,7 +1274,7 @@ where
             .unwrap_or_else(|error| error.into_inner())
             .take();
         self.completion_condvar.notify_all();
-        self.completion_notify.notify_one();
+        self.completion_notify.notify_waiters();
         if notify {
             tracing::trace!("data-plane session queued stop completions");
         }
@@ -1762,5 +1771,48 @@ mod tests {
                 .kind(),
             DataPlaneErrorKind::DeadlineExceeded
         );
+    }
+
+    #[tokio::test]
+    async fn stop_and_discard_all_wake_all_async_completion_waiters() {
+        let stop_session = session();
+        let stop_waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let session = stop_session.clone();
+                tokio::spawn(async move {
+                    session.completion_notified().await;
+                })
+            })
+            .collect();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        stop_session.stop();
+        for waiter in stop_waiters {
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("stop must wake every concurrent completion_notified waiter")
+                .unwrap();
+        }
+
+        let discard_session = session();
+        let discard_waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let session = discard_session.clone();
+                tokio::spawn(async move {
+                    session.completion_notified().await;
+                })
+            })
+            .collect();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        discard_session.discard_all();
+        for waiter in discard_waiters {
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("discard_all must wake every concurrent completion_notified waiter")
+                .unwrap();
+        }
     }
 }

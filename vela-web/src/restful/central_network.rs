@@ -4,23 +4,19 @@ use axum::{
     Extension, Json, Router,
     extract::Path,
     http::StatusCode,
-    routing::{delete, get, patch, post, put},
+    routing::{delete, get, patch},
 };
 use uuid::Uuid;
 
 use super::{AppStateInner, Error, HttpHandleError, authed_user_id, users::AuthSession};
 use crate::central_network::{
-    model::{AclPolicy, ProxyPolicyBundle},
+    model::AclPolicy,
     service::{
         AddMembersReq, CentralNetworkService, CentralNetworkServiceError, GenerateCredentialReq,
         MemberInfo, MembersView, NetworkCredentialInfo, NetworkDetail, NetworkSettings,
-        NetworkSummary, ProxyClientDeviceView, ProxyEndpointRuntimeDto, ProxyPolicyView,
-        ProxyRuntimeView, SelectProxyGroupReq, SetProxyClientReq, StandaloneProxyExitView,
-        TriggerProxyProbeReq, UpdateCredentialReq, UpdateMemberReq, UpdateNetworkReq,
-        UpdateProxyExitReq, UpsertProxyExitReq,
+        NetworkSummary, UpdateCredentialReq, UpdateMemberReq, UpdateNetworkReq,
     },
 };
-use crate::db::ExternalProxyProviderRecord;
 
 type Service = Extension<Arc<CentralNetworkService>>;
 
@@ -333,184 +329,6 @@ impl CentralNetworkApi {
         })
     }
 
-    async fn get_proxy_policy(
-        auth: AuthSession,
-        Extension(service): Service,
-    ) -> Result<Json<ProxyPolicyView>, HttpHandleError> {
-        service
-            .get_proxy_policy(authed_user_id(&auth).await?)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn update_proxy_policy(
-        auth: AuthSession,
-        Extension(service): Service,
-        Json(policy): Json<ProxyPolicyBundle>,
-    ) -> Result<Json<ProxyPolicyView>, HttpHandleError> {
-        service
-            .update_proxy_policy(authed_user_id(&auth).await?, policy)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn query_proxy_runtime(
-        auth: AuthSession,
-        Extension(service): Service,
-    ) -> Result<Json<ProxyRuntimeView>, HttpHandleError> {
-        service
-            .query_proxy_runtime(authed_user_id(&auth).await?, None)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn select_proxy_group_target(
-        auth: AuthSession,
-        Extension(service): Service,
-        Path(group_name): Path<String>,
-        Json(request): Json<SelectProxyGroupReq>,
-    ) -> Result<Json<serde_json::Value>, HttpHandleError> {
-        let active_target = service
-            .select_proxy_group_target(authed_user_id(&auth).await?, &group_name, request)
-            .await
-            .map_err(convert_error)?;
-        Ok(Json(serde_json::json!({ "active_target": active_target })))
-    }
-
-    async fn trigger_proxy_probe(
-        auth: AuthSession,
-        Extension(service): Service,
-        Json(request): Json<TriggerProxyProbeReq>,
-    ) -> Result<Json<Vec<ProxyEndpointRuntimeDto>>, HttpHandleError> {
-        service
-            .trigger_proxy_probe(authed_user_id(&auth).await?, request)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn list_proxy_exits(
-        auth: AuthSession,
-        Extension(service): Service,
-    ) -> Result<Json<Vec<StandaloneProxyExitView>>, HttpHandleError> {
-        service
-            .list_proxy_exits(authed_user_id(&auth).await?)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn upsert_proxy_exit(
-        auth: AuthSession,
-        Extension(service): Service,
-        Json(request): Json<UpsertProxyExitReq>,
-    ) -> Result<Json<StandaloneProxyExitView>, HttpHandleError> {
-        service
-            .upsert_proxy_exit(authed_user_id(&auth).await?, request)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn update_proxy_exit(
-        auth: AuthSession,
-        Extension(service): Service,
-        Path(device_id): Path<Uuid>,
-        Json(request): Json<UpdateProxyExitReq>,
-    ) -> Result<Json<StandaloneProxyExitView>, HttpHandleError> {
-        service
-            .update_proxy_exit(authed_user_id(&auth).await?, device_id, request)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn delete_proxy_exit(
-        auth: AuthSession,
-        Extension(service): Service,
-        Path(device_id): Path<Uuid>,
-    ) -> Result<StatusCode, HttpHandleError> {
-        service
-            .delete_proxy_exit(authed_user_id(&auth).await?, device_id)
-            .await
-            .map_err(convert_error)?;
-        Ok(StatusCode::NO_CONTENT)
-    }
-
-    async fn list_proxy_clients(
-        auth: AuthSession,
-        Extension(service): Service,
-    ) -> Result<Json<Vec<ProxyClientDeviceView>>, HttpHandleError> {
-        service
-            .list_proxy_clients(authed_user_id(&auth).await?)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn set_proxy_client(
-        auth: AuthSession,
-        Extension(service): Service,
-        Path(device_id): Path<Uuid>,
-        Json(request): Json<SetProxyClientReq>,
-    ) -> Result<Json<ProxyClientDeviceView>, HttpHandleError> {
-        service
-            .set_proxy_client_enabled(authed_user_id(&auth).await?, device_id, request.enabled)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn list_proxy_providers(
-        auth: AuthSession,
-        Extension(service): Service,
-    ) -> Result<Json<Vec<ExternalProxyProviderRecord>>, HttpHandleError> {
-        service
-            .list_external_providers(authed_user_id(&auth).await?)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn upsert_proxy_provider(
-        auth: AuthSession,
-        Extension(service): Service,
-        Json(provider): Json<ExternalProxyProviderRecord>,
-    ) -> Result<Json<ExternalProxyProviderRecord>, HttpHandleError> {
-        service
-            .upsert_external_provider(authed_user_id(&auth).await?, provider)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
-    async fn delete_proxy_provider(
-        auth: AuthSession,
-        Extension(service): Service,
-        Path(provider_id): Path<String>,
-    ) -> Result<StatusCode, HttpHandleError> {
-        service
-            .delete_external_provider(authed_user_id(&auth).await?, &provider_id)
-            .await
-            .map_err(convert_error)?;
-        Ok(StatusCode::NO_CONTENT)
-    }
-
-    async fn sync_proxy_provider(
-        auth: AuthSession,
-        Extension(service): Service,
-        Path(provider_id): Path<String>,
-    ) -> Result<Json<ExternalProxyProviderRecord>, HttpHandleError> {
-        service
-            .sync_external_provider(authed_user_id(&auth).await?, &provider_id)
-            .await
-            .map(Json)
-            .map_err(convert_error)
-    }
-
     pub fn build_route() -> Router<AppStateInner> {
         Router::new()
             .route(
@@ -527,41 +345,6 @@ impl CentralNetworkApi {
             .route(
                 "/api/v1/networks/{network-id}/acl-policy",
                 get(Self::get_acl_policy).put(Self::update_acl_policy),
-            )
-            .route(
-                "/api/v1/proxy/policy",
-                get(Self::get_proxy_policy).put(Self::update_proxy_policy),
-            )
-            .route("/api/v1/proxy/runtime", get(Self::query_proxy_runtime))
-            .route(
-                "/api/v1/proxy/groups/{group-name}/select",
-                post(Self::select_proxy_group_target),
-            )
-            .route("/api/v1/proxy/probe", post(Self::trigger_proxy_probe))
-            .route(
-                "/api/v1/proxy/exits",
-                get(Self::list_proxy_exits).post(Self::upsert_proxy_exit),
-            )
-            .route(
-                "/api/v1/proxy/exits/{device-id}",
-                patch(Self::update_proxy_exit).delete(Self::delete_proxy_exit),
-            )
-            .route("/api/v1/proxy/clients", get(Self::list_proxy_clients))
-            .route(
-                "/api/v1/proxy/clients/{device-id}",
-                put(Self::set_proxy_client),
-            )
-            .route(
-                "/api/v1/proxy/providers",
-                get(Self::list_proxy_providers).post(Self::upsert_proxy_provider),
-            )
-            .route(
-                "/api/v1/proxy/providers/{provider-id}",
-                delete(Self::delete_proxy_provider),
-            )
-            .route(
-                "/api/v1/proxy/providers/{provider-id}/sync",
-                post(Self::sync_proxy_provider),
             )
             .route(
                 "/api/v1/networks/{network-id}/members",
@@ -688,5 +471,98 @@ mod tests {
             ]
         );
         assert!(info.relay_data);
+    }
+
+    #[tokio::test]
+    async fn removed_controller_proxy_control_routes_all_return_404_on_http_router() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+
+        let db = crate::db::Db::memory_db().await;
+        let manager = Arc::new(crate::client_manager::ClientManager::new(
+            db.clone(),
+            None,
+            crate::client_manager::HeartbeatPolicy::default(),
+            Arc::new(crate::FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        ));
+        let service = Arc::new(CentralNetworkService::new(db, manager.clone()));
+        let app = CentralNetworkApi::build_route()
+            .layer(Extension(service))
+            .with_state(manager);
+
+        let id = Uuid::new_v4();
+        let removed_cases = [
+            // Retired global proxy plane routes
+            ("GET", "/api/v1/proxy/policy".to_owned()),
+            ("PUT", "/api/v1/proxy/policy".to_owned()),
+            ("GET", "/api/v1/proxy/runtime".to_owned()),
+            ("POST", "/api/v1/proxy/groups/PROXY/select".to_owned()),
+            ("POST", "/api/v1/proxy/probe".to_owned()),
+            ("GET", "/api/v1/proxy/exits".to_owned()),
+            ("POST", "/api/v1/proxy/exits".to_owned()),
+            ("PATCH", format!("/api/v1/proxy/exits/{id}")),
+            ("DELETE", format!("/api/v1/proxy/exits/{id}")),
+            ("GET", "/api/v1/proxy/clients".to_owned()),
+            ("PUT", format!("/api/v1/proxy/clients/{id}")),
+            ("GET", "/api/v1/proxy/providers".to_owned()),
+            ("POST", "/api/v1/proxy/providers".to_owned()),
+            ("DELETE", format!("/api/v1/proxy/providers/{id}")),
+            ("POST", format!("/api/v1/proxy/providers/{id}/sync")),
+            // Removed controller proxy policy, template, ruleset-cache, rule-testing, and device control routes
+            ("GET", "/api/v1/proxy/templates".to_owned()),
+            ("POST", "/api/v1/proxy/templates".to_owned()),
+            ("GET", format!("/api/v1/proxy/templates/{id}")),
+            ("PUT", format!("/api/v1/proxy/templates/{id}")),
+            ("DELETE", format!("/api/v1/proxy/templates/{id}")),
+            ("POST", "/api/v1/proxy/parse-rules".to_owned()),
+            ("GET", "/api/v1/proxy/ruleset-cache".to_owned()),
+            ("POST", "/api/v1/proxy/ruleset-cache/refresh".to_owned()),
+            ("POST", "/api/v1/proxy/test-rule".to_owned()),
+            ("GET", format!("/api/v1/devices/{id}/proxy-policy")),
+            ("PUT", format!("/api/v1/devices/{id}/proxy-policy")),
+            ("DELETE", format!("/api/v1/devices/{id}/proxy-policy")),
+            ("POST", format!("/api/v1/devices/{id}/proxy-policy/refresh")),
+            ("POST", format!("/api/v1/devices/{id}/proxy-import")),
+            ("GET", format!("/api/v1/devices/{id}/proxy-runtime")),
+            ("POST", format!("/api/v1/devices/{id}/proxy-probe")),
+            (
+                "POST",
+                format!("/api/v1/devices/{id}/proxy-groups/PROXY/select"),
+            ),
+        ];
+        for (method, uri) in removed_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "removed controller proxy route {method} {uri} must return 404"
+            );
+        }
+
+        // Gateway info route still responds 200 OK.
+        let gw_info = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/networks/gateway-info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gw_info.status(), StatusCode::OK);
     }
 }

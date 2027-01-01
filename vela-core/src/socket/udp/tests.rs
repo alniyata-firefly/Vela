@@ -1472,16 +1472,54 @@ async fn udp_session_layer_connects_with_shared_recv_loop() {
     );
 }
 
+struct PendingRecvVirtualUdpSocket {
+    local_addr: SocketAddr,
+}
+
+#[async_trait]
+impl VirtualUdpSocket for PendingRecvVirtualUdpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+        Ok(data.len())
+    }
+
+    async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        std::future::pending().await
+    }
+}
+
 #[tokio::test]
 async fn cancelled_udp_session_connect_cleans_registered_state() {
     let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
-    let socket = Arc::new(MockVirtualUdpSocket::new(local_addr, Vec::new()));
+    let socket = Arc::new(PendingRecvVirtualUdpSocket { local_addr });
     let layer = UdpSessionLayer::new(socket);
 
     let result = tokio::time::timeout(Duration::from_millis(50), layer.connect(peer_addr)).await;
 
     assert!(result.is_err());
+    assert!(layer.pending_connects.is_empty());
+    assert!(layer.sessions.is_empty());
+}
+
+#[tokio::test]
+async fn udp_session_layer_connect_fails_promptly_when_recv_loop_stops() {
+    let local_addr = SocketAddr::from(([127, 0, 0, 1], 12000));
+    let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12001));
+    let socket = Arc::new(MockVirtualUdpSocket::new(local_addr, Vec::new()));
+    let layer = UdpSessionLayer::new(socket);
+
+    let result = tokio::time::timeout(Duration::from_millis(500), layer.connect(peer_addr))
+        .await
+        .expect("connect must not stall for 3s after recv loop stops");
+
+    assert!(matches!(
+        result,
+        Err(UdpSessionConnectError::InvalidPacket(_))
+    ));
     assert!(layer.pending_connects.is_empty());
     assert!(layer.sessions.is_empty());
 }
@@ -2531,4 +2569,79 @@ fn stun_classifier_requires_cookie_and_stun_bits() {
     stun[0] = 0xC0;
     assert!(!is_stun_packet(&stun));
     assert!(!is_stun_packet(&stun[..UDP_TUNNEL_HEADER_SIZE - 1]));
+}
+
+#[test]
+fn parse_quic_initial_dcid_rejects_overflowing_token_len() {
+    let build_initial = |token_len: u64| {
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0xC0; // Long header, fixed bit, Initial packet
+        pkt[1..5].copy_from_slice(&1u32.to_be_bytes()); // QUIC v1
+        pkt[5] = 4; // DCID len
+        pkt[6..10].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        pkt[10] = 0; // SCID len
+        // 8-byte QUIC varint encoding (2-bit prefix 0b11)
+        let encoded = (0b11u64 << 62) | (token_len & ((1u64 << 62) - 1));
+        pkt[11..19].copy_from_slice(&encoded.to_be_bytes());
+        // Valid 1-byte packet_len right after if token_len were 0
+        pkt[19] = 16;
+        pkt
+    };
+
+    // Sanity check: token_len == 0 parses cleanly.
+    assert_eq!(
+        parse_quic_initial_dcid(&build_initial(0)),
+        Some(vec![0x11, 0x22, 0x33, 0x44])
+    );
+    // Triggers 32-bit usize wraparound in `token_len_offset + token_len_size + token_len`.
+    assert_eq!(
+        parse_quic_initial_dcid(&build_initial(u64::from(u32::MAX) - 10)),
+        None
+    );
+    assert_eq!(
+        parse_quic_initial_dcid(&build_initial(u64::from(u32::MAX))),
+        None
+    );
+    // Maximum 62-bit QUIC varint value.
+    assert_eq!(
+        parse_quic_initial_dcid(&build_initial((1u64 << 62) - 1)),
+        None
+    );
+}
+
+#[tokio::test]
+async fn hole_punch_observer_wait_for_source_addr_exits_on_shutdown_even_if_stranded() {
+    let observers = Arc::new(DashMap::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let registry = UdpHolePunchObserverRegistry {
+        observers: observers.clone(),
+        shutdown: shutdown_rx,
+    };
+    let mut observer = registry.observe(77).unwrap();
+    let wait = tokio::spawn(async move { observer.wait_for_source_addr().await });
+    tokio::task::yield_now().await;
+
+    // Simulate shutdown racing after insertion where `observers.clear()` did not remove entry 77.
+    shutdown_tx.send(true).unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(1), wait)
+        .await
+        .expect("stranded hole-punch observer must exit on shutdown")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(observers.is_empty());
+
+    assert_eq!(
+        registry
+            .prepare(78, Duration::from_secs(10))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        registry.observe(78).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert!(observers.is_empty());
 }

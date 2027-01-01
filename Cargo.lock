@@ -10696,7 +10696,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vela"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -10836,7 +10836,7 @@ dependencies = [
 
 [[package]]
 name = "vela-core"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -10926,7 +10926,7 @@ dependencies = [
 
 [[package]]
 name = "vela-gui"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11010,7 +11010,7 @@ dependencies = [
 
 [[package]]
 name = "vela-proto"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11049,22 +11049,26 @@ dependencies = [
 
 [[package]]
 name = "vela-proxy-compat"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "blake2 0.10.6",
  "bytes",
  "chacha20poly1305 0.10.1",
  "dashmap",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "libc",
  "md-5",
  "once_cell",
  "parking_lot 0.12.5",
  "percent-encoding",
+ "quinn",
  "rand 0.8.8",
+ "rcgen",
  "regex",
  "ring",
  "rustls",
@@ -11074,6 +11078,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "smoltcp",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -11087,7 +11092,7 @@ dependencies = [
 
 [[package]]
 name = "vela-reality"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -11110,7 +11115,7 @@ dependencies = [
 
 [[package]]
 name = "vela-routing"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -11165,7 +11170,7 @@ dependencies = [
 
 [[package]]
 name = "vela-web"
-version = "3.0.3"
+version = "3.1.0"
 dependencies = [
  "ab_glyph",
  "anyhow",

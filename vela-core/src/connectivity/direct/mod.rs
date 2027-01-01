@@ -30,8 +30,10 @@ use crate::{
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
     peers::{
-        PeerConnectionOrigin, conn::peer_conn::PeerConnId,
-        foreign_network::ForeignNetworkRpcRegistrar, peer_manager::PeerManagerCore,
+        PeerConnectionOrigin,
+        conn::{peer::is_on_link_ula, peer_conn::PeerConnId},
+        foreign_network::ForeignNetworkRpcRegistrar,
+        peer_manager::PeerManagerCore,
         peer_rpc::PeerRpcManager,
     },
     process_runtime::ProtectedTcpPortRegistry,
@@ -65,6 +67,7 @@ mod udp;
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IPV6_TIER1_FALLBACK_BUDGET: Duration = Duration::from_millis(2000);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const IPV6_HEAD_START: Duration = Duration::from_millis(250);
@@ -444,6 +447,11 @@ where
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
         let now = Instant::now();
+        let local_ula_prefixes = if data.prefers_ipv6() {
+            data.local_ula_prefixes().await
+        } else {
+            Vec::new()
+        };
         data.peer_manager
             .get_route()
             .list_routes()
@@ -468,7 +476,7 @@ where
                     && if data.prefers_ipv6() {
                         data.ipv6_upgrades.should_attempt(
                             route.peer_id,
-                            data.has_ipv6_connection(route.peer_id),
+                            data.has_preferred_ipv6_connection(route.peer_id, &local_ula_prefixes),
                             data.has_live_connection(route.peer_id),
                         )
                     } else {
@@ -509,6 +517,82 @@ where
                     .get_peer_by_id(peer_id)
             })
             .is_some_and(|peer| peer.has_live_ipv6_connection())
+    }
+
+    fn has_preferred_ipv6_connection(
+        &self,
+        peer_id: PeerId,
+        local_ula_prefixes: &[(Ipv6Addr, u8)],
+    ) -> bool {
+        self.peer_manager
+            .get_peer_map()
+            .get_peer_by_id(peer_id)
+            .or_else(|| {
+                self.peer_manager
+                    .get_foreign_network_client()
+                    .get_peer_map()
+                    .get_peer_by_id(peer_id)
+            })
+            .is_some_and(|peer| peer.has_preferred_ipv6_connection(local_ula_prefixes))
+    }
+
+    async fn local_ula_prefixes(&self) -> Vec<(Ipv6Addr, u8)> {
+        let context = self
+            .options
+            .udp_bind
+            .context
+            .clone()
+            .with_ip_version(IpVersion::V6);
+        let local = self.host.collect_ip_addrs(&context).await;
+        let mut prefixes = Vec::new();
+        let mut saw_ipv6_interface_network = false;
+
+        for network in &local.interface_networks {
+            let Some(crate::proto::common::IpAddr {
+                ip: Some(crate::proto::common::ip_addr::Ip::Ipv6(raw)),
+            }) = network.address
+            else {
+                continue;
+            };
+            let ip = Ipv6Addr::from(raw);
+            if ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some()
+                || self.peer_manager.is_easytier_managed_ipv6(&ip).await
+            {
+                continue;
+            }
+            saw_ipv6_interface_network = true;
+            if !ip.is_unique_local() {
+                continue;
+            }
+            if let Some(prefix_len) = network
+                .prefix_length
+                .and_then(|len| u8::try_from(len).ok())
+                .filter(|len| (1..=128).contains(len))
+            {
+                let entry = (ip, prefix_len);
+                if !prefixes.contains(&entry) {
+                    prefixes.push(entry);
+                }
+            }
+        }
+
+        if !saw_ipv6_interface_network {
+            for raw in &local.interface_ipv6s {
+                let ip = Ipv6Addr::from(*raw);
+                if ip.is_unique_local() && !self.peer_manager.is_easytier_managed_ipv6(&ip).await {
+                    let entry = (ip, 64);
+                    if !prefixes.contains(&entry) {
+                        prefixes.push(entry);
+                    }
+                }
+            }
+        }
+
+        prefixes
     }
 
     fn has_live_connection(&self, peer_id: PeerId) -> bool {
@@ -571,11 +655,12 @@ where
                 || (self.prefers_ipv6() && self.has_live_connection(dst_peer_id))
             {
                 if self.prefers_ipv6() {
-                    // The existing IPv4 connection remains usable. Retry upgrades
-                    // independently per peer, without tearing down a working path.
+                    let local_ula_prefixes = self.local_ula_prefixes().await;
+                    // The existing IPv4 or off-link ULA connection remains usable.
+                    // Retry upgrades independently per peer, without tearing down a working path.
                     self.ipv6_upgrades.completed(
                         dst_peer_id,
-                        self.has_ipv6_connection(dst_peer_id),
+                        self.has_preferred_ipv6_connection(dst_peer_id, &local_ula_prefixes),
                         self.has_live_connection(dst_peer_id),
                     );
                 }
@@ -594,8 +679,40 @@ where
                 .try_direct_connect_with_ip_list_legacy(dst_peer_id, ip_list)
                 .await;
         }
-        if self.has_ipv6_connection(dst_peer_id) {
+        let local_ula_prefixes = self.local_ula_prefixes().await;
+        if self.has_preferred_ipv6_connection(dst_peer_id, &local_ula_prefixes) {
             return Ok(());
+        }
+
+        // Literal IPv4-only listeners cannot provide a v6 path. Do not delay
+        // those peers just because another peer in this network supports v6.
+        let may_have_ipv6 = ip_list.listeners.iter().any(|listener| {
+            Url::parse(&listener.url).is_ok_and(|url| {
+                url.scheme() != "ring"
+                    && match literal_url_ip(&url) {
+                        Some(IpAddr::V6(_)) => true,
+                        Some(IpAddr::V4(_)) => false,
+                        None => matches!(url.host(), Some(Host::Domain(_))),
+                    }
+            })
+        });
+
+        // If the peer already has a live off-link ULA connection, only retry
+        // Tier 1 preferred IPv6 upgrades without re-dialing Tier 2 ULA or IPv4.
+        if self.has_ipv6_connection(dst_peer_id) {
+            if may_have_ipv6 {
+                let _ = crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
+                    let targets = self
+                        .preferred_ipv6_targets(&ip_list, &local_ula_prefixes)
+                        .await?;
+                    self.try_ipv6_target_group(dst_peer_id, targets.tier1).await
+                })
+                .await;
+            }
+            if self.has_live_connection(dst_peer_id) {
+                return Ok(());
+            }
+            anyhow::bail!("preferred IPv6 upgrade failed and existing IPv6 connection closed");
         }
 
         let ipv4 = async {
@@ -612,6 +729,7 @@ where
                 dst_peer_id,
                 GetIpListResponse {
                     listeners: listeners.into_iter().map(Into::into).collect(),
+                    interface_ipv4s: ip_list.interface_ipv4s.clone(),
                     ..Default::default()
                 },
             )
@@ -623,22 +741,16 @@ where
             Ok(())
         };
 
-        // Literal IPv4-only listeners cannot provide a v6 path. Do not delay
-        // those peers just because another peer in this network supports v6.
-        let may_have_ipv6 = ip_list.listeners.iter().any(|listener| {
-            Url::parse(&listener.url)
-                .is_ok_and(|url| matches!(url.host(), Some(Host::Ipv6(_)) | Some(Host::Domain(_))))
-        });
         if !may_have_ipv6 {
             return ipv4.await;
         }
 
         let ipv6 = async {
             crate::foundation::time::timeout(DIRECT_CONNECT_TIMEOUT, async {
-                let listeners = self
-                    .preferred_family_targets(&ip_list, IpVersion::V6)
+                let targets = self
+                    .preferred_ipv6_targets(&ip_list, &local_ula_prefixes)
                     .await?;
-                self.try_ipv6_targets(dst_peer_id, listeners).await
+                self.try_ipv6_targets(dst_peer_id, targets).await
             })
             .await
             .map_err(|_| anyhow::anyhow!("IPv6 direct attempt timed out"))?
@@ -657,15 +769,18 @@ where
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
         for raw in &ip_list.listeners {
-            let listener: Url = raw.clone().into();
+            let Ok(listener) = Url::try_from(raw) else {
+                continue;
+            };
             if listener.scheme() == "ring"
                 || listener.host().is_none()
                 || mapped_listener_port(&listener).is_none()
             {
                 continue;
             }
-            if matches!(listener.host(), Some(Host::Ipv4(_))) && family == IpVersion::V6
-                || matches!(listener.host(), Some(Host::Ipv6(_))) && family == IpVersion::V4
+            if matches!(literal_url_ip(&listener), Some(IpAddr::V4(_))) && family == IpVersion::V6
+                || matches!(literal_url_ip(&listener), Some(IpAddr::V6(_)))
+                    && family == IpVersion::V4
             {
                 continue;
             }
@@ -704,6 +819,11 @@ where
                     ip => vec![ip],
                 };
                 for ip in ips {
+                    if (family == IpVersion::V6 && !ip.is_ipv6())
+                        || (family == IpVersion::V4 && !ip.is_ipv4())
+                    {
+                        continue;
+                    }
                     if ip.is_unspecified()
                         || ip.is_multicast()
                         || (ip.is_loopback() && !self.options.testing)
@@ -752,7 +872,57 @@ where
         Ok(targets)
     }
 
+    async fn preferred_ipv6_targets(
+        &self,
+        ip_list: &GetIpListResponse,
+        local_ula_prefixes: &[(Ipv6Addr, u8)],
+    ) -> anyhow::Result<Ipv6DirectTargets> {
+        let targets = self
+            .preferred_family_targets(ip_list, IpVersion::V6)
+            .await?;
+        Ok(classify_ipv6_direct_targets(targets, local_ula_prefixes))
+    }
+
     async fn try_ipv6_targets(
+        self: &Arc<Self>,
+        dst_peer_id: PeerId,
+        targets: Ipv6DirectTargets,
+    ) -> anyhow::Result<()> {
+        if targets.tier1.is_empty() && targets.tier2.is_empty() {
+            anyhow::bail!("no usable IPv6 direct listener");
+        }
+        if targets.tier1.is_empty() {
+            return self.try_ipv6_target_group(dst_peer_id, targets.tier2).await;
+        }
+        if targets.tier2.is_empty() {
+            return self.try_ipv6_target_group(dst_peer_id, targets.tier1).await;
+        }
+        match crate::foundation::time::timeout(
+            IPV6_TIER1_FALLBACK_BUDGET,
+            self.try_ipv6_target_group(dst_peer_id, targets.tier1),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    ?error,
+                    dst_peer_id,
+                    "Tier 1 IPv6 direct targets failed; falling back to Tier 2 off-link ULA"
+                );
+                self.try_ipv6_target_group(dst_peer_id, targets.tier2).await
+            }
+            Err(_) => {
+                tracing::debug!(
+                    dst_peer_id,
+                    "Tier 1 IPv6 direct targets timed out; falling back to Tier 2 off-link ULA"
+                );
+                self.try_ipv6_target_group(dst_peer_id, targets.tier2).await
+            }
+        }
+    }
+
+    async fn try_ipv6_target_group(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
         targets: Vec<Url>,
@@ -783,13 +953,13 @@ where
             .listeners
             .clone()
             .into_iter()
-            .map(Into::<Url>::into)
+            .filter_map(|raw| Url::try_from(&raw).ok())
             .filter(|listener| listener.scheme() != "ring")
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
             .filter(|listener| {
-                self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
+                self.options.enable_ipv6 || !matches!(literal_url_ip(listener), Some(IpAddr::V6(_)))
             })
             .collect::<Vec<_>>();
 
@@ -902,23 +1072,36 @@ where
         }
     }
 
+    fn allowed_ip_version(&self) -> IpVersion {
+        if self.options.enable_ipv6 {
+            IpVersion::Both
+        } else {
+            IpVersion::V4
+        }
+    }
+
     async fn collect_direct_connect_candidates(
         self: &Arc<Self>,
         ip_list: &GetIpListResponse,
         listener: &Url,
         candidates: &mut Vec<Url>,
     ) {
-        let Ok(mut addrs) = resolve_mapped_listener_addrs(
-            listener,
-            self.options.tcp_bind.context.clone(),
-            self.dns.as_ref(),
-        )
-        .await
+        let ip_version = self.allowed_ip_version();
+        let resolve_context = DirectTransport::from_url(listener)
+            .map(|transport| self.options.socket_context(transport, ip_version))
+            .unwrap_or_else(|_| {
+                self.options
+                    .tcp_bind
+                    .context
+                    .clone()
+                    .with_ip_version(ip_version)
+            });
+        let Ok(addrs) =
+            resolve_mapped_listener_addrs(listener, resolve_context, self.dns.as_ref()).await
         else {
             tracing::error!(?listener, "failed to resolve direct listener");
             return;
         };
-        let listener_host = addrs.pop();
         let is_udp = protocol_uses_udp(listener.scheme());
         let local_listeners = self.running_listeners.local_listener_urls();
         let port_has_local_listener = |port: u16| {
@@ -931,68 +1114,98 @@ where
                 || (!is_udp && self.protected_tcp_ports.contains(target.port()));
             port_is_protected && self.host.is_local_ip(&target.ip())
         };
+        let is_literal = literal_url_ip(listener).is_some();
+        let mut seen = HashSet::new();
+        let mut push_url = |url: Url| {
+            if seen.insert(url.to_string()) {
+                candidates.push(url);
+            }
+        };
 
-        match listener_host {
-            Some(SocketAddr::V4(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                for ip in ip_list
-                    .interface_ipv4s
-                    .iter()
-                    .chain(ip_list.public_ipv4.iter())
+        for addr in addrs {
+            match addr {
+                SocketAddr::V4(socket_addr) if socket_addr.ip().is_unspecified() => {
+                    for ip in ip_list
+                        .interface_ipv4s
+                        .iter()
+                        .chain(ip_list.public_ipv4.iter())
+                    {
+                        let target =
+                            SocketAddr::new(IpAddr::V4(ip.addr.into()), socket_addr.port());
+                        if should_deny_target(&target) {
+                            continue;
+                        }
+                        let mut url = listener.clone();
+                        if url.set_ip_host(target.ip()).is_ok() {
+                            push_url(url);
+                        }
+                    }
+                }
+                SocketAddr::V4(socket_addr)
+                    if (!socket_addr.ip().is_loopback() || self.options.testing)
+                        && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
                 {
-                    let target = SocketAddr::new(IpAddr::V4(ip.addr.into()), socket_addr.port());
-                    if should_deny_target(&target) {
-                        continue;
-                    }
-                    let mut url = listener.clone();
-                    if url.set_ip_host(target.ip()).is_ok() {
-                        candidates.push(url);
+                    if is_literal {
+                        push_url(listener.clone());
+                    } else {
+                        let mut url = listener.clone();
+                        if url.set_ip_host(IpAddr::V4(*socket_addr.ip())).is_ok() {
+                            push_url(url);
+                        }
                     }
                 }
-            }
-            Some(SocketAddr::V4(socket_addr))
-                if (!socket_addr.ip().is_loopback() || self.options.testing)
-                    && !should_deny_target(&SocketAddr::V4(socket_addr)) =>
-            {
-                candidates.push(listener.clone());
-            }
-            Some(SocketAddr::V6(socket_addr)) if socket_addr.ip().is_unspecified() => {
-                let mut ipv6_candidates = HashSet::new();
-                for ip in ip_list
-                    .interface_ipv6s
-                    .iter()
-                    .chain(ip_list.public_ipv6.iter())
-                    .map(|ip| Ipv6Addr::from(*ip))
+                SocketAddr::V6(_) if !self.options.enable_ipv6 => {
+                    tracing::debug!(
+                        ?listener,
+                        "skip IPv6 direct target because enable_ipv6 is false"
+                    );
+                }
+                SocketAddr::V6(socket_addr) if socket_addr.ip().is_unspecified() => {
+                    let mut ipv6_candidates = HashSet::new();
+                    for ip in ip_list
+                        .interface_ipv6s
+                        .iter()
+                        .chain(ip_list.public_ipv6.iter())
+                        .map(|ip| Ipv6Addr::from(*ip))
+                    {
+                        if self.is_usable_public_ipv6(&ip).await {
+                            ipv6_candidates.insert(ip);
+                        }
+                    }
+                    for ip in ipv6_candidates {
+                        let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
+                        if should_deny_target(&target) {
+                            continue;
+                        }
+                        let mut url = listener.clone();
+                        if url.set_ip_host(target.ip()).is_ok() {
+                            push_url(url);
+                        }
+                    }
+                }
+                SocketAddr::V6(socket_addr)
+                    if self
+                        .peer_manager
+                        .is_easytier_managed_ipv6(socket_addr.ip())
+                        .await =>
                 {
-                    if self.is_usable_public_ipv6(&ip).await {
-                        ipv6_candidates.insert(ip);
+                    tracing::debug!(?listener, "skip managed IPv6 direct target");
+                }
+                SocketAddr::V6(socket_addr)
+                    if (!socket_addr.ip().is_loopback() || self.options.testing)
+                        && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
+                {
+                    if is_literal {
+                        push_url(listener.clone());
+                    } else {
+                        let mut url = listener.clone();
+                        if url.set_ip_host(IpAddr::V6(*socket_addr.ip())).is_ok() {
+                            push_url(url);
+                        }
                     }
                 }
-                for ip in ipv6_candidates {
-                    let target = SocketAddr::new(IpAddr::V6(ip), socket_addr.port());
-                    if should_deny_target(&target) {
-                        continue;
-                    }
-                    let mut url = listener.clone();
-                    if url.set_ip_host(target.ip()).is_ok() {
-                        candidates.push(url);
-                    }
-                }
+                _ => {}
             }
-            Some(SocketAddr::V6(socket_addr))
-                if self
-                    .peer_manager
-                    .is_easytier_managed_ipv6(socket_addr.ip())
-                    .await =>
-            {
-                tracing::debug!(?listener, "skip managed IPv6 direct target");
-            }
-            Some(SocketAddr::V6(socket_addr))
-                if (!socket_addr.ip().is_loopback() || self.options.testing)
-                    && !should_deny_target(&SocketAddr::V6(socket_addr)) =>
-            {
-                candidates.push(listener.clone());
-            }
-            _ => {}
         }
     }
 
@@ -1035,6 +1248,9 @@ where
 
     async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
+        if !self.options.enable_ipv6 && matches!(literal_url_ip(&url), Some(IpAddr::V6(_))) {
+            anyhow::bail!("IPv6 direct connection disabled for {url}");
+        }
         let (peer_id, conn_id) = match public_udp_punch_family(&url) {
             Some(IpVersion::V6) => self.connect_public_ipv6(dst_peer_id, &url).await?,
             Some(IpVersion::V4) => match self.connect_public_ipv4(dst_peer_id, &url).await {
@@ -1069,7 +1285,8 @@ where
             self.dns.as_ref(),
             &normalized,
             default_port,
-            self.options.socket_context(transport, IpVersion::Both),
+            self.options
+                .socket_context(transport, self.allowed_ip_version()),
         )
         .await?;
         let bind_addrs = if self.options.bind_device
@@ -1880,13 +2097,7 @@ async fn resolve_mapped_listener_addrs(
 ) -> anyhow::Result<Vec<SocketAddr>> {
     let port = mapped_listener_port(listener)
         .ok_or_else(|| anyhow::anyhow!("listener has no default port: {listener}"))?;
-    resolve_url_addrs(
-        listener,
-        port,
-        context.with_ip_version(IpVersion::Both),
-        dns,
-    )
-    .await
+    resolve_url_addrs(listener, port, context, dns).await
 }
 
 fn resolve_literal_url(url: &Url, ip_version: IpVersion) -> anyhow::Result<SocketAddr> {
@@ -1910,13 +2121,38 @@ fn literal_url_ip(url: &Url) -> Option<IpAddr> {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Ipv6DirectTargets {
+    tier1: Vec<Url>,
+    tier2: Vec<Url>,
+}
+
+fn classify_ipv6_direct_targets(
+    targets: Vec<Url>,
+    local_ula_prefixes: &[(Ipv6Addr, u8)],
+) -> Ipv6DirectTargets {
+    let mut tiered = Ipv6DirectTargets::default();
+    for url in targets {
+        match literal_url_ip(&url) {
+            Some(IpAddr::V6(remote))
+                if remote.is_unique_local() && !is_on_link_ula(remote, local_ula_prefixes) =>
+            {
+                tiered.tier2.push(url);
+            }
+            Some(IpAddr::V6(_)) => tiered.tier1.push(url),
+            _ => {}
+        }
+    }
+    tiered
+}
+
 fn public_udp_punch_family(url: &Url) -> Option<IpVersion> {
     if url.scheme() != "udp" {
         return None;
     }
     match literal_url_ip(url) {
         Some(IpAddr::V4(ip)) if is_public_ipv4(ip) => Some(IpVersion::V4),
-        Some(IpAddr::V6(_)) => Some(IpVersion::V6),
+        Some(IpAddr::V6(ip)) if is_public_ipv6(ip) => Some(IpVersion::V6),
         _ => None,
     }
 }
@@ -1934,6 +2170,15 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
         && !ip.is_broadcast()
         && !ip.is_unspecified()
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    !ip.is_unique_local()
+        && !ip.is_loopback()
+        && !ip.is_unicast_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip.to_ipv4_mapped().is_none()
 }
 
 #[cfg(test)]
@@ -2210,6 +2455,12 @@ mod tests {
         for (raw_url, expected_family) in [
             ("udp://198.51.100.7:2862", Some(IpVersion::V4)),
             ("udp://[2001:db8::7]:2862", Some(IpVersion::V6)),
+            ("udp://[2408:8207::7]:2862", Some(IpVersion::V6)),
+            ("udp://[fd00:3:1::1]:2862", None),
+            ("udp://[fc00::1]:2862", None),
+            ("udp://[::1]:2862", None),
+            ("udp://[fe80::1]:2862", None),
+            ("udp://[::ffff:198.51.100.7]:2862", None),
             ("udp://192.168.1.7:2862", None),
             ("udp://peer.example:2862", None),
             ("tcp://198.51.100.7:2862", None),

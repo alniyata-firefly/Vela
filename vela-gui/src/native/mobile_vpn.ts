@@ -4,16 +4,32 @@ import { v4 as uuidv4 } from 'uuid'
 import * as Utils from '../../../vela-web/frontend-lib/src/modules/utils'
 import {
   consume_vpn_tile_action,
+  finalize_reconfigure_vpn,
   get_vpn_status,
   prepare_vpn,
+  reconfigure_vpn,
+  rollback_reconfigure_vpn,
   start_vpn,
   stop_vpn,
   set_client_enabled,
   type VpnTileAction,
   type VpnStatusResponse,
 } from '../../../tauri-plugin-vpnservice/guest-js/index'
-import { getMobileTunConfig, clearTunFd, collectNetworkInfo, getConfig, getLocalVpnStatus, isLocalVpnConnected, listNetworkInstanceIds, onNetworkChanged, setCompatTunMtu, setTunFd } from './backend'
-import { LOCAL_PROXY_INSTANCE_ID, loadLocalProxyConfig } from './local_proxy'
+import {
+  getMobileTunConfig,
+  clearTunFd,
+  collectNetworkInfo,
+  getConfig,
+  getLocalVpnStatus,
+  isLocalVpnConnected,
+  listNetworkInstanceIds,
+  notifyAndroidVpnProxyApplied,
+  onNetworkChanged,
+  reconfigureTunFd,
+  setCompatTunMtu,
+  setTunFd,
+} from './backend'
+import { LOCAL_PROXY_INSTANCE_ID, getEffectiveMobileProxyHintsFromHost, getLatestHostProxySnapshot } from './local_proxy'
 
 type Route = NetworkTypes.Route
 
@@ -37,11 +53,30 @@ const ANDROID_HTTP_PROXY_PRIVATE_BYPASS = [
   '172.17.*',
   '172.18.*',
   '172.19.*',
-  '172.2*',
+  '172.20.*',
+  '172.21.*',
+  '172.22.*',
+  '172.23.*',
+  '172.24.*',
+  '172.25.*',
+  '172.26.*',
+  '172.27.*',
+  '172.28.*',
+  '172.29.*',
   '172.30.*',
   '172.31.*',
   '192.168.*',
 ]
+
+type ExtendedVpnStatusResponse = VpnStatusResponse & {
+  excludedRoutes?: string[]
+  disallowedApplications?: string[]
+  mtu?: number
+  httpProxyHost?: string | null
+  httpProxyPort?: number | null
+  httpProxyBypassList?: string[]
+  physicalSubnets?: string[]
+}
 
 interface HttpProxySpec {
   host: string
@@ -58,8 +93,92 @@ interface vpnStatus {
   excludedRoutes?: string[]
   disallowedApplications?: string[]
   mtu?: number
+  configuredProxyMtu?: number
   httpProxyKey?: string
+  httpProxyEnabled?: boolean
+  httpProxyPort?: number
+  bypassLan?: boolean
+  sharedInstanceIds?: string[]
+  acknowledgedIpv4Addr?: string | null
+  acknowledgedIpv4Cidr?: number | null
+  acknowledgedRoutes?: string[]
+  acknowledgedAddresses?: string[]
+  acknowledgedExcludedRoutes?: string[]
+  acknowledgedDns?: string | null
+  acknowledgedMtu?: number
+  acknowledgedHttpProxyKey?: string
+  rawBypassCidrsKey?: string
   dns: string | null | undefined
+}
+
+let deferredMtuUpgrade = false
+let lastReportedAppliedRevision: string | undefined
+let latestPhysicalSubnets: string[] = []
+
+export function isDeferredMtuUpgradePending(): boolean {
+  return deferredMtuUpgrade
+}
+
+export function setAndroidPhysicalSubnets(subnets: string[]): void {
+  latestPhysicalSubnets = subnets.map(s => s.trim()).filter(Boolean)
+}
+
+function parseIpv4Cidr(cidr: string): { ip: bigint; prefix: number } | null {
+  const [addr, prefixStr] = cidr.trim().split('/')
+  if (!addr || prefixStr === undefined) return null
+  const prefix = Number(prefixStr)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null
+  const parts = addr.split('.')
+  if (parts.length !== 4) return null
+  let ip = 0n
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null
+    const octet = Number(part)
+    if (octet < 0 || octet > 255) return null
+    ip = (ip << 8n) | BigInt(octet)
+  }
+  return { ip, prefix }
+}
+
+function parseIpv6Cidr(cidr: string): { ip: bigint; prefix: number } | null {
+  const [addr, prefixStr] = cidr.trim().split('/')
+  if (!addr || !addr.includes(':') || prefixStr === undefined) return null
+  const prefix = Number(prefixStr)
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) return null
+  const halves = addr.split('::')
+  if (halves.length > 2) return null
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const missing = 8 - (left.length + right.length)
+  if (halves.length === 1 ? missing !== 0 : missing < 0) return null
+  const groups = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right]
+  if (groups.length !== 8) return null
+  let ip = 0n
+  for (const group of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null
+    ip = (ip << 16n) | BigInt(parseInt(group, 16))
+  }
+  return { ip, prefix }
+}
+
+export function cidrsOverlap(a: string, b: string): boolean {
+  const v4a = parseIpv4Cidr(a)
+  const v4b = parseIpv4Cidr(b)
+  if (v4a && v4b) {
+    const minPrefix = Math.min(v4a.prefix, v4b.prefix)
+    if (minPrefix === 0) return true
+    const mask = ((1n << BigInt(minPrefix)) - 1n) << BigInt(32 - minPrefix)
+    return (v4a.ip & mask) === (v4b.ip & mask)
+  }
+  const v6a = parseIpv6Cidr(a)
+  const v6b = parseIpv6Cidr(b)
+  if (v6a && v6b) {
+    const minPrefix = Math.min(v6a.prefix, v6b.prefix)
+    if (minPrefix === 0) return true
+    const mask = ((1n << BigInt(minPrefix)) - 1n) << BigInt(128 - minPrefix)
+    return (v6a.ip & mask) === (v6b.ip & mask)
+  }
+  return false
 }
 
 let vpnReconcileTimer: ReturnType<typeof setTimeout> | null = null
@@ -70,6 +189,8 @@ let desiredVpnInstanceId: string | undefined
 let activeVpnInstanceId: string | undefined
 let vpnReconcileGeneration = 0
 let vpnReconcileAttempts = 0
+let vpnStopEpoch = 0
+let sharedMobileTunSupported: boolean | undefined
 interface MobileVpnFailure {
   code: string
   failureCode?: string
@@ -127,13 +248,22 @@ const nativeTunFailureCodes = new Map([
 ])
 
 class MobileVpnOperationError extends Error {
-  constructor(code: string, readonly failureCode?: string) { super(code) }
+  constructor(
+    code: string,
+    readonly failureCode?: string,
+    readonly preservedLiveVpn = false,
+  ) {
+    super(code)
+  }
 }
 
-function operationError(code: string, error: unknown) {
+function operationError(code: string, error: unknown, preservedLiveVpn = false) {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-  return new MobileVpnOperationError(code, error instanceof MobileVpnOperationError
-    ? error.failureCode : nativeTunFailureCodes.get(message))
+  return new MobileVpnOperationError(
+    code,
+    error instanceof MobileVpnOperationError ? error.failureCode : nativeTunFailureCodes.get(message),
+    preservedLiveVpn || (error instanceof MobileVpnOperationError ? error.preservedLiveVpn : false),
+  )
 }
 
 const curVpnStatus: vpnStatus = {
@@ -270,8 +400,24 @@ function resetVpnConfigStatus() {
   curVpnStatus.excludedRoutes = undefined
   curVpnStatus.disallowedApplications = undefined
   curVpnStatus.mtu = undefined
+  curVpnStatus.configuredProxyMtu = undefined
   curVpnStatus.httpProxyKey = undefined
+  curVpnStatus.httpProxyEnabled = undefined
+  curVpnStatus.httpProxyPort = undefined
+  curVpnStatus.bypassLan = undefined
+  curVpnStatus.sharedInstanceIds = undefined
+  curVpnStatus.acknowledgedIpv4Addr = undefined
+  curVpnStatus.acknowledgedIpv4Cidr = undefined
+  curVpnStatus.acknowledgedRoutes = undefined
+  curVpnStatus.acknowledgedAddresses = undefined
+  curVpnStatus.acknowledgedExcludedRoutes = undefined
+  curVpnStatus.acknowledgedDns = undefined
+  curVpnStatus.acknowledgedMtu = undefined
+  curVpnStatus.acknowledgedHttpProxyKey = undefined
+  curVpnStatus.rawBypassCidrsKey = undefined
   curVpnStatus.dns = undefined
+  deferredMtuUpgrade = false
+  lastReportedAppliedRevision = undefined
 }
 
 function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_status>>) {
@@ -288,8 +434,10 @@ function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_statu
     return
   }
 
-  curVpnStatus.addresses = status?.ipv4Addrs?.length ? [...status.ipv4Addrs].sort() : undefined
-  const ipv4WithCidr = status?.ipv4Addr
+  const ext = status as ExtendedVpnStatusResponse | null
+  // Preserve native address ordering (Proxy address first) so warm adoption matches getMobileTunConfig.
+  curVpnStatus.addresses = ext?.ipv4Addrs?.length ? [...ext.ipv4Addrs] : undefined
+  const ipv4WithCidr = ext?.ipv4Addr
   if (ipv4WithCidr?.length) {
     const [ipv4Addr, cidr] = ipv4WithCidr.split('/')
     curVpnStatus.ipv4Addr = ipv4Addr
@@ -302,8 +450,64 @@ function syncVpnStatusFromNative(status: Awaited<ReturnType<typeof get_vpn_statu
     curVpnStatus.ipv4Cidr = undefined
   }
 
-  curVpnStatus.routes = [...new Set(status?.routes ?? [])].sort()
-  curVpnStatus.dns = status?.dns ?? undefined
+  curVpnStatus.routes = [...new Set(ext?.routes ?? [])].sort()
+  curVpnStatus.dns = ext?.dns ?? undefined
+
+  if (Array.isArray(ext?.excludedRoutes)) {
+    curVpnStatus.excludedRoutes = [...ext.excludedRoutes]
+  }
+  if (Array.isArray(ext?.physicalSubnets)) {
+    latestPhysicalSubnets = ext.physicalSubnets
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map(s => s.trim())
+  }
+  if (Array.isArray(ext?.disallowedApplications)) {
+    curVpnStatus.disallowedApplications = [...ext.disallowedApplications]
+  }
+  if (typeof ext?.mtu === 'number' && ext.mtu > 0) {
+    curVpnStatus.mtu = ext.mtu
+  }
+  if (ext && ('httpProxyHost' in ext || 'httpProxyPort' in ext || 'httpProxyBypassList' in ext)) {
+    const host = typeof ext.httpProxyHost === 'string' ? ext.httpProxyHost.trim() : ''
+    const port = typeof ext.httpProxyPort === 'number' && ext.httpProxyPort > 0 ? ext.httpProxyPort : 0
+    if (host && port > 0) {
+      const bypassList = Array.isArray(ext.httpProxyBypassList) ? ext.httpProxyBypassList : []
+      curVpnStatus.httpProxyKey = `${host}:${port}:${bypassList.join(',')}`
+      curVpnStatus.httpProxyEnabled = true
+      curVpnStatus.httpProxyPort = port
+    } else {
+      curVpnStatus.httpProxyKey = ''
+      curVpnStatus.httpProxyEnabled = false
+      curVpnStatus.httpProxyPort = 0
+    }
+  }
+
+  // Hydrate acknowledged* baselines on initial warm adoption only while undefined so
+  // Scenario A's deferred acknowledged state is never clobbered by subsequent status polls.
+  if (curVpnStatus.acknowledgedIpv4Addr === undefined && curVpnStatus.ipv4Addr !== undefined) {
+    curVpnStatus.acknowledgedIpv4Addr = curVpnStatus.ipv4Addr
+  }
+  if (curVpnStatus.acknowledgedIpv4Cidr === undefined && curVpnStatus.ipv4Cidr !== undefined) {
+    curVpnStatus.acknowledgedIpv4Cidr = curVpnStatus.ipv4Cidr
+  }
+  if (curVpnStatus.acknowledgedRoutes === undefined) {
+    curVpnStatus.acknowledgedRoutes = [...curVpnStatus.routes]
+  }
+  if (curVpnStatus.acknowledgedAddresses === undefined && curVpnStatus.addresses !== undefined) {
+    curVpnStatus.acknowledgedAddresses = [...curVpnStatus.addresses]
+  }
+  if (curVpnStatus.acknowledgedExcludedRoutes === undefined && curVpnStatus.excludedRoutes !== undefined) {
+    curVpnStatus.acknowledgedExcludedRoutes = [...curVpnStatus.excludedRoutes]
+  }
+  if (curVpnStatus.acknowledgedDns === undefined) {
+    curVpnStatus.acknowledgedDns = curVpnStatus.dns ?? null
+  }
+  if (curVpnStatus.acknowledgedMtu === undefined && curVpnStatus.mtu !== undefined) {
+    curVpnStatus.acknowledgedMtu = curVpnStatus.mtu
+  }
+  if (curVpnStatus.acknowledgedHttpProxyKey === undefined && curVpnStatus.httpProxyKey !== undefined) {
+    curVpnStatus.acknowledgedHttpProxyKey = curVpnStatus.httpProxyKey
+  }
 }
 
 function isCurrentRequest(request: VpnRequest) {
@@ -453,6 +657,13 @@ async function doStartVpn(
   disallowedApplications?: string[],
   effectiveMtu?: number,
   httpProxy?: HttpProxySpec,
+  meta?: {
+    configuredProxyMtu?: number
+    bypassLan?: boolean
+    rawBypassCidrsKey?: string
+    sharedInstanceIds?: string[]
+    effectiveRevision?: string
+  },
 ) {
   if (curVpnStatus.running) {
     return
@@ -470,7 +681,7 @@ async function doStartVpn(
   const owner: VpnRequest = { requestId: uuidv4(), instanceId, generation }
   currentVpnRequest = owner
   const failureBeingRecovered = mobileVpnError
-  const configuredMtu = effectiveMtu ?? (loadLocalProxyConfig().network.tunMtu || 9000)
+  const configuredMtu = effectiveMtu ?? getEffectiveMobileProxyHintsFromHost(false).hints.desired_mtu
   const httpProxyKey = httpProxy ? `${httpProxy.host}:${httpProxy.port}:${httpProxy.bypassList.join(',')}` : ''
   await setCompatTunMtu(configuredMtu).catch(() => {})
   const request = {
@@ -517,14 +728,35 @@ async function doStartVpn(
     curVpnStatus.excludedRoutes = excludedRoutes ?? []
     curVpnStatus.disallowedApplications = disallowedApplications ?? []
     curVpnStatus.mtu = configuredMtu
+    curVpnStatus.configuredProxyMtu = meta?.configuredProxyMtu ?? configuredMtu
     curVpnStatus.httpProxyKey = httpProxyKey
+    curVpnStatus.httpProxyEnabled = Boolean(httpProxy)
+    curVpnStatus.httpProxyPort = httpProxy?.port ?? 0
+    curVpnStatus.bypassLan = meta?.bypassLan
+    curVpnStatus.sharedInstanceIds = meta?.sharedInstanceIds ? [...meta.sharedInstanceIds] : [instanceId]
+    curVpnStatus.acknowledgedIpv4Addr = ipv4Addr
+    curVpnStatus.acknowledgedIpv4Cidr = cidr
+    curVpnStatus.acknowledgedRoutes = routes
+    curVpnStatus.acknowledgedAddresses = addresses
+    curVpnStatus.acknowledgedExcludedRoutes = excludedRoutes ?? []
+    curVpnStatus.acknowledgedDns = dns ?? null
+    curVpnStatus.acknowledgedMtu = configuredMtu
+    curVpnStatus.acknowledgedHttpProxyKey = httpProxyKey
+    if (meta?.rawBypassCidrsKey !== undefined) {
+      curVpnStatus.rawBypassCidrsKey = meta.rawBypassCidrsKey
+    }
     curVpnStatus.dns = dns
+    deferredMtuUpgrade = false
     activeVpnInstanceId = instanceId
     // Only a committed replacement can recover its own earlier failure. A
     // later failure or another owner must survive this asynchronous start.
     if (mobileVpnError === failureBeingRecovered && failureBeingRecovered?.instanceId === instanceId
       && failureBeingRecovered.generation === generation && failureBeingRecovered.code !== 'vpn_permission_revoked')
       mobileVpnError = undefined
+    if (meta?.effectiveRevision) {
+      await notifyAndroidVpnProxyApplied(meta.effectiveRevision, null).catch(() => {})
+      lastReportedAppliedRevision = meta.effectiveRevision
+    }
   } catch (error) {
     // An old request must never stop a newer native owner or overwrite its UI.
     const status = isCurrentRequest(owner)
@@ -549,9 +781,295 @@ async function doStartVpn(
       resetVpnConfigStatus()
     }
     const code = error instanceof Error ? error.message : ''
+    if (meta?.effectiveRevision && code !== 'vpn_request_canceled') {
+      await notifyAndroidVpnProxyApplied(meta.effectiveRevision, code || 'vpn_start_failed').catch(() => {})
+    }
     throw operationError(['vpn_permission_denied', 'vpn_request_canceled', 'vpn_tun_fd_failed', 'vpn_foreground_start_failed',
       'vpn_tun_start_failed', 'vpn_service_busy', 'vpn_start_timeout'].includes(code) ? code : 'vpn_start_failed', error)
   }
+}
+
+async function doReconfigureVpn(
+  instanceId: string,
+  generation: number,
+  ipv4Addr: string,
+  cidr: number,
+  routes: string[],
+  dns?: string,
+  addresses?: string[],
+  excludedRoutes?: string[],
+  legacyRoutes?: string[],
+  disallowedApplications?: string[],
+  effectiveMtu?: number,
+  httpProxy?: HttpProxySpec,
+  meta?: {
+    configuredProxyMtu?: number
+    bypassLan?: boolean
+    rawBypassCidrsKey?: string
+    sharedInstanceIds?: string[]
+    effectiveRevision?: string
+  },
+) {
+  if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) {
+    throw new Error('vpn_request_canceled')
+  }
+
+  const previousOwner =
+    currentVpnRequest ?? (tunRequestToClear?.attachedFd !== undefined ? tunRequestToClear : undefined)
+  const previousMtu = curVpnStatus.mtu
+  const previousInstanceId = activeVpnInstanceId ?? previousOwner?.instanceId ?? instanceId
+  const previousDesiredId = previousInstanceId
+  const previousSharedIds = curVpnStatus.sharedInstanceIds
+    ? [...curVpnStatus.sharedInstanceIds]
+    : [previousInstanceId]
+  const restorePreviousState = () => {
+    if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) return
+    desiredVpnInstanceId = previousDesiredId
+    activeVpnInstanceId = previousInstanceId
+    if (previousOwner) {
+      const restoredHandle: VpnRequest = {
+        ...previousOwner,
+        instanceId: previousInstanceId,
+        generation: vpnReconcileGeneration,
+      }
+      currentVpnRequest = restoredHandle
+      tunRequestToClear = restoredHandle
+    }
+    curVpnStatus.running = true
+    curVpnStatus.sharedInstanceIds = [...previousSharedIds]
+  }
+  const newRequestId = uuidv4()
+  const configuredMtu = effectiveMtu ?? getEffectiveMobileProxyHintsFromHost(false).hints.desired_mtu
+  const httpProxyKey = httpProxy ? `${httpProxy.host}:${httpProxy.port}:${httpProxy.bypassList.join(',')}` : ''
+  const request = {
+    requestId: newRequestId,
+    instanceId,
+    ipv4Addr: `${ipv4Addr}/${cidr}`,
+    ipv4Addrs: addresses,
+    routes,
+    ...(excludedRoutes?.length ? { excludedRoutes } : {}),
+    ...(legacyRoutes?.length ? { legacyRoutes } : {}),
+    dns,
+    disallowedApplications: disallowedApplications ?? [],
+    mtu: configuredMtu,
+    ...(httpProxy ? {
+      httpProxyHost: httpProxy.host,
+      httpProxyPort: httpProxy.port,
+      httpProxyBypassList: httpProxy.bypassList,
+    } : {}),
+  }
+
+  let reconf: Awaited<ReturnType<typeof reconfigure_vpn>>
+  try {
+    reconf = await reconfigure_vpn(request)
+  } catch (error) {
+    restorePreviousState()
+    const errMsg = error instanceof Error ? error.message : 'vpn_reconfigure_establish_failed'
+    if (meta?.effectiveRevision) {
+      await notifyAndroidVpnProxyApplied(meta.effectiveRevision, errMsg).catch(() => {})
+    }
+    throw new MobileVpnOperationError('vpn_tun_start_failed', errMsg, Boolean(previousOwner))
+  }
+  if (reconf?.stage === 'establish_failed' && reconf.errorMsg === 'need_prepare') {
+    const granted = await requestVpnPermission()
+    if (!granted) {
+      if (meta?.effectiveRevision) {
+        await notifyAndroidVpnProxyApplied(meta.effectiveRevision, 'vpn_permission_denied').catch(() => {})
+      }
+      throw new Error('vpn_permission_denied')
+    }
+    if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) {
+      throw new Error('vpn_request_canceled')
+    }
+    try {
+      reconf = await reconfigure_vpn(request)
+    } catch (error) {
+      restorePreviousState()
+      const errMsg = error instanceof Error ? error.message : 'vpn_reconfigure_establish_failed'
+      if (meta?.effectiveRevision) {
+        await notifyAndroidVpnProxyApplied(meta.effectiveRevision, errMsg).catch(() => {})
+      }
+      throw new MobileVpnOperationError('vpn_tun_start_failed', errMsg, Boolean(previousOwner))
+    }
+  }
+
+  // Stage 1 failed before Android replaced the active OS TUN interface:
+  // leave the existing live VPN completely untouched and report the failure.
+  if (!reconf || reconf.stage !== 'established' || !Number.isInteger(reconf.fd) || (reconf.fd ?? 0) <= 0) {
+    const errMsg = reconf?.errorMsg || 'vpn_reconfigure_establish_failed'
+    const stillLive = errMsg !== 'vpn_not_established' && Boolean(previousOwner)
+    if (stillLive) {
+      restorePreviousState()
+    } else if (errMsg === 'vpn_not_established') {
+      curVpnStatus.running = false
+      activeVpnInstanceId = undefined
+    }
+    if (meta?.effectiveRevision) {
+      await notifyAndroidVpnProxyApplied(meta.effectiveRevision, errMsg).catch(() => {})
+    }
+    throw new MobileVpnOperationError('vpn_tun_start_failed', errMsg, stillLive)
+  }
+
+  const newFd = reconf.fd!
+  const activeReqId = reconf.requestId || newRequestId
+  if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) {
+    await rollback_reconfigure_vpn({ requestId: activeReqId }).catch(() => {})
+    await doStopVpn(true).catch(() => {})
+    throw new Error('vpn_request_canceled')
+  }
+  await setCompatTunMtu(configuredMtu).catch(() => {})
+
+  // Stage 2: Android has activated newFd and deactivated the old interface.
+  // Hand newFd to Rust in-place (preserving members, dispatcher, and NAT table); retry ONCE on failure.
+  let rustAttachError: unknown
+  let rustAttached = false
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) {
+      await rollback_reconfigure_vpn({ requestId: activeReqId }).catch(() => {})
+      await doStopVpn(true).catch(() => {})
+      throw new Error('vpn_request_canceled')
+    }
+    try {
+      await reconfigureTunFd(newFd, instanceId, activeReqId)
+      rustAttached = true
+      break
+    } catch (error) {
+      rustAttachError = error
+    }
+  }
+
+  if (rustAttached) {
+    const committedOwner: VpnRequest = {
+      requestId: activeReqId,
+      instanceId,
+      generation,
+      attachedFd: newFd,
+    }
+    tunRequestToClear = committedOwner
+
+    if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) {
+      await rollback_reconfigure_vpn({ requestId: activeReqId }).catch(() => {})
+      await doStopVpn(true).catch(() => {})
+      throw new Error('vpn_request_canceled')
+    }
+
+    let fin: Awaited<ReturnType<typeof finalize_reconfigure_vpn>>
+    try {
+      fin = await finalize_reconfigure_vpn({ requestId: activeReqId })
+    } catch (finError) {
+      await doStopVpn(true).catch(() => {})
+      const errMsg = finError instanceof Error ? finError.message : 'vpn_finalize_reconfigure_failed'
+      if (meta?.effectiveRevision) {
+        await notifyAndroidVpnProxyApplied(meta.effectiveRevision, errMsg).catch(() => {})
+      }
+      throw operationError('vpn_tun_fd_failed', finError)
+    }
+    if (fin?.errorMsg) {
+      await doStopVpn(true).catch(() => {})
+      if (meta?.effectiveRevision) {
+        await notifyAndroidVpnProxyApplied(meta.effectiveRevision, fin.errorMsg).catch(() => {})
+      }
+      throw new MobileVpnOperationError('vpn_tun_fd_failed', fin.errorMsg)
+    }
+
+    currentVpnRequest = committedOwner
+    tunRequestToClear = committedOwner
+    activeVpnInstanceId = instanceId
+
+    curVpnStatus.running = true
+    curVpnStatus.ipv4Addr = ipv4Addr
+    curVpnStatus.ipv4Cidr = cidr
+    curVpnStatus.routes = routes
+    curVpnStatus.addresses = addresses
+    curVpnStatus.excludedRoutes = excludedRoutes ?? []
+    curVpnStatus.disallowedApplications = disallowedApplications ?? []
+    curVpnStatus.mtu = configuredMtu
+    curVpnStatus.configuredProxyMtu = meta?.configuredProxyMtu ?? configuredMtu
+    curVpnStatus.httpProxyKey = httpProxyKey
+    curVpnStatus.httpProxyEnabled = Boolean(httpProxy)
+    curVpnStatus.httpProxyPort = httpProxy?.port ?? 0
+    curVpnStatus.bypassLan = meta?.bypassLan
+    curVpnStatus.sharedInstanceIds = meta?.sharedInstanceIds ? [...meta.sharedInstanceIds] : [instanceId]
+    curVpnStatus.acknowledgedIpv4Addr = ipv4Addr
+    curVpnStatus.acknowledgedIpv4Cidr = cidr
+    curVpnStatus.acknowledgedRoutes = routes
+    curVpnStatus.acknowledgedAddresses = addresses
+    curVpnStatus.acknowledgedExcludedRoutes = excludedRoutes ?? []
+    curVpnStatus.acknowledgedDns = dns ?? null
+    curVpnStatus.acknowledgedMtu = configuredMtu
+    curVpnStatus.acknowledgedHttpProxyKey = httpProxyKey
+    if (meta?.rawBypassCidrsKey !== undefined) {
+      curVpnStatus.rawBypassCidrsKey = meta.rawBypassCidrsKey
+    }
+    curVpnStatus.dns = dns
+    deferredMtuUpgrade = false
+    if (mobileVpnError?.instanceId === instanceId && mobileVpnError.code !== 'vpn_permission_revoked') {
+      mobileVpnError = undefined
+    }
+    if (meta?.effectiveRevision) {
+      await notifyAndroidVpnProxyApplied(meta.effectiveRevision, null).catch(() => {})
+      lastReportedAppliedRevision = meta.effectiveRevision
+    }
+    return
+  }
+
+  // Stage 2 Recovery: Rust failed to attach newFd twice.
+  // Re-establish the previous working config so Android gives us a live restored fd (never a silent blackhole).
+  const rollback = await rollback_reconfigure_vpn({ requestId: activeReqId })
+  if (rollback?.stage === 'restored' && Number.isInteger(rollback.fd) && (rollback.fd ?? 0) > 0) {
+    const restoredFd = rollback.fd!
+    const rollbackReqId = rollback.requestId || activeReqId
+    if (previousMtu && previousMtu >= 1280) {
+      await setCompatTunMtu(previousMtu).catch(() => {})
+    }
+    let restoreCommitted = false
+    let restoredOwner: VpnRequest | undefined
+    try {
+      await reconfigureTunFd(restoredFd, previousInstanceId, rollbackReqId, previousSharedIds)
+      restoredOwner = {
+        requestId: rollbackReqId,
+        instanceId: previousInstanceId,
+        generation,
+        attachedFd: restoredFd,
+      }
+      tunRequestToClear = restoredOwner
+      const finRestore = await finalize_reconfigure_vpn({ requestId: rollbackReqId })
+      if (!finRestore?.errorMsg) {
+        restoreCommitted = true
+      }
+    } catch {
+      restoreCommitted = false
+    }
+    if (restoreCommitted && restoredOwner) {
+      if (!isCurrentVpnReconcile(instanceId, generation) || vpnServiceSuspended) {
+        await doStopVpn(true).catch(() => {})
+        throw new Error('vpn_request_canceled')
+      }
+      desiredVpnInstanceId = previousDesiredId
+      currentVpnRequest = restoredOwner
+      tunRequestToClear = restoredOwner
+      activeVpnInstanceId = previousInstanceId
+      curVpnStatus.running = true
+      curVpnStatus.sharedInstanceIds = [...previousSharedIds]
+      const reason = rustAttachError instanceof Error ? rustAttachError.message : 'vpn_tun_fd_failed'
+      console.warn('reconfigure vpn rolled back to previous interface', previousInstanceId, reason)
+      if (meta?.effectiveRevision) {
+        await notifyAndroidVpnProxyApplied(
+          meta.effectiveRevision,
+          `restored_previous_interface: ${reason}`,
+        ).catch(() => {})
+      }
+      throw operationError('vpn_tun_fd_failed', rustAttachError, true)
+    }
+  }
+
+  // Rollback failed: perform a clean controlled stop so we NEVER leave a silent blackhole interface.
+  await doStopVpn(true).catch(() => {})
+  const rollbackErr = rollback?.errorMsg || (rustAttachError instanceof Error ? rustAttachError.message : 'vpn_reconfigure_rollback_failed')
+  if (meta?.effectiveRevision) {
+    await notifyAndroidVpnProxyApplied(meta.effectiveRevision, rollbackErr).catch(() => {})
+  }
+  throw operationError('vpn_tun_fd_failed', rustAttachError)
 }
 
 async function onVpnServiceStart(_payload: unknown) {
@@ -568,6 +1086,7 @@ async function onVpnServiceStop(payload: { requestId?: string; instanceId?: stri
     // Revocation is an OS decision, not a temporary route rebuild. Cancel as
     // soon as native reports stopping; the final stopped event clears the fd.
     vpnServiceSuspended = true
+    vpnStopEpoch += 1
     if (desiredVpnInstanceId || currentVpnRequest) beginVpnReconcile(undefined)
     mobileVpnError = { code: 'vpn_permission_revoked', instanceId: request.instanceId, generation: vpnReconcileGeneration }
   }
@@ -618,13 +1137,85 @@ async function registerVpnServiceListener() {
   { const listener = await addPluginListener(
     'vpnservice',
     'vpn_network_changed',
-    (payload: { networkChanged?: boolean; mtu?: number; dnsServers?: string[] } | undefined) => {
+    (
+      payload:
+        | {
+            networkChanged?: boolean
+            mtu?: number
+            dnsServers?: string[]
+            physicalNetworks?: Array<{
+              networkHandle?: unknown
+              interfaceName?: unknown
+              isWifi?: unknown
+              isCellular?: unknown
+              isPrimary?: unknown
+            }>
+            physicalSubnets?: unknown[]
+            nativeDelivered?: boolean
+          }
+        | undefined,
+    ) => {
+      if (Array.isArray(payload?.physicalSubnets)) {
+        latestPhysicalSubnets = payload.physicalSubnets
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map(s => s.trim())
+        if (
+          curVpnStatus.running &&
+          !vpnServiceSuspended &&
+          desiredVpnInstanceId &&
+          latestPhysicalSubnets.length > 0
+        ) {
+          const ackRoutes = curVpnStatus.acknowledgedRoutes ?? curVpnStatus.routes ?? []
+          const ackAddresses = curVpnStatus.acknowledgedAddresses ?? curVpnStatus.addresses ?? []
+          const staleOsCidrs = [
+            ...(curVpnStatus.routes ?? []).filter(r => !ackRoutes.includes(r)),
+            ...(curVpnStatus.addresses ?? []).filter(a => !ackAddresses.includes(a)),
+          ].filter(cidr => cidr !== '0.0.0.0/0' && cidr !== '::/0')
+          if (staleOsCidrs.some(cidr => latestPhysicalSubnets.some(sub => cidrsOverlap(cidr, sub)))) {
+            curVpnStatus.acknowledgedIpv4Addr = curVpnStatus.ipv4Addr
+            curVpnStatus.acknowledgedIpv4Cidr = curVpnStatus.ipv4Cidr
+            curVpnStatus.acknowledgedRoutes = [...(curVpnStatus.routes ?? [])]
+            curVpnStatus.acknowledgedAddresses = curVpnStatus.addresses ? [...curVpnStatus.addresses] : undefined
+            curVpnStatus.acknowledgedExcludedRoutes = curVpnStatus.excludedRoutes ? [...curVpnStatus.excludedRoutes] : undefined
+            curVpnStatus.acknowledgedDns = curVpnStatus.dns ?? null
+            curVpnStatus.acknowledgedMtu = curVpnStatus.mtu
+            curVpnStatus.acknowledgedHttpProxyKey = curVpnStatus.httpProxyKey
+            void enqueueVpnUpdate(desiredVpnInstanceId, vpnReconcileGeneration).catch(() => undefined)
+          }
+        }
+      }
+      if (payload?.nativeDelivered === true) {
+        return
+      }
       const flushCaches = payload?.networkChanged ?? true
       const physicalMtu = typeof payload?.mtu === 'number' && payload.mtu >= 1280 ? payload.mtu : undefined
       const dnsServers = Array.isArray(payload?.dnsServers)
         ? payload.dnsServers.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
         : undefined
-      void onNetworkChanged(flushCaches, physicalMtu, dnsServers).catch(() => undefined)
+      const physicalNetworks = Array.isArray(payload?.physicalNetworks)
+        ? payload.physicalNetworks
+            .filter(
+              (item): item is {
+                networkHandle: string
+                interfaceName?: unknown
+                isWifi?: unknown
+                isCellular?: unknown
+                isPrimary?: unknown
+              } => Boolean(item) && typeof item.networkHandle === 'string' && item.networkHandle.trim().length > 0,
+            )
+            .map(item => ({
+              networkHandle: item.networkHandle.trim(),
+              interfaceName: typeof item.interfaceName === 'string' ? item.interfaceName.trim() : '',
+              isWifi: Boolean(item.isWifi),
+              isCellular: Boolean(item.isCellular),
+              isPrimary: Boolean(item.isPrimary),
+            }))
+        : undefined
+      void (
+        physicalNetworks !== undefined
+          ? onNetworkChanged(flushCaches, physicalMtu, dnsServers, physicalNetworks)
+          : onNetworkChanged(flushCaches, physicalMtu, dnsServers)
+      ).catch(() => undefined)
     },
   ); listenerCleanup.push(() => listener.unregister()) }
 }
@@ -701,6 +1292,11 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
     if (curVpnStatus.running) {
       await doStopVpn()
     }
+    const { hints, desiredRevision } = getEffectiveMobileProxyHintsFromHost(false)
+    if (!hints.enabled && desiredRevision && desiredRevision !== lastReportedAppliedRevision) {
+      await notifyAndroidVpnProxyApplied(desiredRevision, null).catch(() => {})
+      lastReportedAppliedRevision = desiredRevision
+    }
     return
   }
   let config: NetworkTypes.NetworkConfig
@@ -732,7 +1328,9 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
     return
   }
 
-  if (!await stopVpnOwnedByOtherInstance(instanceId, generation))
+  const isProxyAnchoredTransition =
+    activeVpnInstanceId === LOCAL_PROXY_INSTANCE_ID || instanceId === LOCAL_PROXY_INSTANCE_ID
+  if (!isProxyAnchoredTransition && !await stopVpnOwnedByOtherInstance(instanceId, generation))
     return
 
   let curNetworkInfo
@@ -766,13 +1364,48 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
   try {
     const runningIds = ((await listNetworkInstanceIds()).running_inst_ids ?? []).map(Utils.UuidToStr)
     shared = await getMobileTunConfig(runningIds)
+    sharedMobileTunSupported = true
   } catch (error) {
-    if (!/unknown command|command .*not found|not implemented/i.test(String(error))) throw error
+    if (!/unknown command|command .*not found|not implemented/i.test(String(error))) {
+      sharedMobileTunSupported = true
+      throw error
+    }
+    sharedMobileTunSupported = false
   }
-  if (shared) shared.addresses = [...shared.addresses].sort()
   if (!isCurrentVpnReconcile(instanceId, generation)) return
-  if (shared && !shared.instance_ids.includes(instanceId)) {
-    throw new Error(shared.rejected.find(item => item.instance_id === instanceId)?.error || 'vpn_no_network')
+
+  // Stable Primary Anchor: whenever LOCAL_PROXY_INSTANCE_ID is in shared.instance_ids,
+  // ALWAYS lock target owner to LOCAL_PROXY_INSTANCE_ID so starting/stopping Mesh never triggers ownerChanged.
+  let targetOwnerId = instanceId
+  if (shared?.instance_ids.includes(LOCAL_PROXY_INSTANCE_ID)) {
+    targetOwnerId = LOCAL_PROXY_INSTANCE_ID
+    if (targetOwnerId !== instanceId) {
+      desiredVpnInstanceId = targetOwnerId
+      instanceId = targetOwnerId
+    }
+  } else if (
+    isProxyAnchoredTransition
+    && !(curVpnStatus.running && shared !== undefined && shared.instance_ids.includes(targetOwnerId))
+    && !await stopVpnOwnedByOtherInstance(instanceId, generation)
+  ) {
+    return
+  }
+
+  if (shared && !shared.instance_ids.includes(targetOwnerId)) {
+    const targetRejection = shared.rejected.find(item => item.instance_id === targetOwnerId)?.error
+    if (targetRejection && /is starting/i.test(targetRejection)) {
+      scheduleVpnReconcile(targetOwnerId, generation, 'member_starting')
+      return
+    }
+    throw new Error(targetRejection || 'vpn_no_network')
+  }
+  const hasStartingMember = Boolean(
+    shared?.rejected?.some(item => /is starting/i.test(item.error)),
+  )
+  const maybeScheduleStartingMembers = () => {
+    if (hasStartingMember && isCurrentVpnReconcile(targetOwnerId, generation)) {
+      scheduleVpnReconcile(targetOwnerId, generation, 'member_starting')
+    }
   }
   const virtualIpv4 = curNetworkInfo.my_node_info?.virtual_ipv4
   const primaryAddress = shared?.addresses.find(address => address.includes('.')) ?? shared?.addresses[0]
@@ -780,14 +1413,16 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
 
   if (!virtual_ip || !virtual_ip.length) {
     scheduleVpnReconcile(
-      instanceId,
+      targetOwnerId,
       generation,
       config.dhcp ? 'dhcp_ipv4_unavailable' : 'static_ipv4_unavailable',
     )
     return
   }
 
-  vpnReconcileAttempts = 0
+  if (!hasStartingMember) {
+    vpnReconcileAttempts = 0
+  }
 
   let network_length = primaryAddress ? Number(primaryAddress.split('/')[1]) : virtualIpv4?.network_length
   if (!network_length) {
@@ -798,57 +1433,231 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
 
   const dns = shared ? shared.dns : config.enable_magic_dns ? '100.100.100.101' : undefined
 
-  const ipChanged = virtual_ip !== curVpnStatus.ipv4Addr
-  const cidrChanged = network_length !== curVpnStatus.ipv4Cidr
-  const routesChanged = JSON.stringify(routes) !== JSON.stringify(curVpnStatus.routes)
-  const dnsChanged = dns != curVpnStatus.dns
-  const addressesChanged = JSON.stringify(shared?.addresses) !== JSON.stringify(curVpnStatus.addresses)
-  const ownerChanged = activeVpnInstanceId !== instanceId
-  const excludedChanged = JSON.stringify(shared?.excluded_routes ?? []) !== JSON.stringify(curVpnStatus.excludedRoutes ?? [])
-  const appsChanged = JSON.stringify(shared?.disallowed_applications ?? []) !== JSON.stringify(curVpnStatus.disallowedApplications ?? [])
-  const proxyCfg = loadLocalProxyConfig()
-  const configuredMtu = proxyCfg.network.tunMtu || 9000
   const hasMeshInstance = shared
     ? shared.instance_ids.some(id => id !== LOCAL_PROXY_INSTANCE_ID)
-    : instanceId !== LOCAL_PROXY_INSTANCE_ID
-  // Pure proxy mode terminates TCP/UDP locally and benefits from ClashMetaForAndroid-style MTU 9000
-  // (~6.4x fewer TUN syscalls, zero 5G fragmentation since outbound sockets inherit physical MTU) plus
-  // Android 10+ VpnService.setHttpProxy for zero-TUN browser traffic.
-  // Whenever a Mesh L3 tunnel shares the TUN, cap MTU <= 1300 for outer UDP/FEC headroom and disable
-  // setHttpProxy so Mesh peer IPs, subnet routes, and MagicDNS flow 100% natively over tun0.
-  const desiredMtu = hasMeshInstance ? Math.min(configuredMtu, 1300) : configuredMtu
-  const hasInboundAuth = Boolean(proxyCfg.inbound.username || proxyCfg.inbound.password)
-  const desiredHttpProxy: HttpProxySpec | undefined =
-    !hasMeshInstance && proxyCfg.enabled && proxyCfg.inbound.systemHttpProxy && !hasInboundAuth
-      ? {
-          host: '127.0.0.1',
-          port: proxyCfg.inbound.port || 7890,
-          bypassList: [
-            ...ANDROID_HTTP_PROXY_BLACKLIST,
-            ...(proxyCfg.bypassLan ? ANDROID_HTTP_PROXY_PRIVATE_BYPASS : []),
-          ],
-        }
-      : undefined
+    : targetOwnerId !== LOCAL_PROXY_INSTANCE_ID
+  const {
+    hints: mobileHints,
+    configuredMtu: configuredProxyMtu,
+    desiredRevision,
+  } = getEffectiveMobileProxyHintsFromHost(hasMeshInstance)
+  const desiredMtu =
+    hasMeshInstance && shared?.effective_mtu && shared.effective_mtu >= 1280
+      ? Math.min(mobileHints.desired_mtu, shared.effective_mtu)
+      : mobileHints.desired_mtu
+  const dynamicMeshBypass = shared?.http_proxy_bypass_patterns ?? []
+  const mergedBypassList = Array.from(
+    new Set([
+      ...ANDROID_HTTP_PROXY_BLACKLIST,
+      ...(mobileHints.bypass_lan || hasMeshInstance ? ANDROID_HTTP_PROXY_PRIVATE_BYPASS : []),
+      ...dynamicMeshBypass,
+    ]),
+  )
+  const desiredHttpProxy: HttpProxySpec | undefined = mobileHints.system_http_proxy_enabled
+    ? {
+        host: '127.0.0.1',
+        port: mobileHints.mixed_port || 7890,
+        bypassList: mergedBypassList,
+      }
+    : undefined
   const desiredHttpProxyKey = desiredHttpProxy
     ? `${desiredHttpProxy.host}:${desiredHttpProxy.port}:${desiredHttpProxy.bypassList.join(',')}`
     : ''
-  const mtuChanged = curVpnStatus.mtu !== undefined && curVpnStatus.mtu !== desiredMtu
-  const httpProxyChanged = curVpnStatus.httpProxyKey !== undefined && curVpnStatus.httpProxyKey !== desiredHttpProxyKey
-  const configChanged = ownerChanged || ipChanged || cidrChanged || routesChanged || dnsChanged || addressesChanged || excludedChanged || appsChanged || mtuChanged || httpProxyChanged
+  const desiredDisallowedApps =
+    shared?.disallowed_applications !== undefined
+      ? shared.disallowed_applications
+      : targetOwnerId === LOCAL_PROXY_INSTANCE_ID && mobileHints.enabled
+        ? mobileHints.disallowed_applications
+        : []
+
+  const cmpIpv4Addr = curVpnStatus.acknowledgedIpv4Addr !== undefined ? curVpnStatus.acknowledgedIpv4Addr : curVpnStatus.ipv4Addr
+  const cmpIpv4Cidr = curVpnStatus.acknowledgedIpv4Cidr !== undefined ? curVpnStatus.acknowledgedIpv4Cidr : curVpnStatus.ipv4Cidr
+  const cmpRoutes = curVpnStatus.acknowledgedRoutes ?? curVpnStatus.routes
+  const cmpDns = curVpnStatus.acknowledgedDns !== undefined ? curVpnStatus.acknowledgedDns : curVpnStatus.dns
+  const cmpAddresses = curVpnStatus.acknowledgedAddresses !== undefined ? curVpnStatus.acknowledgedAddresses : curVpnStatus.addresses
+  const cmpMtu = curVpnStatus.acknowledgedMtu !== undefined ? curVpnStatus.acknowledgedMtu : curVpnStatus.mtu
+  const cmpHttpProxyKey = curVpnStatus.acknowledgedHttpProxyKey !== undefined ? curVpnStatus.acknowledgedHttpProxyKey : curVpnStatus.httpProxyKey
+
+  const prevInstanceIds = curVpnStatus.sharedInstanceIds ?? (activeVpnInstanceId ? [activeVpnInstanceId] : [])
+  const nextInstanceIds = shared?.instance_ids ?? [targetOwnerId]
+  const membersChanged =
+    curVpnStatus.sharedInstanceIds !== undefined &&
+    JSON.stringify([...nextInstanceIds].sort()) !== JSON.stringify([...prevInstanceIds].sort())
+
+  const cmpExcludedRoutes = curVpnStatus.acknowledgedExcludedRoutes ?? curVpnStatus.excludedRoutes ?? []
+  const rawBypassCidrs = getLatestHostProxySnapshot()?.effective_policy?.direct_bypass_cidrs
+  const rawBypassCidrsKey = Array.isArray(rawBypassCidrs) ? JSON.stringify(rawBypassCidrs) : undefined
+
+  const ipChanged = virtual_ip !== cmpIpv4Addr
+  const cidrChanged = network_length !== cmpIpv4Cidr
+  const routesChanged = JSON.stringify(routes) !== JSON.stringify(cmpRoutes)
+  const dnsChanged = (dns ?? null) !== (cmpDns ?? null)
+  const addressesChanged = JSON.stringify(shared?.addresses) !== JSON.stringify(cmpAddresses)
+  const ownerChanged = activeVpnInstanceId !== targetOwnerId
+  const excludedChanged = JSON.stringify(shared?.excluded_routes ?? []) !== JSON.stringify(cmpExcludedRoutes)
+  const rawBypassChanged =
+    rawBypassCidrsKey !== undefined && curVpnStatus.rawBypassCidrsKey !== undefined
+      ? rawBypassCidrsKey !== curVpnStatus.rawBypassCidrsKey
+      : excludedChanged
+  const appsChanged = JSON.stringify(desiredDisallowedApps) !== JSON.stringify(curVpnStatus.disallowedApplications ?? [])
+  const mtuChanged = cmpMtu !== undefined && cmpMtu !== desiredMtu
+  const httpProxyChanged = cmpHttpProxyKey !== undefined && cmpHttpProxyKey !== desiredHttpProxyKey
+  const configChanged =
+    ownerChanged ||
+    membersChanged ||
+    ipChanged ||
+    cidrChanged ||
+    routesChanged ||
+    dnsChanged ||
+    addressesChanged ||
+    excludedChanged ||
+    appsChanged ||
+    mtuChanged ||
+    httpProxyChanged
   const shouldStartVpn = !curVpnStatus.running
+
+  // Scenario A (Closing Mesh while Proxy stays ON — ZERO tun0 rebuild!):
+  // Keep existing tun0 fd completely untouched when only Mesh instances were removed,
+  // no hard Proxy hints changed, and removed Mesh CIDRs do not overlap physical subnets.
+  // Note: Mesh removal restores carved Mesh holes in shared.excluded_routes; compare
+  // raw proxy policy direct_bypass_cidrs (when known) instead of carved excluded_routes.
+  const prevMeshIds = prevInstanceIds.filter(id => id !== LOCAL_PROXY_INSTANCE_ID)
+  const nextMeshIds = nextInstanceIds.filter(id => id !== LOCAL_PROXY_INSTANCE_ID)
+  const proxyStaysActive =
+    prevInstanceIds.includes(LOCAL_PROXY_INSTANCE_ID) &&
+    nextInstanceIds.includes(LOCAL_PROXY_INSTANCE_ID) &&
+    activeVpnInstanceId === LOCAL_PROXY_INSTANCE_ID &&
+    targetOwnerId === LOCAL_PROXY_INSTANCE_ID
+  const onlyMeshRemoved =
+    prevMeshIds.length > nextMeshIds.length &&
+    nextMeshIds.every(id => prevMeshIds.includes(id))
+  const hardProxyHintsChanged =
+    appsChanged ||
+    rawBypassChanged ||
+    dnsChanged ||
+    (curVpnStatus.httpProxyEnabled !== undefined && curVpnStatus.httpProxyEnabled !== Boolean(desiredHttpProxy)) ||
+    (curVpnStatus.httpProxyPort !== undefined && curVpnStatus.httpProxyPort !== (desiredHttpProxy?.port ?? 0)) ||
+    (curVpnStatus.bypassLan !== undefined && curVpnStatus.bypassLan !== mobileHints.bypass_lan) ||
+    (curVpnStatus.configuredProxyMtu !== undefined && curVpnStatus.configuredProxyMtu !== configuredProxyMtu)
+  const currentOsRoutes = curVpnStatus.routes ?? []
+  const currentOsAddresses = curVpnStatus.addresses ?? []
+  const hasAddedRoutesOrAddresses =
+    routes.some(r => !currentOsRoutes.includes(r)) ||
+    (shared?.addresses ?? []).some(a => !currentOsAddresses.includes(a))
+  const removedMeshCidrs = [
+    ...currentOsRoutes.filter(r => !routes.includes(r)),
+    ...currentOsAddresses.filter(a => !(shared?.addresses ?? []).includes(a)),
+  ].filter(cidr => cidr !== '0.0.0.0/0' && cidr !== '::/0')
+  const removedMeshOverlapsPhysicalSubnet =
+    latestPhysicalSubnets.length > 0 &&
+    removedMeshCidrs.some(cidr => latestPhysicalSubnets.some(sub => cidrsOverlap(cidr, sub)))
+
+  if (
+    curVpnStatus.running &&
+    configChanged &&
+    shared !== undefined &&
+    proxyStaysActive &&
+    onlyMeshRemoved &&
+    !hardProxyHintsChanged &&
+    !hasAddedRoutesOrAddresses &&
+    !removedMeshOverlapsPhysicalSubnet
+  ) {
+    if (desiredMtu > (curVpnStatus.mtu ?? 0)) {
+      deferredMtuUpgrade = true
+    }
+    curVpnStatus.sharedInstanceIds = [...nextInstanceIds]
+    curVpnStatus.acknowledgedIpv4Addr = virtual_ip
+    curVpnStatus.acknowledgedIpv4Cidr = network_length
+    curVpnStatus.acknowledgedRoutes = routes
+    curVpnStatus.acknowledgedAddresses = shared.addresses
+    curVpnStatus.acknowledgedExcludedRoutes = [...(shared.excluded_routes ?? [])]
+    curVpnStatus.acknowledgedDns = dns ?? null
+    curVpnStatus.acknowledgedMtu = desiredMtu
+    curVpnStatus.acknowledgedHttpProxyKey = desiredHttpProxyKey
+    if (rawBypassCidrsKey !== undefined) {
+      curVpnStatus.rawBypassCidrsKey = rawBypassCidrsKey
+    }
+    if (desiredRevision && desiredRevision !== lastReportedAppliedRevision) {
+      await notifyAndroidVpnProxyApplied(desiredRevision, null).catch(() => {})
+      lastReportedAppliedRevision = desiredRevision
+    }
+    maybeScheduleStartingMembers()
+    return
+  }
 
   if (shouldStartVpn || configChanged) {
     console.info('vpn service virtual ip changed', JSON.stringify(curVpnStatus), virtual_ip)
+    const vpnMeta = {
+      configuredProxyMtu,
+      bypassLan: mobileHints.bypass_lan,
+      rawBypassCidrsKey,
+      sharedInstanceIds: nextInstanceIds,
+      effectiveRevision: desiredRevision,
+    }
+
+    // Scenario B: Hard VPN change / adding Mesh while VPN is running on shared TUN ->
+    // use 2-stage in-place reconfigure_vpn + reconfigureTunFd + finalize/rollback (preserving members & NAT table).
+    // Only reconfigure an owned, established session (activeVpnInstanceId !== undefined);
+    // unowned / starting / stopping native services must be stopped and started afresh.
+    if (curVpnStatus.running && shared !== undefined && activeVpnInstanceId !== undefined) {
+      try {
+        if (!isCurrentVpnReconcile(targetOwnerId, generation))
+          return
+
+        await doReconfigureVpn(
+          targetOwnerId,
+          generation,
+          virtual_ip,
+          network_length,
+          routes,
+          dns,
+          shared.addresses,
+          shared.excluded_routes,
+          shared.legacy_routes,
+          desiredDisallowedApps,
+          desiredMtu,
+          desiredHttpProxy,
+          vpnMeta,
+        )
+        if (!isCurrentVpnReconcile(targetOwnerId, generation) && activeVpnInstanceId === targetOwnerId) {
+          await doStopVpn()
+        } else {
+          maybeScheduleStartingMembers()
+        }
+      }
+      catch (e) {
+        const preservedLiveVpn = e instanceof MobileVpnOperationError && e.preservedLiveVpn
+        if (!preservedLiveVpn) {
+          recordMobileVpnError(e, targetOwnerId, generation)
+        }
+        if (strict) throw e
+        if (preservedLiveVpn) {
+          console.warn('reconfigure vpn preserved existing interface')
+          return
+        }
+        if (e instanceof Error && e.message === 'need_prepare') {
+          console.info('vpn permission is required before starting the Android VPN service')
+          return
+        }
+        if (e instanceof Error && e.message === 'vpn_permission_denied') {
+          console.info('vpn permission request was denied or dismissed')
+          return
+        }
+        console.error('reconfigure vpn service failed')
+      }
+      return
+    }
+
     if (curVpnStatus.running) {
       await doStopVpn()
     }
 
     try {
-      if (!isCurrentVpnReconcile(instanceId, generation))
+      if (!isCurrentVpnReconcile(targetOwnerId, generation))
         return
 
       await doStartVpn(
-        instanceId,
+        targetOwnerId,
         generation,
         virtual_ip,
         network_length,
@@ -857,16 +1666,19 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
         shared?.addresses,
         shared?.excluded_routes,
         shared?.legacy_routes,
-        shared?.disallowed_applications,
+        desiredDisallowedApps,
         desiredMtu,
         desiredHttpProxy,
+        vpnMeta,
       )
-      if (!isCurrentVpnReconcile(instanceId, generation) && activeVpnInstanceId === instanceId) {
+      if (!isCurrentVpnReconcile(targetOwnerId, generation) && activeVpnInstanceId === targetOwnerId) {
         await doStopVpn()
+      } else {
+        maybeScheduleStartingMembers()
       }
     }
     catch (e) {
-      recordMobileVpnError(e, instanceId, generation)
+      recordMobileVpnError(e, targetOwnerId, generation)
       if (strict) throw e
       if (e instanceof Error && e.message === 'need_prepare') {
         console.info('vpn permission is required before starting the Android VPN service')
@@ -878,6 +1690,27 @@ async function reconcileNetworkInstance(instanceId: string, generation: number, 
       }
       console.error('start vpn service failed')
     }
+  } else {
+    if (curVpnStatus.running) {
+      if (curVpnStatus.sharedInstanceIds === undefined && shared !== undefined) {
+        curVpnStatus.sharedInstanceIds = [...nextInstanceIds]
+      }
+      if (curVpnStatus.configuredProxyMtu === undefined) {
+        curVpnStatus.configuredProxyMtu = configuredProxyMtu
+      }
+      if (curVpnStatus.bypassLan === undefined) {
+        curVpnStatus.bypassLan = mobileHints.bypass_lan
+      }
+      if (
+        desiredRevision &&
+        targetOwnerId === LOCAL_PROXY_INSTANCE_ID &&
+        desiredRevision !== lastReportedAppliedRevision
+      ) {
+        await notifyAndroidVpnProxyApplied(desiredRevision, null).catch(() => {})
+        lastReportedAppliedRevision = desiredRevision
+      }
+    }
+    maybeScheduleStartingMembers()
   }
 }
 
@@ -907,7 +1740,12 @@ function recordMobileVpnError(error: unknown, instanceId: string, generation: nu
 async function runVpnReconcile(instanceId: string, generation: number, strict = false, repairRequest?: VpnRequest) {
   const repair = repairRequest ?? (repairingVpnRequest === currentVpnRequest ? repairingVpnRequest : undefined)
   try { await reconcileNetworkInstance(instanceId, generation, strict, repair) }
-  catch (error) { recordMobileVpnError(error, instanceId, generation); throw error }
+  catch (error) {
+    if (!(error instanceof MobileVpnOperationError && error.preservedLiveVpn)) {
+      recordMobileVpnError(error, instanceId, generation)
+    }
+    throw error
+  }
 }
 
 function enqueueVpnReconcile(instanceId: string, generation: number, strict = false, repairRequest?: VpnRequest) {
@@ -941,11 +1779,13 @@ export async function onNetworkInstanceChange(instanceId: string, options: { str
   if (options.passive && (!instanceId || (desiredVpnInstanceId !== instanceId && !(pendingVpnSelection && !desiredVpnInstanceId)))) {
     if (
       instanceId
-      && desiredVpnInstanceId === LOCAL_PROXY_INSTANCE_ID
-      && instanceId !== LOCAL_PROXY_INSTANCE_ID
-      && curVpnStatus.running
+      && desiredVpnInstanceId
+      && instanceId !== desiredVpnInstanceId
+      && (sharedMobileTunSupported !== false || desiredVpnInstanceId === LOCAL_PROXY_INSTANCE_ID)
     ) {
-      await onNetworkInstanceUpdate(desiredVpnInstanceId)
+      clearVpnReconcileTimer()
+      vpnReconcileAttempts = 0
+      await enqueueVpnUpdate(desiredVpnInstanceId, vpnReconcileGeneration)
     }
     return
   }
@@ -959,6 +1799,18 @@ export async function onNetworkInstanceChange(instanceId: string, options: { str
     const validated = await getLocalVpnStatus()
     if (!isCurrentRequest(owner)) return
     if (validated === null) { await enqueueVpnOwnerRepair(owner); return }
+  }
+  if (
+    !options.passive &&
+    instanceId &&
+    instanceId !== LOCAL_PROXY_INSTANCE_ID &&
+    curVpnStatus.running &&
+    activeVpnInstanceId === LOCAL_PROXY_INSTANCE_ID
+  ) {
+    const runningIds = ((await listNetworkInstanceIds().catch(() => ({ running_inst_ids: [] }))).running_inst_ids ?? []).map(Utils.UuidToStr)
+    if (runningIds.includes(LOCAL_PROXY_INSTANCE_ID) && !(await isNoTunEnabled(LOCAL_PROXY_INSTANCE_ID).catch(() => true))) {
+      instanceId = LOCAL_PROXY_INSTANCE_ID
+    }
   }
   const generation = beginVpnReconcile(instanceId || undefined)
 
@@ -990,14 +1842,15 @@ export async function onNetworkInstanceUpdate(instanceId: string) {
   if (!instanceId) return
   const targetId = instanceId === desiredVpnInstanceId
     ? instanceId
-    : desiredVpnInstanceId === LOCAL_PROXY_INSTANCE_ID && curVpnStatus.running
+    : desiredVpnInstanceId && (sharedMobileTunSupported !== false || desiredVpnInstanceId === LOCAL_PROXY_INSTANCE_ID)
       ? desiredVpnInstanceId
       : undefined
   if (!targetId)
     return
 
-  const generation = beginVpnReconcile(targetId)
-  await enqueueVpnUpdate(targetId, generation)
+  clearVpnReconcileTimer()
+  vpnReconcileAttempts = 0
+  await enqueueVpnUpdate(targetId, vpnReconcileGeneration)
 }
 
 async function isNoTunEnabled(instanceId: string | undefined) {
@@ -1015,10 +1868,22 @@ async function findRunningTunInstanceId(preferredInstanceId?: string) {
   if (preferredInstanceId) {
     if (!runningIds.includes(preferredInstanceId) || await isNoTunEnabled(preferredInstanceId))
       throw new Error('vpn_no_network')
+    if (
+      preferredInstanceId !== LOCAL_PROXY_INSTANCE_ID &&
+      runningIds.includes(LOCAL_PROXY_INSTANCE_ID) &&
+      !(await isNoTunEnabled(LOCAL_PROXY_INSTANCE_ID))
+    ) {
+      return LOCAL_PROXY_INSTANCE_ID
+    }
     return preferredInstanceId
   }
 
-  const candidates = [...new Set([desiredVpnInstanceId, activeVpnInstanceId, ...runningIds])]
+  const candidates = [...new Set([
+    ...(runningIds.includes(LOCAL_PROXY_INSTANCE_ID) ? [LOCAL_PROXY_INSTANCE_ID] : []),
+    desiredVpnInstanceId,
+    activeVpnInstanceId,
+    ...runningIds,
+  ])]
   for (const instanceId of candidates) {
     if (!instanceId || !runningIds.includes(instanceId)) continue
     if (await isNoTunEnabled(instanceId)) {
@@ -1040,6 +1905,11 @@ export async function initMobileVpnService(): Promise<() => void> {
 
 export function disposeMobileVpnService() {
   pendingVpnSelection = false
+  deferredMtuUpgrade = false
+  lastReportedAppliedRevision = undefined
+  latestPhysicalSubnets = []
+  sharedMobileTunSupported = undefined
+  vpnStopEpoch += 1
   beginVpnReconcile(undefined)
   vpnTileActionHandler = undefined
   listenerCleanup.splice(0).forEach(cleanup => void cleanup().catch(() => undefined))
@@ -1055,6 +1925,9 @@ export async function prepareVpnService(instanceId: string, config?: NetworkType
   if (!await requestVpnPermission()) throw new Error('vpn_permission_denied')
   if (requestedGeneration !== vpnReconcileGeneration && desiredVpnInstanceId !== instanceId) throw new Error('vpn_request_canceled')
   if (desiredVpnInstanceId === instanceId) return
+  if (curVpnStatus.running && activeVpnInstanceId === LOCAL_PROXY_INSTANCE_ID && instanceId !== LOCAL_PROXY_INSTANCE_ID) {
+    return
+  }
   const generation = beginVpnReconcile(instanceId)
   await enqueueVpnTask(async () => {
     await stopVpnOwnedByOtherInstance(instanceId, generation)
@@ -1063,22 +1936,46 @@ export async function prepareVpnService(instanceId: string, config?: NetworkType
 
 export async function syncMobileVpnService(options: { strict?: boolean; preferredInstanceId?: string } = {}) {
   if (vpnServiceSuspended) return
-  const generation = vpnReconcileGeneration
-  const assertSelected = () => {
-    if (vpnServiceSuspended || generation !== vpnReconcileGeneration) throw new Error('vpn_request_canceled')
-  }
-  const instanceId = await findRunningTunInstanceId(options.preferredInstanceId)
-  assertSelected()
-  const status = await readNativeVpnStatus(Date.now() + VPN_TRANSITION_TIMEOUT_MS, 'vpn_start_timeout', assertSelected, 'preflight')
-  assertSelected()
-  syncVpnStatusFromNative(status)
-  if (instanceId) {
-    console.log('vpn service sync selected instance', instanceId)
-    await onNetworkInstanceChange(instanceId, options)
-    return
-  }
-
-  await onNetworkInstanceChange('')
+  const startStopEpoch = vpnStopEpoch
+  await enqueueVpnTask(async () => {
+    if (vpnServiceSuspended || startStopEpoch !== vpnStopEpoch) return
+    const taskGeneration = vpnReconcileGeneration
+    const assertSelected = () => {
+      if (vpnServiceSuspended || startStopEpoch !== vpnStopEpoch || taskGeneration !== vpnReconcileGeneration) {
+        throw new Error('vpn_request_canceled')
+      }
+    }
+    const instanceId = await findRunningTunInstanceId(options.preferredInstanceId)
+    assertSelected()
+    const status = await readNativeVpnStatus(
+      Date.now() + VPN_TRANSITION_TIMEOUT_MS,
+      'vpn_start_timeout',
+      assertSelected,
+      'preflight',
+    )
+    assertSelected()
+    syncVpnStatusFromNative(status)
+    const targetId = instanceId ?? ''
+    if (targetId) {
+      console.log('vpn service sync selected instance', targetId)
+      if (await isNoTunEnabled(targetId)) {
+        assertSelected()
+        if (activeVpnInstanceId === targetId) {
+          const generation = beginVpnReconcile(undefined)
+          await runVpnReconcile('', generation, options.strict)
+          return
+        }
+        const generation = beginVpnReconcile(activeVpnInstanceId)
+        if (activeVpnInstanceId) {
+          await runVpnReconcile(activeVpnInstanceId, generation, options.strict)
+        }
+        return
+      }
+    }
+    assertSelected()
+    const generation = beginVpnReconcile(targetId || undefined)
+    await runVpnReconcile(targetId, generation, options.strict)
+  })
 }
 
 export async function isMobileVpnConnected(): Promise<boolean> {
@@ -1179,6 +2076,7 @@ export async function observeMobileVpnService(): Promise<boolean> {
 export function cancelPendingMobileVpnStart() {
   vpnServiceSuspended = true
   pendingVpnSelection = false
+  vpnStopEpoch += 1
   beginVpnReconcile(undefined)
 }
 
@@ -1186,6 +2084,11 @@ export async function suspendMobileVpnService() {
   cancelPendingMobileVpnStart()
   // The session separately stops Core through the native lifecycle command.
   await enqueueVpnTask(() => doStopVpn(true))
+  const { hints, desiredRevision } = getEffectiveMobileProxyHintsFromHost(false)
+  if (!hints.enabled && desiredRevision && desiredRevision !== lastReportedAppliedRevision) {
+    await notifyAndroidVpnProxyApplied(desiredRevision, null).catch(() => {})
+    lastReportedAppliedRevision = desiredRevision
+  }
 }
 
 export async function resumeMobileVpnService() {

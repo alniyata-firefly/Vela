@@ -905,3 +905,78 @@ async fn canceled_save_retains_process_lock_until_durable_write_finishes() {
         "saved"
     );
 }
+
+#[tokio::test]
+async fn process_management_refuses_to_overwrite_stop_or_delete_device_proxy_instance() {
+    let manager = manager(Some("proxy-guard"));
+    let storage = Arc::new(Storage::default());
+    let management = ProcessManagement::new(manager.clone(), Arc::new(()), storage.clone());
+    let proxy_id = uuid::Uuid::new_v4();
+    let mesh_id = uuid::Uuid::new_v4();
+
+    manager
+        .run_device_proxy_instance_and_wait(
+            config(proxy_id, "proxy"),
+            ConfigFileControl::new(
+                Some(PathBuf::from("proxy-guard/proxy.toml")),
+                ConfigFilePermission::default(),
+            ),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    manager
+        .run_network_instance(
+            config(mesh_id, "mesh"),
+            ConfigFileControl::new(
+                Some(PathBuf::from("proxy-guard/mesh.toml")),
+                ConfigFilePermission::default(),
+            ),
+        )
+        .unwrap();
+    running(&manager, mesh_id).await;
+
+    assert!(
+        management
+            .run_network_instance(config(proxy_id, "overwrite"), Some(proxy_id), true, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("device proxy")
+    );
+    assert!(
+        management
+            .delete_network_instances(vec![proxy_id])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("device proxy")
+    );
+    assert!(
+        management
+            .stop_network_instance(proxy_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("device proxy")
+    );
+    assert!(
+        management
+            .save_network_instance_config(config(proxy_id, "saved"), Some(proxy_id), None, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("device proxy")
+    );
+
+    let retained = management
+        .retain_network_instances(Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(retained.remaining_instance_ids, vec![proxy_id]);
+    assert_eq!(retained.removed_instance_ids, vec![mesh_id]);
+    assert!(manager.instance(proxy_id).is_some());
+
+    manager.shutdown_all_instances().await.unwrap();
+}

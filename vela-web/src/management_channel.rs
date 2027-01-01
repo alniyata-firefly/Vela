@@ -489,15 +489,14 @@ impl ManagementChannelController {
 
         for spec in &overlapping_start {
             if let Err(error) = self.bind_single(spec).await {
-                for bound in &newly_bound {
-                    self.client_manager
-                        .stop_managed_listener(&bound.canonical)
-                        .await;
-                }
-                for old in &stopped_old {
-                    let _ = self.bind_single(old).await;
-                }
-                return Err(ManagementChannelError::Bind(error));
+                let rollback_error = self
+                    .rollback_listeners(&newly_bound, &stopped_old, &kept)
+                    .await;
+                let message = match rollback_error {
+                    Some(rb) => format!("{error}; rollback incomplete: {rb}"),
+                    None => error,
+                };
+                return Err(ManagementChannelError::Bind(message));
             }
             newly_bound.push(spec.clone());
         }
@@ -524,12 +523,16 @@ impl ManagementChannelController {
             }
         }
         if final_active.is_empty() {
-            for old in &stopped_old {
-                let _ = self.bind_single(old).await;
-            }
-            return Err(ManagementChannelError::Bind(
-                "at least one management channel listener must remain active".to_owned(),
-            ));
+            let rollback_error = self
+                .rollback_listeners(&newly_bound, &stopped_old, &kept)
+                .await;
+            let message = match rollback_error {
+                Some(rb) => format!(
+                    "at least one management channel listener must remain active; rollback incomplete: {rb}"
+                ),
+                None => "at least one management channel listener must remain active".to_owned(),
+            };
+            return Err(ManagementChannelError::Bind(message));
         }
 
         let configured_urls: Vec<String> = desired_listeners
@@ -545,15 +548,14 @@ impl ManagementChannelController {
         };
         if let Err(error) = db_result {
             // 数据库持久化失败时回滚监听变更，保持运行态与持久化态一致。
-            for bound in &newly_bound {
-                self.client_manager
-                    .stop_managed_listener(&bound.canonical)
-                    .await;
-            }
-            for old in &stopped_old {
-                let _ = self.bind_single(old).await;
-            }
-            return Err(ManagementChannelError::Database(error.to_string()));
+            let rollback_error = self
+                .rollback_listeners(&newly_bound, &stopped_old, &kept)
+                .await;
+            let message = match rollback_error {
+                Some(rb) => format!("{error}; rollback incomplete: {rb}"),
+                None => error.to_string(),
+            };
+            return Err(ManagementChannelError::Database(message));
         }
 
         self.sync_gateway_shared_listeners(&final_active);
@@ -565,6 +567,39 @@ impl ManagementChannelController {
             state.customized = persist_custom;
         }
         Ok(self.status().await)
+    }
+
+    async fn rollback_listeners(
+        &self,
+        newly_bound: &[ParsedListener],
+        stopped_old: &[ParsedListener],
+        kept: &[ParsedListener],
+    ) -> Option<String> {
+        for bound in newly_bound {
+            self.client_manager
+                .stop_managed_listener(&bound.canonical)
+                .await;
+        }
+        let mut rebound = Vec::with_capacity(stopped_old.len());
+        let mut failures = Vec::new();
+        for old in stopped_old {
+            match self.bind_single(old).await {
+                Ok(()) => rebound.push(old.clone()),
+                Err(error) => {
+                    tracing::error!(listener = %old.canonical, %error, "failed to restore management channel listener during rollback");
+                    failures.push(format!("{}: {error}", old.canonical));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let mut active = kept.to_vec();
+            active.extend(rebound);
+            self.sync_gateway_shared_listeners(&active);
+            let mut state = self.state.write().await;
+            state.active_listeners = active;
+            return Some(failures.join(", "));
+        }
+        None
     }
 }
 

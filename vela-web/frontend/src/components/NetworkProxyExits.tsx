@@ -56,7 +56,7 @@ function defaultDraft(deviceId = '', isNewMember = false): ProxyExitDraft {
     parallelLanes: 2,
     disableInnerEncryption: true,
     rotateKeys: false,
-    restrictToAllowedMembers: true,
+    restrictToAllowedMembers: false,
     allowedMemberDeviceIds: [],
     realityPublicKey: '',
     realityShortId: '',
@@ -83,6 +83,12 @@ function draftFromMember(member: CentralNetworkMember): ProxyExitDraft {
     realityPublicKey: exit?.reality_public_key ?? '',
     realityShortId: exit?.reality_short_id ?? '',
   };
+}
+
+function isEligibleLinuxOs(os: string | undefined): boolean {
+  const norm = (os ?? '').trim().toLowerCase();
+  if (!norm) return true;
+  return norm === 'linux' || (norm.includes('linux') && !norm.includes('android'));
 }
 
 export function NetworkProxyExits({
@@ -159,7 +165,9 @@ export function NetworkProxyExits({
         inNetwork: false,
         os: d.device_os?.os_type ?? '',
       }));
-    return [...existing, ...external].sort(
+    return [...existing, ...external]
+      .filter(item => isEligibleLinuxOs(item.os))
+      .sort(
       (left, right) =>
         Number(right.inNetwork) - Number(left.inNetwork) ||
         Number(right.online) - Number(left.online) ||
@@ -173,6 +181,21 @@ export function NetworkProxyExits({
     setDemotingMember(null);
     setError(null);
   }, [network.network_id]);
+
+  useEffect(() => {
+    if (dialogMode === 'add' && !draft.deviceId && candidateDevices.length > 0) {
+      const first = candidateDevices[0];
+      setDraft(prev =>
+        prev.deviceId
+          ? prev
+          : {
+              ...prev,
+              deviceId: first.deviceId,
+              isNewMember: !first.inNetwork,
+            },
+      );
+    }
+  }, [dialogMode, draft.deviceId, candidateDevices]);
 
   const openAddDialog = () => {
     setError(null);
@@ -207,10 +230,12 @@ export function NetworkProxyExits({
     if (!draft.deviceId || busy) return;
     setBusy(true);
     setError(null);
+    let addedNewMember = false;
     try {
       const isAlreadyMember = members.some(m => m.device_id === draft.deviceId);
       if (!isAlreadyMember) {
         await api.add_network_members(network.network_id, [draft.deviceId], false);
+        addedNewMember = true;
       }
 
       const proxyExitReq: ProxyExitUpdateReq = {
@@ -238,6 +263,9 @@ export function NetworkProxyExits({
       notice({ key: 'proxyExits.saved', ns: 'networks' }, 'success');
       onChanged();
     } catch (failure) {
+      if (addedNewMember) {
+        await api.remove_network_member(network.network_id, draft.deviceId).catch(() => {});
+      }
       setError(failure);
     } finally {
       setBusy(false);
@@ -314,6 +342,20 @@ export function NetworkProxyExits({
                     count: exit.allowed_member_device_ids?.length ?? 0,
                   })
                 : t('proxyExits.allMembersAllowed');
+              const revocationState = member.revocation_state ?? exit?.revocation_state ?? null;
+              const revocationEpoch = member.revocation_epoch ?? exit?.revocation_epoch ?? null;
+              const revocationError = member.revocation_error ?? exit?.revocation_error ?? null;
+              const revocationLabel = revocationState
+                ? t(`proxyExits.revocation.${revocationState}`, { defaultValue: revocationState })
+                : '';
+              const revocationTitle = [
+                revocationEpoch != null && revocationEpoch > 0
+                  ? t('proxyExits.revocationEpoch', { epoch: revocationEpoch })
+                  : '',
+                revocationError ?? '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
 
               return (
                 <article className="entity-row member-row" key={member.member_id}>
@@ -343,11 +385,21 @@ export function NetworkProxyExits({
                   </div>
 
                   <div className="deployment-fact">
-                    <Status
-                      state={managementUnknown ? 'unknown' : (member.deployment?.state ?? 'unknown')}
-                    />
+                    <div className="status-stack">
+                      <Status
+                        state={managementUnknown ? 'unknown' : (member.deployment?.state ?? 'unknown')}
+                      />
+                      {revocationState && (
+                        <span title={revocationTitle || undefined}>
+                          <Status state={revocationState} label={revocationLabel} />
+                        </span>
+                      )}
+                    </div>
                     {member.deployment?.last_error && (
                       <small className="error-text">{member.deployment.last_error}</small>
+                    )}
+                    {revocationState === 'failed' && revocationError && (
+                      <small className="error-text">{revocationError}</small>
                     )}
                   </div>
 
@@ -556,6 +608,7 @@ export function NetworkProxyExits({
 
           <div className="form-stack">
             <strong>{t('proxyExits.accessControl')}</strong>
+            <small className="muted">{t('proxyExits.accessControlHint')}</small>
             <label className="check-row">
               <input
                 type="checkbox"

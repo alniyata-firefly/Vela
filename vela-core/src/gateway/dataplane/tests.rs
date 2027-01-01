@@ -734,6 +734,37 @@ async fn udp_ephemeral_bind_wraps_and_reports_exhaustion() {
 }
 
 #[tokio::test]
+async fn tcp_ephemeral_bind_scans_past_occupied_ports() {
+    let host = Arc::new(TestHost::default());
+    let endpoint = data_plane_endpoint(host.clone(), "10.126.133.1/24".parse().unwrap());
+    endpoint.peer_manager.run().await.unwrap();
+    endpoint.gateway.start_runtime().await.unwrap();
+    let gateway = &endpoint.gateway;
+    let timeout = Duration::from_secs(10);
+
+    let fixed = gateway.data_plane_tcp_bind(11000, timeout).await.unwrap();
+    let unspecified_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    for port in 10001..11000 {
+        let addr = SocketAddr::new(endpoint.ip.address().into(), port);
+        gateway.entries.insert(
+            FlowKey {
+                src: addr,
+                dst: unspecified_dst,
+                kind: TCP_LISTEN_ENTRY,
+            },
+            FlowData::DataPlaneRoute,
+        );
+    }
+
+    let listener = gateway.data_plane_tcp_bind(0, timeout).await.unwrap();
+    assert_eq!(listener.local_addr().port(), 11001);
+
+    drop((fixed, listener));
+    gateway.stop_runtime().await;
+    endpoint.peer_manager.clear_resources().await;
+}
+
+#[tokio::test]
 async fn final_data_plane_lease_releases_net_and_same_ipv4_reacquires_it() {
     let host = Arc::new(TestHost::default());
     let endpoint = data_plane_endpoint(host, "10.126.127.1/24".parse().unwrap());
@@ -809,13 +840,11 @@ async fn tcp_connect_survives_ipv4_generation_replacement() {
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                if b.gateway
-                    .net
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|plane| IpAddr::V4(plane.ipv4_addr.address()) == ip)
-                {
+                if b.gateway.net.lock().await.as_ref().is_some_and(|plane| {
+                    plane
+                        .ipv4_addr
+                        .is_some_and(|inet| IpAddr::V4(inet.address()) == ip)
+                }) {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1192,4 +1221,235 @@ async fn data_plane_udp_receives_fragments_after_unbound_datagrams() {
     drop(socket);
     endpoint.gateway.stop_runtime().await;
     endpoint.peer_manager.clear_resources().await;
+}
+
+fn data_plane_dual_stack_endpoint(
+    host: Arc<TestHost>,
+    ip4: cidr::Ipv4Inet,
+    ip6: cidr::Ipv6Inet,
+) -> DataPlaneEndpoint {
+    const NETWORK_NAME: &str = "gateway-data-plane-dual-stack";
+
+    let mut runtime = PeerRuntimeSnapshot::default().runtime;
+    runtime.core.node.peer_id = None;
+    runtime.core.node.network_name = NETWORK_NAME.to_owned();
+    runtime.core.routes.ipv4 = Some(
+        IpPrefix::new(IpAddr::V4(ip4.address()), ip4.network_length())
+            .expect("test IPv4 prefix should be valid"),
+    );
+    runtime.core.routes.ipv6 = Some(
+        IpPrefix::new(IpAddr::V6(ip6.address()), ip6.network_length())
+            .expect("test IPv6 prefix should be valid"),
+    );
+    runtime.network_identity = NetworkIdentity {
+        network_name: NETWORK_NAME.to_owned(),
+        network_secret: Some("shared-secret".to_owned()),
+        network_secret_digest: None,
+    };
+    let peer_config = PortablePeerManagerConfig::new(runtime);
+    let runtime_config = CoreRuntimeConfigStore::new(
+        crate::config::runtime::CoreRuntimeConfig::default(),
+        Arc::new(peer_config.snapshot.clone()),
+    );
+    let (packet_sender, packet_receiver) = host_packet_channel();
+    let peer_manager = Arc::new(
+        PeerManagerCore::new_portable_for_test(peer_config, packet_sender)
+            .expect("build portable peer manager"),
+    );
+    let gateway = DataPlaneRuntime::new(
+        runtime_config,
+        peer_manager.clone(),
+        None,
+        host,
+        SocketContext::default(),
+    );
+
+    DataPlaneEndpoint {
+        gateway,
+        peer_manager,
+        _packet_receiver: packet_receiver,
+        ip: ip4,
+    }
+}
+
+#[tokio::test]
+async fn dual_stack_tcp_connect_transfers_payloads_over_ipv4_and_ipv6() {
+    let host = Arc::new(TestHost::default());
+    let ip4_a: cidr::Ipv4Inet = "10.126.127.1/24".parse().unwrap();
+    let ip4_b: cidr::Ipv4Inet = "10.126.127.2/24".parse().unwrap();
+    let ip6_a: cidr::Ipv6Inet = "fd00:126:127::1/64".parse().unwrap();
+    let ip6_b: cidr::Ipv6Inet = "fd00:126:127::2/64".parse().unwrap();
+
+    let mut a = data_plane_dual_stack_endpoint(host.clone(), ip4_a, ip6_a);
+    let mut b = loop {
+        let b = data_plane_dual_stack_endpoint(host.clone(), ip4_b, ip6_b);
+        if b.peer_manager.my_peer_id() != a.peer_manager.my_peer_id() {
+            break b;
+        }
+    };
+
+    let (run_a, run_b) = tokio::join!(a.peer_manager.run(), b.peer_manager.run());
+    run_a.unwrap();
+    run_b.unwrap();
+    let (start_a, start_b) = tokio::join!(a.gateway.start_runtime(), b.gateway.start_runtime());
+    start_a.unwrap();
+    start_b.unwrap();
+
+    let registry = Arc::new(RingTunnelRegistry::default());
+    let listener_id = uuid::Uuid::new_v4();
+    let mut ring_listener = registry.bind(listener_id).unwrap();
+    let client_tunnel = registry.connect(listener_id).unwrap().into_tunnel();
+    let server_tunnel = ring_listener.accept().await.unwrap().into_tunnel();
+    let (client_res, server_res) = tokio::join!(
+        b.peer_manager.add_client_tunnel(client_tunnel),
+        a.peer_manager.add_tunnel_as_server(server_tunnel),
+    );
+    client_res.unwrap();
+    server_res.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let v4_ok = !a
+                .peer_manager
+                .get_msg_dst_peer(&IpAddr::V4(ip4_b.address()))
+                .await
+                .0
+                .is_empty();
+            let v6_ok = !a
+                .peer_manager
+                .get_msg_dst_peer(&IpAddr::V6(ip6_b.address()))
+                .await
+                .0
+                .is_empty();
+            if v4_ok && v6_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dual-stack Ring peers did not exchange IPv4 + IPv6 routes");
+
+    let timeout = Duration::from_secs(10);
+
+    // 1. IPv4 TCP connect + bidirectional echo
+    let mut listener_v4 = b
+        .gateway
+        .data_plane_tcp_bind_ip(false, 9104, timeout)
+        .await
+        .unwrap();
+    let listen_v4 = listener_v4.local_addr();
+    assert_eq!(
+        listen_v4,
+        SocketAddr::new(IpAddr::V4(ip4_b.address()), 9104)
+    );
+    let (client_v4, accepted_v4) = tokio::join!(
+        a.gateway.data_plane_tcp_connect(listen_v4, timeout),
+        listener_v4.accept(),
+    );
+    let mut client_v4 = client_v4.unwrap();
+    let (mut server_v4, peer_v4) = accepted_v4.unwrap();
+    assert_eq!(peer_v4.ip(), IpAddr::V4(ip4_a.address()));
+    client_v4.write_all(b"mesh-v4-ping").await.unwrap();
+    let mut buf4 = [0u8; 12];
+    server_v4.read_exact(&mut buf4).await.unwrap();
+    assert_eq!(&buf4, b"mesh-v4-ping");
+    server_v4.write_all(b"mesh-v4-pong").await.unwrap();
+    client_v4.read_exact(&mut buf4).await.unwrap();
+    assert_eq!(&buf4, b"mesh-v4-pong");
+    drop((client_v4, server_v4, listener_v4));
+
+    // 2. IPv6 TCP connect + bidirectional echo over the same dual-stack SmoltcpPlane
+    let mut listener_v6 = b
+        .gateway
+        .data_plane_tcp_bind_ip(true, 9106, timeout)
+        .await
+        .unwrap();
+    let listen_v6 = listener_v6.local_addr();
+    assert_eq!(
+        listen_v6,
+        SocketAddr::new(IpAddr::V6(ip6_b.address()), 9106)
+    );
+    let (client_v6, accepted_v6) = tokio::join!(
+        a.gateway.data_plane_tcp_connect(listen_v6, timeout),
+        listener_v6.accept(),
+    );
+    let mut client_v6 = client_v6.unwrap();
+    let (mut server_v6, peer_v6) = accepted_v6.unwrap();
+    assert_eq!(peer_v6.ip(), IpAddr::V6(ip6_a.address()));
+    client_v6.write_all(b"mesh-v6-ping").await.unwrap();
+    let mut buf6 = [0u8; 12];
+    server_v6.read_exact(&mut buf6).await.unwrap();
+    assert_eq!(&buf6, b"mesh-v6-ping");
+    server_v6.write_all(b"mesh-v6-pong").await.unwrap();
+    client_v6.read_exact(&mut buf6).await.unwrap();
+    assert_eq!(&buf6, b"mesh-v6-pong");
+    drop((client_v6, server_v6, listener_v6));
+
+    // 3. Closed port RST fails promptly with ConnectionRefused instead of waiting for timeout
+    let closed_dst = SocketAddr::new(IpAddr::V4(ip4_b.address()), 9198);
+    let started = std::time::Instant::now();
+    let connect_fut = a
+        .gateway
+        .data_plane_tcp_connect(closed_dst, Duration::from_secs(10));
+    let rst_task = async {
+        loop {
+            let pkt = b._packet_receiver.recv().await.expect("b nic packet");
+            let Ok(ip) = Ipv4Packet::new_checked(pkt.payload()) else {
+                continue;
+            };
+            if ip.next_header() != IpProtocol::Tcp {
+                continue;
+            }
+            let Ok(syn) = TcpPacket::new_checked(ip.payload()) else {
+                continue;
+            };
+            if syn.dst_port() != 9198 || !syn.syn() {
+                continue;
+            }
+            let mut rst_buf = vec![0u8; 40];
+            {
+                let mut rip = Ipv4Packet::new_unchecked(&mut rst_buf);
+                rip.set_version(4);
+                rip.set_header_len(20);
+                rip.set_total_len(40);
+                rip.set_hop_limit(64);
+                rip.set_next_header(IpProtocol::Tcp);
+                rip.set_src_addr(ip4_b.address());
+                rip.set_dst_addr(ip4_a.address());
+                let mut rtcp = TcpPacket::new_unchecked(rip.payload_mut());
+                rtcp.set_src_port(9198);
+                rtcp.set_dst_port(syn.src_port());
+                rtcp.set_header_len(20);
+                rtcp.set_rst(true);
+                rtcp.set_ack(true);
+                rtcp.set_ack_number(syn.seq_number() + 1);
+                rtcp.fill_checksum(
+                    &IpAddress::Ipv4(ip4_b.address()),
+                    &IpAddress::Ipv4(ip4_a.address()),
+                );
+                rip.fill_checksum();
+            }
+            b.peer_manager
+                .send_msg_by_ip(
+                    ZCPacket::new_with_payload(&rst_buf),
+                    IpAddr::V4(ip4_a.address()),
+                    false,
+                )
+                .await
+                .unwrap();
+            break;
+        }
+    };
+    let (res, ()) = tokio::join!(connect_fut, rst_task);
+    let err = res.err().expect("closed port RST must fail connect");
+    assert_eq!(err.kind(), DataPlaneErrorKind::ConnectionRefused);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "closed port RST took too long: {:?}",
+        started.elapsed()
+    );
+
+    stop_data_plane_pair(&a, &b).await;
+    let _ = &mut a;
 }

@@ -159,6 +159,21 @@ struct Cli {
     )]
     shared_runtime: bool,
 
+    #[arg(
+        long = "proxy-web-listen",
+        env = "VELA_PROXY_WEB_LISTEN",
+        help = "Optional listen address for the embedded local proxy Web UI and REST API (e.g. 127.0.0.1:9090 or [::]:9090)"
+    )]
+    pub proxy_web_listen: Option<String>,
+
+    #[arg(
+        long = "proxy-web-secret",
+        env = "VELA_PROXY_WEB_SECRET",
+        hide_env_values = true,
+        help = "Optional bearer/cookie secret protecting the embedded local proxy Web UI and REST API"
+    )]
+    pub proxy_web_secret: Option<String>,
+
     #[command(flatten)]
     network_options: NetworkOptions,
 
@@ -1372,8 +1387,64 @@ async fn run_main_with_shutdown(
     let mut rpc_server = None;
     let mut web_client = None;
     let mut daemon_guard = None;
+    let mut device_proxy_manager = None;
+    let mut local_proxy_web_ui = None;
     let run_result = tokio::select! {
         result = async {
+            let proxy_state_dir = crate::common::resolve_proxy_state_dir(
+                cli.state_dir.as_deref(),
+                cli.config_dir.as_deref(),
+            )?;
+            let resolved_machine_id =
+                crate::common::resolve_machine_id(&crate::common::MachineIdOptions {
+                    explicit_machine_id: cli.machine_id.clone(),
+                    state_dir: cli.state_dir.clone(),
+                })
+                .ok();
+            crate::set_proxy_host_identity(Some(proxy_state_dir.clone()), resolved_machine_id);
+            let controller_scope = resolved_machine_id.and_then(|machine_id| {
+                crate::compute_controller_scope(
+                    &cli.config_server,
+                    cli.config_server_token.as_deref(),
+                    machine_id,
+                )
+            });
+            let mgr = crate::init_global_device_proxy_manager(
+                manager.clone(),
+                crate::DeviceProxyManagerConfig {
+                    state_dir: proxy_state_dir,
+                    controller_scope,
+                    mobile_vpn_coordinated: cfg!(mobile),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            device_proxy_manager = Some(mgr.clone());
+
+            if let Some(listen_addr) = cli
+                .proxy_web_listen
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let ui_handle =
+                    crate::instance::runtime_host::local_web_ui::start_local_proxy_web_ui(
+                        listen_addr,
+                        cli.proxy_web_secret.clone(),
+                        mgr.clone(),
+                    )
+                    .await?;
+                log::info!(
+                    listen_addr = %ui_handle.local_addr(),
+                    auth_enabled = cli
+                        .proxy_web_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "Local proxy Web UI started"
+                );
+                local_proxy_web_ui = Some(ui_handle);
+            }
+
             rpc_server = Some(ApiRpcServer::new_with_hooks(
                 cli.rpc_portal_options.rpc_portal,
                 cli.rpc_portal_options.rpc_portal_whitelist,
@@ -1453,14 +1524,19 @@ async fn run_main_with_shutdown(
     let shutdown_result = shutdown::complete(
         || {
             gate.close();
+            drop(local_proxy_web_ui);
+            if let Some(mgr) = device_proxy_manager.take() {
+                mgr.shutdown();
+            }
+            crate::shutdown_global_device_proxy_manager();
             drop(web_client);
             drop(rpc_server);
             drop(daemon_guard);
         },
         async {
             let _mutation = manager.mutation_lock().lock_owned().await;
-            // 仅停止当前管理器持有的运行时实例，不删除 TOML 文件也不向外部进程发移除通知。
-            manager.retain_network_instances(&[]).await?;
+            // 停止当前管理器持有的全部运行时实例（含专属代理实例），不删除 TOML 文件也不向外部进程发移除通知。
+            manager.shutdown_all_instances().await?;
             Ok(())
         },
         shutdown::SHUTDOWN_TIMEOUT,

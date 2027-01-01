@@ -67,6 +67,8 @@
     "loading": "Loading instances",
     "checkPermissions": "Checking permissions",
     "readOnly": "Read-only configuration",
+    "internalProxy": "Internal proxy instance (read-only)",
+    "internalProxyName": "Device proxy instance",
     "deviceManaged": "Device instance",
     "none": "No network instances",
     "noneDetail": "Create a standalone instance or add this device to a central network.",

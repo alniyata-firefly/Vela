@@ -66,6 +66,31 @@ pub type DijkstraResultWithParents<K, NodeId> = (
     HashMap<NodeId, NodeId>,
 );
 
+pub trait SaturatingMeasure: Measure + Copy {
+    fn saturating_add_cost(self, rhs: Self) -> Self;
+}
+
+impl SaturatingMeasure for u32 {
+    #[inline]
+    fn saturating_add_cost(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl SaturatingMeasure for u64 {
+    #[inline]
+    fn saturating_add_cost(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
+impl SaturatingMeasure for usize {
+    #[inline]
+    fn saturating_add_cost(self, rhs: Self) -> Self {
+        self.saturating_add(rhs)
+    }
+}
+
 #[cfg(test)]
 pub fn dijkstra_with_first_hop<G, F, K>(
     graph: G,
@@ -76,7 +101,7 @@ where
     G: IntoEdges + Visitable,
     G::NodeId: Eq + Hash + Clone,
     F: FnMut(G::EdgeRef) -> K,
-    K: Measure + Copy,
+    K: SaturatingMeasure,
 {
     let (scores, first_hop, _) = dijkstra_with_first_hop_and_parents(graph, start, edge_cost);
     (scores, first_hop)
@@ -92,17 +117,17 @@ where
     G: IntoEdges + Visitable,
     G::NodeId: Eq + Hash + Clone,
     F: FnMut(G::EdgeRef) -> K,
-    K: Measure + Copy,
+    K: SaturatingMeasure,
 {
     let mut visited = graph.visit_map();
     let mut scores = HashMap::new();
-    let mut first_hop = HashMap::new();
+    let mut first_hop: HashMap<G::NodeId, (G::NodeId, usize)> = HashMap::new();
     let mut parents = HashMap::new();
     let mut visit_next = BinaryHeap::new();
     let zero_score = K::default();
     scores.insert(start, zero_score);
     visit_next.push(MinScored(zero_score, start));
-    first_hop.insert(start, (start, 0));
+    first_hop.insert(start, (start, 0usize));
 
     while let Some(MinScored(node_score, node)) = visit_next.pop() {
         if visited.is_visited(&node) {
@@ -113,7 +138,7 @@ where
             if visited.is_visited(&next) {
                 continue;
             }
-            let next_score = node_score + edge_cost(edge);
+            let next_score = node_score.saturating_add_cost(edge_cost(edge));
             match scores.entry(next) {
                 Occupied(mut ent) => {
                     if next_score < *ent.get() {
@@ -125,7 +150,7 @@ where
                         } else {
                             first_hop[&node]
                         };
-                        first_hop.insert(next, (hop.0, hop.1 + 1));
+                        first_hop.insert(next, (hop.0, hop.1.saturating_add(1)));
                         parents.insert(next, node);
                     }
                 }
@@ -137,7 +162,7 @@ where
                     } else {
                         first_hop[&node]
                     };
-                    first_hop.insert(next, (hop.0, hop.1 + 1));
+                    first_hop.insert(next, (hop.0, hop.1.saturating_add(1)));
                     parents.insert(next, node);
                 }
             }
@@ -198,5 +223,21 @@ mod tests {
         assert_eq!(first_hop[&c], (c, 1));
         assert_eq!(first_hop[&d], (b, 2)); // d is reached via b
         assert_eq!(first_hop[&e], (b, 3)); // e is reached via d
+    }
+
+    #[test]
+    fn test_dijkstra_saturating_add_does_not_overflow() {
+        let mut graph = DiGraph::<&str, u64>::new();
+        let a = graph.add_node("a");
+        let b = graph.add_node("b");
+        let c = graph.add_node("c");
+
+        graph.extend_with_edges([(a, b, u64::MAX - 5), (b, c, 100)]);
+
+        let (scores, first_hop) = dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
+
+        assert_eq!(scores[&b], u64::MAX - 5);
+        assert_eq!(scores[&c], u64::MAX);
+        assert_eq!(first_hop[&c], (b, 2));
     }
 }

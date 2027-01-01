@@ -136,12 +136,21 @@ export class NodeParameterValidationError extends Error {
 
 const isPresent = (value: unknown) => value !== undefined && value !== null && value !== '';
 
-const isValidIp = (value: unknown, ipv4Only = false): boolean => {
-  if (typeof value !== 'string' || !value) return false;
+const CANONICAL_IPV4_RE = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+const CANONICAL_PREFIX_RE = /^(?:0|[1-9]\d*)$/;
+
+export const isValidIp = (value: unknown, ipv4Only = false): boolean => {
+  if (typeof value !== 'string' || !value || value.trim() !== value) return false;
   try {
     if (value.includes(':') && !ipv4Only) {
+      const lastColon = value.lastIndexOf(':');
+      const tail = value.slice(lastColon + 1);
+      if (tail.includes('.') && !CANONICAL_IPV4_RE.test(tail)) {
+        return false;
+      }
       IPv6.fromString(value);
     } else {
+      if (!CANONICAL_IPV4_RE.test(value)) return false;
       IPv4.fromString(value);
     }
     return true;
@@ -150,10 +159,16 @@ const isValidIp = (value: unknown, ipv4Only = false): boolean => {
   }
 };
 
-const isValidCidr = (value: string, ipv4Only = false): boolean => {
-  if (!/^[^/]+\/\d+$/.test(value)) return false;
+export const isValidCidr = (value: string, ipv4Only = false): boolean => {
+  if (typeof value !== 'string' || !value || value.trim() !== value) return false;
+  const slashIdx = value.indexOf('/');
+  if (slashIdx <= 0 || slashIdx !== value.lastIndexOf('/')) return false;
+  const addr = value.slice(0, slashIdx);
+  const prefix = value.slice(slashIdx + 1);
+  if (!CANONICAL_PREFIX_RE.test(prefix)) return false;
+  if (!isValidIp(addr, ipv4Only)) return false;
   try {
-    if (value.includes(':') && !ipv4Only) {
+    if (addr.includes(':') && !ipv4Only) {
       IPv6CidrRange.fromCidr(value);
     } else {
       IPv4CidrRange.fromCidr(value);
@@ -164,10 +179,25 @@ const isValidCidr = (value: string, ipv4Only = false): boolean => {
   }
 };
 
+export const isValidIpv4Cidr = (value: string): boolean => isValidCidr(value, true);
+
+export const isValidIpv6Cidr = (value: string): boolean =>
+  typeof value === 'string' && value.includes(':') && isValidCidr(value, false);
+
+const isValidPortForwardIp = (value: unknown): boolean => {
+  if (typeof value !== 'string' || !value) return false;
+  if (value.startsWith('[') || value.endsWith(']')) {
+    if (!value.startsWith('[') || !value.endsWith(']')) return false;
+    const inner = value.slice(1, -1);
+    return inner.includes(':') && isValidIp(inner);
+  }
+  return isValidIp(value);
+};
+
 const isIntegerInRange = (value: unknown, min: number, max: number): boolean =>
   typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
 
-const transportProtocols = new Set(['tcp:', 'udp:', 'wg:', 'quic:', 'ws:', 'wss:', 'faketcp:']);
+const transportProtocols = new Set(['tcp:', 'udp:', 'wg:', 'quic:', 'ws:', 'wss:', 'faketcp:', 'reality:']);
 
 const isValidUrl = (value: string): boolean => {
   try {
@@ -187,7 +217,12 @@ const isValidUrl = (value: string): boolean => {
 const isValidSocket = (value: unknown): boolean => {
   if (typeof value !== 'string') return false;
   const match = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(value);
-  return !!match && isValidIp(match[1].replace(/^\[|\]$/g, '')) && isIntegerInRange(Number(match[2]), 0, 65535);
+  if (!match) return false;
+  const host = match[1];
+  const validHost = host.startsWith('[')
+    ? host.slice(1, -1).includes(':') && isValidIp(host.slice(1, -1))
+    : !host.includes(':') && isValidIp(host, true);
+  return validHost && isIntegerInRange(Number(match[2]), 0, 65535);
 };
 
 const isValidDnsZone = (value: string): boolean => {
@@ -446,7 +481,7 @@ export function validateNodeParameters(value: NodeConfigRecord): NodeParameterIs
         }
         for (const key of ['bind_ip', 'dst_ip']) {
           const ip = row[key];
-          if (typeof ip !== 'string' || !isValidIp(ip.replace(/^\[|\]$/g, ''))) {
+          if (!isValidPortForwardIp(ip)) {
             addIssue(`${path}.${key}`, 'errors.ip');
           }
         }

@@ -1,8 +1,14 @@
 import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { UplinkInventoryError } from '../../../../vela-web/frontend-lib/src/modules/uplinkInventory';
-import { isRemotePersistenceUnsupported } from '../../native/backend';
+import { generateRealityKeypair, isRemotePersistenceUnsupported } from '../../native/backend';
 import type { GUIRemoteClient } from '../../native/bridge';
+import {
+  applyNativeProxyExitToConfig,
+  parseNativeProxyExitFromConfig,
+  validateNativeProxyExitDraft,
+  type NativeProxyExitDraft,
+} from '../lib/native-exit';
 import {
   applyNodePatch,
   nodeList,
@@ -24,6 +30,7 @@ export function NetworkEditor({
   allowRemoteSave,
   canStart = true,
   supportsUplinkSelection = true,
+  platform,
 }: {
   initial: NetworkTypes.NetworkConfig;
   onClose: () => void;
@@ -32,6 +39,7 @@ export function NetworkEditor({
   allowRemoteSave: boolean;
   canStart?: boolean;
   supportsUplinkSelection?: boolean;
+  platform?: string;
 }) {
   const { t } = useTranslation('client');
   const [config, setConfig] = useState<NetworkTypes.NetworkConfig>(
@@ -41,12 +49,17 @@ export function NetworkEditor({
         supportsUplinkSelection,
       ) as unknown as NetworkTypes.NetworkConfig,
   );
+  const [nativeExit, setNativeExit] = useState<NativeProxyExitDraft>(() =>
+    parseNativeProxyExitFromConfig(initial),
+  );
+  const [generatingKeypair, setGeneratingKeypair] = useState(false);
   const [tab, setTab] = useState('basic');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [credentialMode, setCredentialMode] = useState(!!initial.credential_secret);
   const [showSecret, setShowSecret] = useState(false);
   const [toml, setToml] = useState('');
+  const isLinuxDesktop = platform === 'linux';
 
   const loadUplinkInventory = useCallback(
     () =>
@@ -62,11 +75,47 @@ export function NetworkEditor({
         applyNodePatch(previous as unknown as NodeConfigRecord, next) as unknown as NetworkTypes.NetworkConfig,
     );
 
+  const updateNativeExit = (patch: Partial<NativeProxyExitDraft>) => {
+    setNativeExit(prev => {
+      const next: NativeProxyExitDraft = { ...prev, ...patch };
+      if (next.enabled && !next.serviceId.trim()) {
+        next.serviceId = config.instance_id
+          ? `exit-${config.instance_id.slice(0, 8)}`
+          : `exit-${crypto.randomUUID().slice(0, 8)}`;
+      }
+      setConfig(prevCfg => ({
+        ...prevCfg,
+        ...applyNativeProxyExitToConfig(prevCfg, next),
+      }));
+      return next;
+    });
+  };
+
+  const handleGenerateKeypair = async () => {
+    setGeneratingKeypair(true);
+    setError('');
+    try {
+      const kp = await generateRealityKeypair();
+      updateNativeExit({
+        privateKey: kp.private_key,
+        publicKey: kp.public_key,
+        shortId: kp.short_id,
+      });
+    } catch {
+      setError('生成 REALITY 密钥对失败');
+    } finally {
+      setGeneratingKeypair(false);
+    }
+  };
+
+  const nativeExitError = isLinuxDesktop ? validateNativeProxyExitDraft(nativeExit) : undefined;
+
   const valid =
     (config.network_name ?? '').trim().length > 0 &&
     (!credentialMode || !!config.credential_secret?.trim()) &&
     validateNodeParameters(config as unknown as NodeConfigRecord).length === 0 &&
-    !validateInstanceAcl(config.acl);
+    !validateInstanceAcl(config.acl) &&
+    !nativeExitError;
 
   const handleSave = async (start: boolean) => {
     if (!valid || busy || (start && !canStart)) return;
@@ -250,14 +299,121 @@ export function NetworkEditor({
         </fieldset>
       )}
       {tab === 'parameters' && (
-        <NodeParameters
-          loadUplinkInventory={loadUplinkInventory}
-          supportsUplinkSelection={supportsUplinkSelection}
-          mode="instance"
-          value={config as unknown as NodeConfigRecord}
-          onPatch={patchConfig}
-          busy={busy}
-        />
+        <div className="form-stack">
+          {isLinuxDesktop && (
+            <fieldset className="node-parameter-section form-stack" disabled={busy}>
+              <legend>原生代理出口</legend>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={nativeExit.enabled}
+                  onChange={event => {
+                    const nextEnabled = event.target.checked;
+                    updateNativeExit({ enabled: nextEnabled });
+                    if (nextEnabled && (!nativeExit.privateKey.trim() || !nativeExit.shortId.trim())) {
+                      void handleGenerateKeypair();
+                    }
+                  }}
+                />
+                <span>将此节点声明为组网原生代理出口</span>
+              </label>
+              {nativeExit.enabled && (
+                <>
+                  {nativeExitError && <Alert tone="error">{nativeExitError}</Alert>}
+                  <div className="form-grid">
+                    <Field label="监听端口">
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        className="mono"
+                        value={nativeExit.listenPort}
+                        onChange={event => updateNativeExit({ listenPort: Number(event.target.value) })}
+                      />
+                    </Field>
+                    <Field label="REALITY SNI / 目标地址">
+                      <input
+                        className="mono"
+                        placeholder="www.microsoft.com 或 host:port"
+                        value={nativeExit.sni}
+                        onChange={event => updateNativeExit({ sni: event.target.value })}
+                      />
+                    </Field>
+                    <Field label="地区标签">
+                      <input
+                        placeholder="例如 HK / JP / SG"
+                        value={nativeExit.region}
+                        onChange={event => updateNativeExit({ region: event.target.value })}
+                      />
+                    </Field>
+                    <Field label="并发通道数 (1-8)">
+                      <input
+                        type="number"
+                        min={1}
+                        max={8}
+                        className="mono"
+                        value={nativeExit.parallelLanes}
+                        onChange={event => updateNativeExit({ parallelLanes: Number(event.target.value) })}
+                      />
+                    </Field>
+                  </div>
+                  <Field label="服务标识 (service_id)">
+                    <input
+                      className="mono"
+                      value={nativeExit.serviceId}
+                      onChange={event => updateNativeExit({ serviceId: event.target.value })}
+                    />
+                  </Field>
+                  <Field label="公网入口地址（留空自动探测 STUN / IPv6）">
+                    <ListInput
+                      value={nativeExit.publicEndpoints}
+                      onChange={publicEndpoints => updateNativeExit({ publicEndpoints })}
+                    />
+                  </Field>
+                  <div className="form-grid">
+                    <Field label="REALITY 私钥">
+                      <input
+                        className="mono"
+                        value={nativeExit.privateKey}
+                        onChange={event => updateNativeExit({ privateKey: event.target.value })}
+                      />
+                    </Field>
+                    <Field label="REALITY Short ID">
+                      <input
+                        className="mono"
+                        value={nativeExit.shortId}
+                        onChange={event => updateNativeExit({ shortId: event.target.value })}
+                      />
+                    </Field>
+                  </div>
+                  {nativeExit.publicKey && (
+                    <Field label="REALITY 公钥">
+                      <input className="mono" readOnly value={nativeExit.publicKey} />
+                    </Field>
+                  )}
+                  <div className="actions">
+                    <Button
+                      tone="ghost"
+                      icon="key"
+                      busy={generatingKeypair}
+                      onClick={() => void handleGenerateKeypair()}
+                    >
+                      生成 / 轮换密钥
+                    </Button>
+                  </div>
+                </>
+              )}
+            </fieldset>
+          )}
+          <NodeParameters
+            loadUplinkInventory={loadUplinkInventory}
+            supportsUplinkSelection={supportsUplinkSelection}
+            mode="instance"
+            value={config as unknown as NodeConfigRecord}
+            onPatch={patchConfig}
+            busy={busy}
+          />
+        </div>
       )}
       {tab === 'acl' && (
         <InstanceAclEditor value={config.acl} onChange={acl => patchConfig({ acl })} busy={busy} />

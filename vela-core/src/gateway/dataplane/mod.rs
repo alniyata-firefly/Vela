@@ -15,7 +15,7 @@
 
 use std::{
     any::Any,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -383,9 +383,30 @@ where
         cidr::Ipv4Inet::new(address, prefix.prefix_len).ok()
     }
 
+    fn runtime_ipv6(runtime_config: &CoreRuntimeConfigStore) -> Option<cidr::Ipv6Inet> {
+        let prefix = runtime_config
+            .snapshot()
+            .peer
+            .runtime
+            .core
+            .routes
+            .ipv6
+            .clone()?;
+        let IpAddr::V6(address) = prefix.address else {
+            return None;
+        };
+        cidr::Ipv6Inet::new(address, prefix.prefix_len).ok()
+    }
+
     pub(crate) fn is_local_virtual_ip(&self, ip: IpAddr) -> bool {
-        Self::runtime_ipv4(&self.runtime_config)
-            .is_some_and(|inet| IpAddr::V4(inet.address()) == ip)
+        match ip {
+            IpAddr::V4(v4) => {
+                Self::runtime_ipv4(&self.runtime_config).is_some_and(|inet| inet.address() == v4)
+            }
+            IpAddr::V6(v6) => {
+                Self::runtime_ipv6(&self.runtime_config).is_some_and(|inet| inet.address() == v6)
+            }
+        }
     }
 
     async fn run_net_update_task(self: &Arc<Self>) {
@@ -398,12 +419,14 @@ where
         let data_plane_consumers = self.data_plane_consumers.clone();
         let data_plane_net_ready = self.data_plane_net_ready.clone();
         self.runtime_tasks.lock().unwrap().spawn(async move {
-            let mut prev_ipv4 = None;
+            let mut prev_addrs: (Option<cidr::Ipv4Inet>, Option<cidr::Ipv6Inet>) = (None, None);
             let mut fragment_gc = tokio::time::interval(Duration::from_secs(1));
             let mut peer_changes = runtime_config.subscribe_peer_runtime_changes();
             loop {
                 // Run housekeeping regardless of which select branch woke us.
                 let cur_ipv4 = Self::runtime_ipv4(&runtime_config);
+                let cur_ipv6 = Self::runtime_ipv6(&runtime_config);
+                let cur_addrs = (cur_ipv4, cur_ipv6);
                 {
                     let mut fragments = udp_fragments.lock().unwrap();
                     fragments.set_local_ip(cur_ipv4.map(|ip| ip.address()));
@@ -427,7 +450,7 @@ where
                         old_net.close(DataPlaneErrorKind::HandleClosed);
                     }
                     let had_net = old_net.is_some();
-                    prev_ipv4 = None;
+                    prev_addrs = (None, None);
                     let cleared = entries.clear();
                     tracing::trace!(
                         had_net,
@@ -446,16 +469,16 @@ where
                     continue;
                 }
 
-                if prev_ipv4 != cur_ipv4 {
-                    let old_ipv4 = prev_ipv4;
-                    prev_ipv4 = cur_ipv4;
+                if prev_addrs != cur_addrs {
+                    let old_addrs = prev_addrs;
+                    prev_addrs = cur_addrs;
 
                     tracing::trace!(
-                        ?old_ipv4,
-                        ?cur_ipv4,
+                        ?old_addrs,
+                        ?cur_addrs,
                         old_entry_count = entries.count(),
                         old_entries_len = entries.len(),
-                        "data plane resetting flows for ipv4 change"
+                        "data plane resetting flows for virtual ip change"
                     );
                     let _ = data_plane_net_ready.send_replace(false);
                     let old_net = net.lock().await.take();
@@ -464,22 +487,24 @@ where
                     }
                     let cleared = entries.clear();
                     tracing::trace!(
-                        ?old_ipv4,
-                        ?cur_ipv4,
+                        ?old_addrs,
+                        ?cur_addrs,
                         removed_entries = cleared.removed,
                         new_entry_count = cleared.count.current,
                         new_entries_len = entries.len(),
                         "data plane reset flows complete"
                     );
 
-                    if let Some(cur_ipv4) = cur_ipv4 {
+                    if cur_ipv4.is_some() || cur_ipv6.is_some() {
                         net.lock().await.replace(SmoltcpPlane::new(
                             cur_ipv4,
+                            cur_ipv6,
                             peer_manager.clone(),
                             packet_recv.clone(),
                         ));
                         tracing::trace!(
                             ?cur_ipv4,
+                            ?cur_ipv6,
                             entry_count = entries.count(),
                             entries_len = entries.len(),
                             "data plane installed smoltcp net"
@@ -579,19 +604,22 @@ where
         dst_addr: SocketAddr,
         options: DataPlaneTcpConnectOptions,
     ) -> DataPlaneResult<DataPlaneTcpRouteInput> {
-        let IpAddr::V4(dst_ip) = dst_addr.ip() else {
-            return Err(DataPlaneError::new(
-                DataPlaneErrorKind::AddressFamilyUnsupported,
-                "the EasyTier data plane currently supports IPv4 destinations only",
-            ));
-        };
         self.runtime_guard.ensure_open()?;
-        let local_virtual_ip = Self::runtime_ipv4(&self.runtime_config).map(|inet| inet.address());
-        let local_virtual_destination = local_virtual_ip == Some(dst_ip);
+        let (local_virtual_ip, unspecified_dst) = match dst_addr.ip() {
+            IpAddr::V4(_) => (
+                Self::runtime_ipv4(&self.runtime_config).map(|inet| IpAddr::V4(inet.address())),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            ),
+            IpAddr::V6(_) => (
+                Self::runtime_ipv6(&self.runtime_config).map(|inet| IpAddr::V6(inet.address())),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            ),
+        };
+        let local_virtual_destination = local_virtual_ip == Some(dst_addr.ip());
         let local_endpoint = local_virtual_destination
             && self.entries.contains_key(&FlowKey {
                 src: dst_addr,
-                dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                dst: unspecified_dst,
                 kind: TCP_LISTEN_ENTRY,
             });
 
@@ -613,7 +641,19 @@ where
             !peers.is_empty()
         };
 
-        let prefer_kcp = options.transport == DataPlaneTransportPreference::PreferKcp;
+        if dst_addr.is_ipv6()
+            && overlay_destination
+            && !local_virtual_destination
+            && local_virtual_ip.is_none()
+        {
+            return Err(DataPlaneError::new(
+                DataPlaneErrorKind::AddressFamilyUnsupported,
+                "no local IPv6 virtual address configured for the EasyTier data plane",
+            ));
+        }
+
+        let prefer_kcp =
+            dst_addr.is_ipv4() && options.transport == DataPlaneTransportPreference::PreferKcp;
         let transport_proxy = self.transport_proxy.as_ref().and_then(Weak::upgrade);
         let kcp_ready = if prefer_kcp && overlay_destination {
             match &transport_proxy {
@@ -645,13 +685,24 @@ where
             false
         };
 
+        let smoltcp_ready = {
+            let guard = self.net.lock().await;
+            guard.as_ref().is_some_and(|plane| {
+                if dst_addr.is_ipv6() {
+                    plane.ipv6_addr.is_some()
+                } else {
+                    plane.ipv4_addr.is_some()
+                }
+            })
+        };
+
         Ok(DataPlaneTcpRouteInput {
             policy: options.policy,
             transport: options.transport,
             local_endpoint,
             local_virtual_destination,
             overlay_destination,
-            smoltcp_ready: self.net.lock().await.is_some(),
+            smoltcp_ready,
             kcp_ready,
             kcp_allowed,
         })
@@ -663,26 +714,61 @@ where
         deadline: DataPlaneDeadline,
         data_plane_ref: DataPlaneLease,
     ) -> DataPlaneResult<DataPlaneTcpStream> {
-        let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
-        let listen_options = TcpListenOptions::port_lease("0.0.0.0:0".parse().unwrap());
-        let reservation = generation
-            .while_open(
-                deadline.run(
-                    self.host.bind_tcp(
-                        listen_options.clone().with_bind(
-                            listen_options
-                                .bind
-                                .with_context(self.socket_context.clone()),
-                        ),
-                    ),
-                ),
+        let (ipv4_addr, ipv6_addr, smoltcp_net, generation) =
+            self.wait_data_plane_net(deadline).await?;
+        let local_ip = match dst_addr {
+            SocketAddr::V4(_) => ipv4_addr.map(|inet| IpAddr::V4(inet.address())),
+            SocketAddr::V6(_) => ipv6_addr.map(|inet| IpAddr::V6(inet.address())),
+        }
+        .ok_or_else(|| {
+            DataPlaneError::new(
+                DataPlaneErrorKind::AddressFamilyUnsupported,
+                "local virtual address family is not configured on the EasyTier data plane",
             )
-            .await?;
+        })?;
+
+        let bind_port_lease = |addr: SocketAddr| {
+            let listen_options = TcpListenOptions::port_lease(addr);
+            listen_options.clone().with_bind(
+                listen_options
+                    .bind
+                    .with_context(self.socket_context.clone()),
+            )
+        };
+        let reservation = if dst_addr.is_ipv6() {
+            match generation
+                .while_open(
+                    deadline.run(self.host.bind_tcp(bind_port_lease(SocketAddr::new(
+                        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                        0,
+                    )))),
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    generation
+                        .while_open(deadline.run(self.host.bind_tcp(bind_port_lease(
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                        ))))
+                        .await?
+                }
+            }
+        } else {
+            generation
+                .while_open(
+                    deadline.run(self.host.bind_tcp(bind_port_lease(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                        0,
+                    )))),
+                )
+                .await?
+        };
         let local_port = reservation
             .local_addr()
             .map_err(DataPlaneError::from)?
             .port();
-        let local_addr = SocketAddr::new(IpAddr::V4(ipv4_addr.address()), local_port);
+        let local_addr = SocketAddr::new(local_ip, local_port);
         let (flow, _) = FlowLease::register(
             self.entries.clone(),
             FlowKey {
@@ -695,7 +781,7 @@ where
             },
         );
         let stream = generation
-            .while_open(deadline.run(smoltcp_net.tcp_connect(dst_addr, local_port)))
+            .while_open(deadline.run(smoltcp_net.tcp_connect_from(local_addr, dst_addr)))
             .await?;
         generation.ensure_open()?;
 
@@ -809,11 +895,13 @@ where
                     .await
             }
             DataPlaneTcpRoute::LocalHost => {
-                self.connect_host_tcp(
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dst_addr.port()),
-                    options,
-                )
-                .await
+                let loopback = if dst_addr.is_ipv6() {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                };
+                self.connect_host_tcp(SocketAddr::new(loopback, dst_addr.port()), options)
+                    .await
             }
             DataPlaneTcpRoute::Kcp => self.connect_kcp_tcp(dst_addr, options).await,
             DataPlaneTcpRoute::Direct => self.connect_host_tcp(dst_addr, options).await,
@@ -846,17 +934,23 @@ where
     async fn wait_data_plane_net(
         &self,
         deadline: DataPlaneDeadline,
-    ) -> DataPlaneResult<(cidr::Ipv4Inet, Arc<Net>, DataPlaneIoGuard)> {
+    ) -> DataPlaneResult<(
+        Option<cidr::Ipv4Inet>,
+        Option<cidr::Ipv6Inet>,
+        Arc<Net>,
+        DataPlaneIoGuard,
+    )> {
         let mut ready = self.data_plane_net_ready.subscribe();
         loop {
-            if let Some(net) = self
-                .net
-                .lock()
-                .await
-                .as_ref()
-                .map(|plane| (plane.ipv4_addr, plane.net.clone(), plane.lease()))
-            {
-                net.2.ensure_open()?;
+            if let Some(net) = self.net.lock().await.as_ref().map(|plane| {
+                (
+                    plane.ipv4_addr,
+                    plane.ipv6_addr,
+                    plane.net.clone(),
+                    plane.lease(),
+                )
+            }) {
+                net.3.ensure_open()?;
                 return Ok(net);
             }
 
@@ -897,8 +991,22 @@ where
         local_port: u16,
         timeout: Duration,
     ) -> DataPlaneResult<DataPlaneTcpListener> {
-        self.data_plane_tcp_bind_with_deadline(local_port, DataPlaneDeadline::from_timeout(timeout))
+        self.data_plane_tcp_bind_ip(false, local_port, timeout)
             .await
+    }
+
+    pub async fn data_plane_tcp_bind_ip(
+        &self,
+        ipv6: bool,
+        local_port: u16,
+        timeout: Duration,
+    ) -> DataPlaneResult<DataPlaneTcpListener> {
+        self.data_plane_tcp_bind_ip_with_deadline(
+            ipv6,
+            local_port,
+            DataPlaneDeadline::from_timeout(timeout),
+        )
+        .await
     }
 
     async fn data_plane_tcp_bind_with_deadline(
@@ -906,29 +1014,100 @@ where
         local_port: u16,
         deadline: DataPlaneDeadline,
     ) -> DataPlaneResult<DataPlaneTcpListener> {
+        self.data_plane_tcp_bind_ip_with_deadline(false, local_port, deadline)
+            .await
+    }
+
+    async fn data_plane_tcp_bind_ip_with_deadline(
+        &self,
+        ipv6: bool,
+        local_port: u16,
+        deadline: DataPlaneDeadline,
+    ) -> DataPlaneResult<DataPlaneTcpListener> {
         let data_plane_ref = self.acquire_data_plane_ref()?;
-        let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
-        let bind_addr = SocketAddr::new(IpAddr::V4(ipv4_addr.address()), local_port);
-        let listener = generation
-            .while_open(deadline.run(smoltcp_net.tcp_bind(bind_addr)))
-            .await?;
-        generation.ensure_open()?;
-        let local_addr = listener.local_addr().map_err(DataPlaneError::from)?;
-        let listen_route = FlowLease::try_register(
-            self.entries.clone(),
-            FlowKey {
-                src: local_addr,
-                dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                kind: TCP_LISTEN_ENTRY,
-            },
-            FlowData::DataPlaneRoute,
-        )
-        .ok_or_else(|| {
-            DataPlaneError::new(
-                DataPlaneErrorKind::AddressInUse,
-                "data-plane TCP listener already exists",
+        let (ipv4_addr, ipv6_addr, smoltcp_net, generation) =
+            self.wait_data_plane_net(deadline).await?;
+        let (local_ip, unspecified_dst) = if ipv6 {
+            let v6 = ipv6_addr.ok_or_else(|| {
+                DataPlaneError::new(
+                    DataPlaneErrorKind::AddressFamilyUnsupported,
+                    "no local IPv6 virtual address configured for data-plane TCP bind",
+                )
+            })?;
+            (
+                IpAddr::V6(v6.address()),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
             )
-        })?;
+        } else {
+            let v4 = ipv4_addr.ok_or_else(|| {
+                DataPlaneError::new(
+                    DataPlaneErrorKind::AddressFamilyUnsupported,
+                    "no local IPv4 virtual address configured for data-plane TCP bind",
+                )
+            })?;
+            (
+                IpAddr::V4(v4.address()),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            )
+        };
+        let try_register = |port| {
+            let local_addr = SocketAddr::new(local_ip, port);
+            FlowLease::try_register(
+                self.entries.clone(),
+                FlowKey {
+                    src: local_addr,
+                    dst: unspecified_dst,
+                    kind: TCP_LISTEN_ENTRY,
+                },
+                FlowData::DataPlaneRoute,
+            )
+            .map(|flow| (local_addr, flow))
+        };
+        let (listener, local_addr, listen_route) = if local_port != 0 {
+            generation.ensure_open()?;
+            deadline.remaining()?;
+            let (bind_addr, listen_route) = try_register(local_port).ok_or_else(|| {
+                DataPlaneError::new(
+                    DataPlaneErrorKind::AddressInUse,
+                    "data-plane TCP listener already exists",
+                )
+            })?;
+            let listener = generation
+                .while_open(deadline.run(smoltcp_net.tcp_bind(bind_addr)))
+                .await?;
+            let local_addr = listener.local_addr().map_err(DataPlaneError::from)?;
+            (listener, local_addr, listen_route)
+        } else {
+            let mut bound = None;
+            for port in smoltcp_net.ephemeral_ports() {
+                generation.ensure_open()?;
+                deadline.remaining()?;
+                let Some((bind_addr, listen_route)) = try_register(port) else {
+                    continue;
+                };
+                match generation
+                    .while_open(deadline.run(smoltcp_net.tcp_bind(bind_addr)))
+                    .await
+                {
+                    Ok(listener) => {
+                        let local_addr = listener.local_addr().map_err(DataPlaneError::from)?;
+                        bound = Some((listener, local_addr, listen_route));
+                        break;
+                    }
+                    Err(err) if err.kind() == DataPlaneErrorKind::AddressInUse => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            bound.ok_or_else(|| {
+                DataPlaneError::new(
+                    DataPlaneErrorKind::ResourceLimit,
+                    "no free data-plane TCP ports",
+                )
+            })?
+        };
+        // Re-check after FlowLease registration so a concurrent net reset
+        // cannot leave a stale listener route behind `entries.clear()`.
+        generation.ensure_open()?;
 
         Ok(DataPlaneTcpListener {
             listener,
@@ -955,7 +1134,14 @@ where
         deadline: DataPlaneDeadline,
     ) -> DataPlaneResult<DataPlaneUdpSocket> {
         let data_plane_ref = self.acquire_data_plane_ref()?;
-        let (ipv4_addr, smoltcp_net, generation) = self.wait_data_plane_net(deadline).await?;
+        let (ipv4_addr, _ipv6_addr, smoltcp_net, generation) =
+            self.wait_data_plane_net(deadline).await?;
+        let ipv4_addr = ipv4_addr.ok_or_else(|| {
+            DataPlaneError::new(
+                DataPlaneErrorKind::AddressFamilyUnsupported,
+                "no local IPv4 virtual address configured for data-plane UDP bind",
+            )
+        })?;
 
         // The bound endpoint is also the port lease. Reserve it before creating
         // the smoltcp socket, which does not check other sockets for duplicates.
@@ -1008,5 +1194,19 @@ where
             _data_plane_lease: data_plane_ref,
             generation,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl<H> crate::instance::DataPlaneTcpConnector for DataPlaneRuntime<H>
+where
+    H: VirtualTcpSocketFactory + VirtualTcpListenerFactory + VirtualUdpSocketFactory + 'static,
+{
+    async fn connect_tcp(
+        &self,
+        dst_addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<DataPlaneTcpStream, DataPlaneError> {
+        self.data_plane_tcp_connect(dst_addr, timeout).await
     }
 }

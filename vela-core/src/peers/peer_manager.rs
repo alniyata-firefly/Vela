@@ -460,9 +460,14 @@ async fn resolve_peer_path_mtu(
     }
     let local_best = context.local_effective_mtu();
     let peer_reported = peers.get_peer_reported_effective_mtu(peer_id).await;
+    let direct_conn_pmtu = peers.get_peer_active_conn_effective_pmtu(peer_id);
+    let combined_remote = match (peer_reported, direct_conn_pmtu) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     Some(crate::packet::mtu::effective_path_mtu(
         local_best,
-        peer_reported,
+        combined_remote,
     ))
 }
 
@@ -827,6 +832,7 @@ pub struct PeerManagerCore {
     is_secure_mode_enabled: bool,
     route: ArcRoute,
     traffic_metrics: Arc<TrafficMetricRecorder>,
+    e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
     network_name: String,
     counters: PeerManagerTrafficCounters,
 }
@@ -1149,6 +1155,12 @@ impl PeerManagerCore {
             recent_traffic.clone(),
         );
         let route = route_algo_inst.route_arc();
+        let e2e_fec = Arc::new(super::e2e_fec::E2eFecManager::new(
+            my_peer_id,
+            &context.flags(),
+            Some(stats_manager.as_ref()),
+            network_name.clone(),
+        ));
         let outbound_packet_router = PeerOutboundPacketRouter::new(
             my_peer_id,
             context.clone(),
@@ -1163,6 +1175,7 @@ impl PeerManagerCore {
             exit_nodes.clone(),
             recent_traffic.clone(),
             traffic_metrics.clone(),
+            e2e_fec.clone(),
             acl_filter.clone(),
             is_secure_mode_enabled,
             self_tx_counters.self_tx_packets.clone(),
@@ -1199,9 +1212,15 @@ impl PeerManagerCore {
             is_secure_mode_enabled,
             route,
             traffic_metrics,
+            e2e_fec,
             network_name,
             counters: self_tx_counters,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn e2e_fec(&self) -> &Arc<super::e2e_fec::E2eFecManager> {
+        &self.e2e_fec
     }
 
     pub fn my_peer_id(&self) -> PeerId {
@@ -1343,6 +1362,28 @@ impl PeerManagerCore {
 
     pub async fn public_ipv6_addr(&self) -> Option<cidr::Ipv6Inet> {
         self.get_route().get_my_public_ipv6_addr().await
+    }
+
+    pub fn set_local_native_proxy_exit_ad(
+        &self,
+        ad: Option<vela_proto::peer_rpc::NativeProxyExitAd>,
+    ) {
+        self.context.set_local_native_proxy_exit_ad(ad);
+    }
+
+    pub fn set_local_withdrawn_native_exits(
+        &self,
+        withdrawals: Vec<vela_proto::peer_rpc::NativeProxyExitWithdrawal>,
+    ) {
+        self.context.set_local_withdrawn_native_exits(withdrawals);
+    }
+
+    pub async fn remote_native_proxy_exit_snapshot(&self) -> super::route::NativeExitRouteSnapshot {
+        self.get_route().remote_native_proxy_exit_snapshot().await
+    }
+
+    pub fn subscribe_remote_native_proxy_exits(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.get_route().subscribe_remote_native_proxy_exits()
     }
 
     pub async fn dump_route(&self) -> String {
@@ -1942,6 +1983,7 @@ impl PeerManagerCore {
             self.route.clone(),
             is_credential_node,
             self.traffic_metrics.clone(),
+            self.e2e_fec.clone(),
             self.context.stats_manager(),
             self.network_name.clone(),
             self.counters.self_tx_packets.clone(),
@@ -1983,6 +2025,9 @@ impl PeerManagerCore {
             self.peer_session_store.clone(),
             self.context.clone(),
             self.traffic_metrics.clone(),
+            self.e2e_fec.clone(),
+            self.encryptor.clone(),
+            self.is_secure_mode_enabled,
         )
         .spawn_into(&self.tasks)
         .await;
@@ -2397,9 +2442,13 @@ pub(crate) struct PeerMaintenanceTasks {
     peer_session_store: Arc<PeerSessionStore>,
     context: ArcPeerContext,
     traffic_metrics: Arc<TrafficMetricRecorder>,
+    e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
+    encryptor: Arc<dyn Encryptor>,
+    is_secure_mode_enabled: bool,
 }
 
 impl PeerMaintenanceTasks {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         peer_map: Arc<PeerMap>,
         relay_peer_map: Arc<RelayPeerMap>,
@@ -2408,6 +2457,9 @@ impl PeerMaintenanceTasks {
         peer_session_store: Arc<PeerSessionStore>,
         context: ArcPeerContext,
         traffic_metrics: Arc<TrafficMetricRecorder>,
+        e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
+        encryptor: Arc<dyn Encryptor>,
+        is_secure_mode_enabled: bool,
     ) -> Self {
         Self {
             peer_map,
@@ -2417,6 +2469,9 @@ impl PeerMaintenanceTasks {
             peer_session_store,
             context,
             traffic_metrics,
+            e2e_fec,
+            encryptor,
+            is_secure_mode_enabled,
         }
     }
 
@@ -2427,6 +2482,7 @@ impl PeerMaintenanceTasks {
         self.spawn_peer_session_gc_routine(tasks).await;
         self.spawn_credential_gc_routine(tasks).await;
         self.spawn_traffic_metrics_gc_routine(tasks).await;
+        self.spawn_e2e_fec_flush_routine(tasks).await;
     }
 
     async fn spawn_clean_peer_without_conn_routine(&self, tasks: &Mutex<JoinSet<()>>) {
@@ -2506,11 +2562,13 @@ impl PeerMaintenanceTasks {
         };
         let context = self.context.clone();
         let traffic_metrics = self.traffic_metrics.clone();
+        let e2e_fec = self.e2e_fec.clone();
         tasks.lock().await.spawn(async move {
             loop {
                 match event_receiver.recv().await {
                     Ok(super::context::PeerContextEvent::PeerRemoved(peer_id)) => {
                         traffic_metrics.remove_peer(peer_id);
+                        e2e_fec.remove_peer(peer_id);
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -2529,13 +2587,63 @@ impl PeerMaintenanceTasks {
             }
         });
     }
+
+    async fn spawn_e2e_fec_flush_routine(&self, tasks: &Mutex<JoinSet<()>>) {
+        let e2e_fec = self.e2e_fec.clone();
+        let peers = self.peer_map.clone();
+        let foreign_network_client = self.foreign_network_client.clone();
+        let relay_peer_map = self.relay_peer_map.clone();
+        let traffic_metrics = self.traffic_metrics.clone();
+        let encryptor = self.encryptor.clone();
+        let is_secure_mode_enabled = self.is_secure_mode_enabled;
+        tasks.lock().await.spawn(async move {
+            loop {
+                let (repairs, next_deadline) =
+                    e2e_fec.take_due_repairs(crate::foundation::time::Instant::now());
+                for (dst_peer_id, repair_pkt) in repairs {
+                    let _ = encrypt_and_send_msg_internal(
+                        peers.as_ref(),
+                        &foreign_network_client,
+                        &relay_peer_map,
+                        Some(&traffic_metrics),
+                        &encryptor,
+                        is_secure_mode_enabled,
+                        repair_pkt,
+                        dst_peer_id,
+                        false,
+                    )
+                    .await;
+                }
+                match next_deadline {
+                    Some(deadline) => {
+                        let now = crate::foundation::time::Instant::now();
+                        let wait = deadline
+                            .saturating_duration_since(now)
+                            .min(std::time::Duration::from_secs(30));
+                        if wait.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::select! {
+                                _ = crate::foundation::time::sleep(wait) => {}
+                                _ = e2e_fec.wake_notifier().notified() => {}
+                            }
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = crate::foundation::time::sleep(std::time::Duration::from_secs(30)) => {}
+                            _ = e2e_fec.wake_notifier().notified() => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
-pub(crate) async fn try_compress_and_encrypt(
+pub(crate) async fn compress_outbound_packet(
     compress_algo: CompressorAlgo,
-    encryptor: &Arc<dyn Encryptor + 'static>,
     msg: &mut ZCPacket,
-    secure_mode_enabled: bool,
     header_comp_peer: Option<PeerId>,
 ) -> Result<(), Error> {
     let compressor = DefaultCompressor {};
@@ -2543,10 +2651,104 @@ pub(crate) async fn try_compress_and_encrypt(
         .compress_for_peer(msg, compress_algo, header_comp_peer)
         .await
         .with_context(|| "compress failed")?;
-    if !secure_mode_enabled {
-        encryptor.encrypt(msg).with_context(|| "encrypt failed")?;
-    }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_with_e2e_fec(
+    e2e_fec: &super::e2e_fec::E2eFecManager,
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    relay_peer_map: &Arc<RelayPeerMap>,
+    direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    encryptor: &Arc<dyn Encryptor + 'static>,
+    is_secure_mode_enabled: bool,
+    msg: ZCPacket,
+    dst_peer_id: PeerId,
+    p2p_only: bool,
+) -> Result<(), Error> {
+    if e2e_fec.can_encode(&msg) && peers.peer_supports_e2e_fec(dst_peer_id).await {
+        let is_latency_first = msg
+            .peer_manager_header()
+            .is_some_and(|hdr| hdr.is_latency_first());
+        let policy = get_next_hop_policy(is_latency_first);
+        let udp_path =
+            is_next_hop_udp_path(peers, foreign_network_client, dst_peer_id, policy).await;
+        #[cfg(test)]
+        let udp_path = udp_path || e2e_fec.allows_non_udp_for_test();
+        if udp_path
+            && let Some(frames) =
+                e2e_fec.encode_tx(dst_peer_id, &msg, crate::foundation::time::Instant::now())
+        {
+            let mut iter = frames.into_iter();
+            if let Some(source_pkt) = iter.next() {
+                encrypt_and_send_msg_internal(
+                    peers,
+                    foreign_network_client,
+                    relay_peer_map,
+                    direct_tx_metrics,
+                    encryptor,
+                    is_secure_mode_enabled,
+                    source_pkt,
+                    dst_peer_id,
+                    p2p_only,
+                )
+                .await?;
+            }
+            for repair_pkt in iter {
+                if let Err(err) = encrypt_and_send_msg_internal(
+                    peers,
+                    foreign_network_client,
+                    relay_peer_map,
+                    direct_tx_metrics,
+                    encryptor,
+                    is_secure_mode_enabled,
+                    repair_pkt,
+                    dst_peer_id,
+                    p2p_only,
+                )
+                .await
+                {
+                    // 队列拥塞时主动丢弃修复帧，不得阻塞或令源包发送报错。
+                    if !matches!(err, Error::Tunnel(TunnelError::BufferFull)) {
+                        tracing::debug!(?err, ?dst_peer_id, "e2e fec repair send failed");
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    encrypt_and_send_msg_internal(
+        peers,
+        foreign_network_client,
+        relay_peer_map,
+        direct_tx_metrics,
+        encryptor,
+        is_secure_mode_enabled,
+        msg,
+        dst_peer_id,
+        p2p_only,
+    )
+    .await
+}
+
+async fn is_next_hop_udp_path(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    dst_peer_id: PeerId,
+    policy: NextHopPolicy,
+) -> bool {
+    let next_hop = match peers.get_gateway_peer_id(dst_peer_id, policy).await {
+        Some(gw) => gw,
+        None => dst_peer_id,
+    };
+    if peers.has_peer(next_hop) {
+        return peers.is_peer_default_conn_udp(next_hop);
+    }
+    foreign_network_client
+        .get_peer_map()
+        .is_peer_default_conn_udp(next_hop)
 }
 
 struct PeerOutboundPacketRouterCounters {
@@ -2571,6 +2773,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     recent_traffic: RecentTrafficTracker,
     traffic_metrics: Arc<TrafficMetricRecorder>,
+    e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
     acl_filter: Arc<AclFilter>,
     is_secure_mode_enabled: bool,
     counters: PeerOutboundPacketRouterCounters,
@@ -2592,6 +2795,7 @@ impl PeerOutboundPacketRouter {
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
         recent_traffic: RecentTrafficTracker,
         traffic_metrics: Arc<TrafficMetricRecorder>,
+        e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
         acl_filter: Arc<AclFilter>,
         is_secure_mode_enabled: bool,
         self_tx_packets: CounterHandle,
@@ -2615,6 +2819,7 @@ impl PeerOutboundPacketRouter {
             exit_nodes,
             recent_traffic,
             traffic_metrics,
+            e2e_fec,
             acl_filter,
             is_secure_mode_enabled,
             counters: PeerOutboundPacketRouterCounters {
@@ -2759,25 +2964,21 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled,
-            None,
-        )
-        .await?;
+        compress_outbound_packet(self.data_compress_algo, &mut msg, None).await?;
 
         self.counters
             .compress_tx_bytes_after
             .add(msg.buf_len() as u64);
 
         let msg_len = msg.buf_len() as u64;
-        let result = send_msg_internal(
+        let result = send_with_e2e_fec(
+            self.e2e_fec.as_ref(),
             self.peers.as_ref(),
             &self.foreign_network_client,
             &self.relay_peer_map,
             Some(&self.traffic_metrics),
+            &self.encryptor,
+            self.is_secure_mode_enabled,
             msg,
             dst_peer_id,
             packet_policy.p2p_only,
@@ -2806,13 +3007,8 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv6()
-            .map(|x| x.network_length())
-            .unwrap_or(64);
-        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
-        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
+        // RFC 4291：IPv6 没有子网广播，仅组播地址需要全员扩散。
+        ipv6_addr.is_multicast()
     }
 
     fn select_ipv4_broadcast_peers<'a>(
@@ -2948,43 +3144,59 @@ impl PeerOutboundPacketRouter {
             if dst_peer_id != self.my_peer_id
                 && self.data_compress_algo == CompressorAlgo::None
                 && self.peers.peer_supports_tunnel_gso(dst_peer_id)
-            {
-                msg.fill_peer_manager_hdr(self.my_peer_id, dst_peer_id, PacketType::DataVnet as u8);
-                if self.acl_filter.is_enabled()
-                    && !self.acl_filter.process_packet_with_acl(
-                        &msg,
-                        false,
-                        None,
-                        |_| false,
-                        self.route.as_ref(),
-                    )
-                {
-                    return Ok(());
-                }
-                msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
-                let skip_inner_encryption = self.is_secure_mode_enabled
-                    || self.peers.peer_supports_cleartext_on_tls(dst_peer_id);
-                if !skip_inner_encryption {
-                    self.encryptor
-                        .encrypt(&mut msg)
-                        .with_context(|| "encrypt failed")?;
-                }
-                msg.mut_peer_manager_header()
-                    .unwrap()
-                    .set_latency_first(packet_policy.latency_first)
-                    .set_exit_node(is_exit_node);
-                self.counters.self_tx_bytes.add(msg.buf_len() as u64);
-                self.counters.self_tx_packets.inc();
-                return send_msg_internal(
+                && !has_latency_first_relay_gateway(
                     self.peers.as_ref(),
                     &self.foreign_network_client,
-                    &self.relay_peer_map,
-                    Some(&self.traffic_metrics),
-                    msg,
                     dst_peer_id,
-                    packet_policy.p2p_only,
+                    packet_policy.latency_first,
                 )
-                .await;
+                .await
+                && let Some(direct_peer) = self.peers.get_peer_by_id(dst_peer_id)
+            {
+                msg.fill_peer_manager_hdr(self.my_peer_id, dst_peer_id, PacketType::DataVnet as u8);
+                msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+                if let Some(conn) = direct_peer
+                    .pick_direct_conn_for_msg(&msg)
+                    .filter(|c| c.supports_tunnel_gso())
+                {
+                    if self.acl_filter.is_enabled()
+                        && !self.acl_filter.process_packet_with_acl(
+                            &msg,
+                            false,
+                            None,
+                            |_| false,
+                            self.route.as_ref(),
+                        )
+                    {
+                        return Ok(());
+                    }
+                    let skip_inner_encryption = self.is_secure_mode_enabled
+                        || (direct_peer.supports_cleartext_on_tls()
+                            && conn.supports_cleartext_on_tls());
+                    if !skip_inner_encryption {
+                        self.encryptor
+                            .encrypt(&mut msg)
+                            .with_context(|| "encrypt failed")?;
+                    }
+                    msg.mut_peer_manager_header()
+                        .unwrap()
+                        .set_latency_first(packet_policy.latency_first)
+                        .set_exit_node(is_exit_node);
+                    let msg_len = msg.batch_buf_len() as u64;
+                    let packet_count = msg.batch_len() as u64;
+                    self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+                    self.counters.self_tx_packets.inc();
+                    direct_peer.send_msg_on_conn(&conn, msg).await?;
+                    self.traffic_metrics
+                        .record_tx_batch(
+                            dst_peer_id,
+                            PacketType::DataVnet as u8,
+                            msg_len,
+                            packet_count,
+                        )
+                        .await;
+                    return Ok(());
+                }
             }
             let mut segments = std::collections::VecDeque::new();
             crate::packet::vnet::split_vnet_packet(msg.payload(), &mut segments);
@@ -3020,25 +3232,21 @@ impl PeerOutboundPacketRouter {
             .peers
             .peer_supports_header_comp(peer_id)
             .then_some(peer_id);
-        try_compress_and_encrypt(
-            self.data_compress_algo,
-            &self.encryptor,
-            &mut msg,
-            self.is_secure_mode_enabled || self.peers.peer_supports_cleartext_on_tls(peer_id),
-            header_comp_peer,
-        )
-        .await?;
+        compress_outbound_packet(self.data_compress_algo, &mut msg, header_comp_peer).await?;
         let hdr = msg.mut_peer_manager_header().unwrap();
         hdr.set_latency_first(packet_policy.latency_first)
             .set_exit_node(is_exit_node);
         hdr.to_peer_id.set(peer_id);
         self.counters.self_tx_bytes.add(msg.buf_len() as u64);
         self.counters.self_tx_packets.inc();
-        send_msg_internal(
+        send_with_e2e_fec(
+            self.e2e_fec.as_ref(),
             self.peers.as_ref(),
             &self.foreign_network_client,
             &self.relay_peer_map,
             Some(&self.traffic_metrics),
+            &self.encryptor,
+            self.is_secure_mode_enabled,
             msg,
             peer_id,
             packet_policy.p2p_only,
@@ -3071,55 +3279,77 @@ impl PeerOutboundPacketRouter {
                 && self.peers.peer_supports_tunnel_gso(dst_peer_id)
             {
                 let packet_policy = self.context.packet_policy();
-                self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
-                self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
-
-                msg.fill_peer_manager_hdr(self.my_peer_id, dst_peer_id, PacketType::DataVnet as u8);
-                if self.acl_filter.is_enabled()
-                    && !self.acl_filter.process_packet_with_acl(
-                        &msg,
-                        false,
-                        None,
-                        |_| false,
-                        self.route.as_ref(),
-                    )
-                {
-                    return Ok(());
-                }
-                msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
-
-                self.counters
-                    .compress_tx_bytes_before
-                    .add(msg.buf_len() as u64);
-                let skip_inner_encryption = self.is_secure_mode_enabled
-                    || self.peers.peer_supports_cleartext_on_tls(dst_peer_id);
-                if !skip_inner_encryption {
-                    self.encryptor
-                        .encrypt(&mut msg)
-                        .with_context(|| "encrypt failed")?;
-                }
-                self.counters
-                    .compress_tx_bytes_after
-                    .add(msg.buf_len() as u64);
-
-                msg.mut_peer_manager_header()
-                    .unwrap()
-                    .set_latency_first(packet_policy.latency_first)
-                    .set_exit_node(is_exit_node);
-
-                self.counters.self_tx_bytes.add(msg.buf_len() as u64);
-                self.counters.self_tx_packets.inc();
-
-                return send_msg_internal(
+                if !has_latency_first_relay_gateway(
                     self.peers.as_ref(),
                     &self.foreign_network_client,
-                    &self.relay_peer_map,
-                    Some(&self.traffic_metrics),
-                    msg,
                     dst_peer_id,
-                    packet_policy.p2p_only,
+                    packet_policy.latency_first,
                 )
-                .await;
+                .await
+                    && let Some(direct_peer) = self.peers.get_peer_by_id(dst_peer_id)
+                {
+                    msg.fill_peer_manager_hdr(
+                        self.my_peer_id,
+                        dst_peer_id,
+                        PacketType::DataVnet as u8,
+                    );
+                    msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+                    if let Some(conn) = direct_peer
+                        .pick_direct_conn_for_msg(&msg)
+                        .filter(|c| c.supports_tunnel_gso())
+                    {
+                        self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
+                        self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+                        if self.acl_filter.is_enabled()
+                            && !self.acl_filter.process_packet_with_acl(
+                                &msg,
+                                false,
+                                None,
+                                |_| false,
+                                self.route.as_ref(),
+                            )
+                        {
+                            return Ok(());
+                        }
+
+                        self.counters
+                            .compress_tx_bytes_before
+                            .add(msg.buf_len() as u64);
+                        let skip_inner_encryption = self.is_secure_mode_enabled
+                            || (direct_peer.supports_cleartext_on_tls()
+                                && conn.supports_cleartext_on_tls());
+                        if !skip_inner_encryption {
+                            self.encryptor
+                                .encrypt(&mut msg)
+                                .with_context(|| "encrypt failed")?;
+                        }
+                        self.counters
+                            .compress_tx_bytes_after
+                            .add(msg.buf_len() as u64);
+
+                        msg.mut_peer_manager_header()
+                            .unwrap()
+                            .set_latency_first(packet_policy.latency_first)
+                            .set_exit_node(is_exit_node);
+
+                        let msg_len = msg.batch_buf_len() as u64;
+                        let packet_count = msg.batch_len() as u64;
+                        self.counters.self_tx_bytes.add(msg.buf_len() as u64);
+                        self.counters.self_tx_packets.inc();
+
+                        direct_peer.send_msg_on_conn(&conn, msg).await?;
+                        self.traffic_metrics
+                            .record_tx_batch(
+                                dst_peer_id,
+                                PacketType::DataVnet as u8,
+                                msg_len,
+                                packet_count,
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                }
             }
 
             // Transparent fallback for non-GSO/UDP/old/ACL/compressed peers: segment into MTU Data packets.
@@ -3245,15 +3475,8 @@ impl PeerOutboundPacketRouter {
                     .peer_supports_header_comp(peer_id)
                     .then_some(peer_id);
 
-                try_compress_and_encrypt(
-                    self.data_compress_algo,
-                    &self.encryptor,
-                    &mut msg,
-                    self.is_secure_mode_enabled
-                        || self.peers.peer_supports_cleartext_on_tls(peer_id),
-                    header_comp_peer,
-                )
-                .await?;
+                compress_outbound_packet(self.data_compress_algo, &mut msg, header_comp_peer)
+                    .await?;
 
                 self.counters
                     .compress_tx_bytes_after
@@ -3280,11 +3503,14 @@ impl PeerOutboundPacketRouter {
                 self.counters.self_tx_bytes.add(msg.buf_len() as u64);
                 self.counters.self_tx_packets.inc();
 
-                send_msg_internal(
+                send_with_e2e_fec(
+                    self.e2e_fec.as_ref(),
                     self.peers.as_ref(),
                     &self.foreign_network_client,
                     &self.relay_peer_map,
                     Some(&self.traffic_metrics),
+                    &self.encryptor,
+                    self.is_secure_mode_enabled,
                     msg,
                     peer_id,
                     packet_policy.p2p_only,
@@ -3336,14 +3562,8 @@ impl PeerOutboundPacketRouter {
                     && self.peers.peer_supports_header_comp(dst_peers[0]))
                 .then_some(dst_peers[0]);
 
-                try_compress_and_encrypt(
-                    self.data_compress_algo,
-                    &self.encryptor,
-                    &mut msg,
-                    self.is_secure_mode_enabled,
-                    header_comp_peer,
-                )
-                .await?;
+                compress_outbound_packet(self.data_compress_algo, &mut msg, header_comp_peer)
+                    .await?;
 
                 self.counters
                     .compress_tx_bytes_after
@@ -3389,11 +3609,14 @@ impl PeerOutboundPacketRouter {
                     self.counters.self_tx_bytes.add(msg.buf_len() as u64);
                     self.counters.self_tx_packets.inc();
 
-                    if let Err(e) = send_msg_internal(
+                    if let Err(e) = send_with_e2e_fec(
+                        self.e2e_fec.as_ref(),
                         self.peers.as_ref(),
                         &self.foreign_network_client,
                         &self.relay_peer_map,
                         Some(&self.traffic_metrics),
+                        &self.encryptor,
+                        self.is_secure_mode_enabled,
                         msg,
                         *peer_id,
                         packet_policy.p2p_only,
@@ -3484,6 +3707,7 @@ pub(crate) struct PeerPacketRouter {
     route: ArcRoute,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
+    e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
     stats_mgr: Arc<StatsManager>,
     counters: PeerPacketRouterCounters,
 }
@@ -3506,6 +3730,7 @@ impl PeerPacketRouter {
         route: ArcRoute,
         is_credential_node: bool,
         traffic_metrics: Arc<TrafficMetricRecorder>,
+        e2e_fec: Arc<super::e2e_fec::E2eFecManager>,
         stats_mgr: Arc<StatsManager>,
         network_name: String,
         self_tx_packets: CounterHandle,
@@ -3530,6 +3755,7 @@ impl PeerPacketRouter {
             route,
             is_credential_node,
             traffic_metrics,
+            e2e_fec,
             stats_mgr: stats_mgr.clone(),
             counters: PeerPacketRouterCounters {
                 self_tx_packets,
@@ -3660,18 +3886,11 @@ impl PeerPacketRouter {
             if from_peer_id == self.my_peer_id {
                 self.counters.compress_tx_bytes_before.add(buf_len as u64);
 
-                if packet_type == PacketType::Data as u8
+                let should_process_data = packet_type == PacketType::Data as u8
                     || packet_type == PacketType::KcpSrc as u8
-                    || packet_type == PacketType::KcpDst as u8
-                {
-                    let _ = try_compress_and_encrypt(
-                        self.compress_algo,
-                        &self.encryptor,
-                        &mut ret,
-                        self.secure_mode_enabled,
-                        None,
-                    )
-                    .await;
+                    || packet_type == PacketType::KcpDst as u8;
+                if should_process_data {
+                    let _ = compress_outbound_packet(self.compress_algo, &mut ret, None).await;
                 }
 
                 self.counters
@@ -3679,6 +3898,26 @@ impl PeerPacketRouter {
                     .add(ret.batch_buf_len() as u64);
                 self.counters.self_tx_bytes.add(ret.batch_buf_len() as u64);
                 self.counters.self_tx_packets.add(ret.batch_len() as u64);
+
+                if should_process_data {
+                    let ret = send_with_e2e_fec(
+                        self.e2e_fec.as_ref(),
+                        self.peers.as_ref(),
+                        &self.foreign_client,
+                        &self.relay_peer_map,
+                        Some(&self.traffic_metrics),
+                        &self.encryptor,
+                        self.secure_mode_enabled,
+                        ret,
+                        to_peer_id,
+                        false,
+                    )
+                    .await;
+                    if ret.is_err() {
+                        tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
+                    }
+                    return;
+                }
             } else {
                 match traffic_kind(packet_type) {
                     TrafficKind::Data => {
@@ -3717,12 +3956,12 @@ impl PeerPacketRouter {
             }
         } else {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, ingress).await;
             }
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn handle_local_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
         let buf_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
@@ -3734,10 +3973,48 @@ impl PeerPacketRouter {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;
         }
+        let is_relayed_ingress = matches!(
+            ingress,
+            PeerPacketIngress::Peer { peer_id, .. } if peer_id != from_peer_id
+        );
+        if self.secure_mode_enabled
+            && is_relayed_ingress
+            && !is_encrypted
+            && super::e2e_fec::is_e2e_fec_packet_type(packet_type)
+        {
+            tracing::warn!(
+                ?from_peer_id,
+                packet_type,
+                "dropping unencrypted relayed E2E FEC packet in secure mode"
+            );
+            return;
+        }
         if !self.secure_mode_enabled {
-            let skip_decrypt =
-                !is_encrypted && self.peers.peer_supports_cleartext_on_tls(from_peer_id);
+            let skip_decrypt = !is_encrypted
+                && !is_relayed_ingress
+                && matches!(
+                    ingress,
+                    PeerPacketIngress::Peer {
+                        peer_id, conn_id, ..
+                    } if peer_id == from_peer_id
+                        && self.peers.peer_conn_supports_cleartext_on_tls(peer_id, conn_id)
+                );
             if !skip_decrypt {
+                if !is_encrypted
+                    && self.context.flags().enable_encryption
+                    && matches!(ingress, PeerPacketIngress::Peer { .. })
+                    && (packet_type == PacketType::Data as u8
+                        || packet_type == PacketType::DataVnet as u8
+                        || super::e2e_fec::is_e2e_fec_packet_type(packet_type))
+                {
+                    tracing::warn!(
+                        ?from_peer_id,
+                        packet_type,
+                        is_relayed_ingress,
+                        "dropping unencrypted peer data/FEC packet when encryption is enabled"
+                    );
+                    return;
+                }
                 if let Err(e) = self.encryptor.decrypt(&mut ret) {
                     tracing::error!(?e, "decrypt failed");
                     return;
@@ -3762,6 +4039,36 @@ impl PeerPacketRouter {
         self.traffic_metrics
             .record_rx(from_peer_id, packet_type, buf_len as u64)
             .await;
+
+        if super::e2e_fec::is_e2e_fec_packet_type(packet_type) {
+            let outcome =
+                self.e2e_fec
+                    .on_rx(from_peer_id, ret, crate::foundation::time::Instant::now());
+            if let Some(fb) = outcome.feedback {
+                let _ = encrypt_and_send_msg_internal(
+                    self.peers.as_ref(),
+                    &self.foreign_client,
+                    &self.relay_peer_map,
+                    Some(&self.traffic_metrics),
+                    &self.encryptor,
+                    self.secure_mode_enabled,
+                    fb,
+                    from_peer_id,
+                    false,
+                )
+                .await;
+            }
+            for restored in outcome.delivered {
+                self.deliver_decrypted_local_packet(restored).await;
+            }
+            return;
+        }
+
+        self.deliver_decrypted_local_packet(ret).await;
+    }
+
+    async fn deliver_decrypted_local_packet(&self, mut ret: ZCPacket) {
+        let buf_len = ret.buf_len();
         self.counters.compress_rx_bytes_before.add(buf_len as u64);
 
         let compressor = DefaultCompressor {};
@@ -3861,7 +4168,9 @@ pub(crate) async fn try_handle_foreign_network_packet(
     stats_manager: &StatsManager,
     drop_relay_data: bool,
 ) -> Result<(), ZCPacket> {
-    let pm_header = packet.peer_manager_header().unwrap();
+    let Some(pm_header) = packet.peer_manager_header() else {
+        return Err(packet);
+    };
     if pm_header.packet_type != PacketType::ForeignNetworkPacket as u8 {
         return Err(packet);
     }
@@ -3879,9 +4188,19 @@ pub(crate) async fn try_handle_foreign_network_packet(
         return Ok(());
     }
 
-    let foreign_hdr = packet.foreign_network_hdr().unwrap();
-    let foreign_network_name = foreign_hdr.get_network_name(packet.payload());
-    let foreign_peer_id = foreign_hdr.get_dst_peer_id();
+    let Some((foreign_network_name, foreign_peer_id)) =
+        packet.foreign_network_hdr().and_then(|foreign_hdr| {
+            let name = foreign_hdr.try_get_network_name(packet.payload())?;
+            Some((name.to_owned(), foreign_hdr.get_dst_peer_id()))
+        })
+    else {
+        tracing::debug!(
+            ?from_peer_id,
+            ?to_peer_id,
+            "drop malformed foreign network packet"
+        );
+        return Ok(());
+    };
 
     let foreign_network_my_peer_id =
         foreign_network_manager.get_network_peer_id(&foreign_network_name);
@@ -3906,12 +4225,16 @@ pub(crate) async fn try_handle_foreign_network_packet(
             MetricName::TrafficBytesForeignForwardRx,
             MetricName::TrafficPacketsForeignForwardRx,
         );
+        let Some(inner_packet) = packet.try_foreign_network_packet() else {
+            tracing::debug!(
+                ?from_peer_id,
+                ?foreign_network_name,
+                "drop foreign network packet with malformed inner header"
+            );
+            return Ok(());
+        };
         if let Err(e) = foreign_network_manager
-            .forward_foreign_network_packet(
-                &foreign_network_name,
-                foreign_peer_id,
-                packet.foreign_network_packet(),
-            )
+            .forward_foreign_network_packet(&foreign_network_name, foreign_peer_id, inner_packet)
             .await
         {
             tracing::debug!(
@@ -4050,6 +4373,87 @@ impl RouteInterface for PeerManagerRouteInterface {
         }
         ret
     }
+}
+
+async fn has_latency_first_relay_gateway(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    dst_peer_id: PeerId,
+    is_latency_first: bool,
+) -> bool {
+    if !is_latency_first {
+        return false;
+    }
+    let policy = get_next_hop_policy(true);
+    peers
+        .get_gateway_peer_id(dst_peer_id, policy)
+        .await
+        .is_some_and(|gateway| {
+            gateway != dst_peer_id
+                && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
+        })
+}
+
+/// 仅在安全模式或确认直连 TLS 隧道（未被 `latency_first` 重定向且不会回退中继）时跳过内层加密。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn encrypt_and_send_msg_internal(
+    peers: &PeerMap,
+    foreign_network_client: &Arc<ForeignNetworkClient>,
+    relay_peer_map: &Arc<RelayPeerMap>,
+    direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
+    encryptor: &Arc<dyn Encryptor + 'static>,
+    is_secure_mode_enabled: bool,
+    mut msg: ZCPacket,
+    dst_peer_id: PeerId,
+    p2p_only: bool,
+) -> Result<(), Error> {
+    let is_latency_first = msg
+        .peer_manager_header()
+        .is_some_and(|hdr| hdr.is_latency_first());
+    if !has_latency_first_relay_gateway(
+        peers,
+        foreign_network_client,
+        dst_peer_id,
+        is_latency_first,
+    )
+    .await
+        && let Some(peer) = peers.get_peer_by_id(dst_peer_id)
+        && let Some(conn) = peer.pick_direct_conn_for_msg(&msg)
+    {
+        let skip_inner_encryption = is_secure_mode_enabled
+            || (peer.supports_cleartext_on_tls() && conn.supports_cleartext_on_tls());
+        if !skip_inner_encryption {
+            encryptor
+                .encrypt(&mut msg)
+                .with_context(|| "encrypt failed")?;
+        }
+        let packet_type = msg.peer_manager_header().unwrap().packet_type;
+        let msg_len = msg.batch_buf_len() as u64;
+        let packet_count = msg.batch_len() as u64;
+        peer.send_msg_on_conn(&conn, msg).await?;
+        if let Some(metrics) = direct_tx_metrics {
+            metrics
+                .record_tx_batch(dst_peer_id, packet_type, msg_len, packet_count)
+                .await;
+        }
+        return Ok(());
+    }
+
+    if !is_secure_mode_enabled {
+        encryptor
+            .encrypt(&mut msg)
+            .with_context(|| "encrypt failed")?;
+    }
+    send_msg_internal(
+        peers,
+        foreign_network_client,
+        relay_peer_map,
+        direct_tx_metrics,
+        msg,
+        dst_peer_id,
+        p2p_only,
+    )
+    .await
 }
 
 pub(crate) async fn send_msg_internal(
@@ -5037,6 +5441,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ipv6_broadcast_only_matches_multicast() {
+        for (prefix, dst, expected) in [
+            (Some(128), "fd00::1", false),
+            (Some(128), "fd00::2", false),
+            (Some(128), "2001:db8::1", false),
+            (Some(64), "fd00::ffff:ffff:ffff:ffff", false),
+            (Some(64), "2001:db8::ffff:ffff:ffff:ffff", false),
+            (None, "::ffff:ffff:ffff:ffff", false),
+            (Some(64), "ff02::1", true),
+            (None, "ff05::2", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv6 =
+                prefix.map(|len| IpPrefix::new("fd00::1".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv6(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn portable_host_policy_controls_local_exit_node_fallback() {
         let external_ipv4 = Ipv4Addr::new(203, 0, 113, 10);
         let default_core =
@@ -5918,5 +6347,526 @@ mod tests {
         for peer in &peers {
             peer.clear_resources().await;
         }
+    }
+
+    struct DropEveryNthFecSourceTunnel {
+        inner: Box<dyn crate::tunnel::Tunnel>,
+        drop_n: usize,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::tunnel::Tunnel for DropEveryNthFecSourceTunnel {
+        fn split(
+            &self,
+        ) -> (
+            std::pin::Pin<Box<dyn crate::tunnel::ZCPacketStream>>,
+            std::pin::Pin<Box<dyn crate::tunnel::ZCPacketSink>>,
+        ) {
+            use futures::StreamExt as _;
+            let (stream, sink) = self.inner.split();
+            let drop_n_rx = self.drop_n;
+            let seen_rx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dropped_rx = self.dropped.clone();
+            let filtered_stream = stream.filter(move |item| {
+                let keep = match item {
+                    Ok(pkt)
+                        if pkt
+                            .peer_manager_header()
+                            .is_some_and(|h| h.packet_type == PacketType::FecSource as u8) =>
+                    {
+                        let idx = seen_rx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if drop_n_rx > 0 && idx % drop_n_rx == 2 {
+                            dropped_rx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                };
+                futures::future::ready(keep)
+            });
+            (Box::pin(filtered_stream), sink)
+        }
+
+        fn info(&self) -> Option<crate::proto::common::TunnelInfo> {
+            self.inner.info()
+        }
+    }
+
+    fn build_ipv4_udp_test_packet(src: Ipv4Addr, dst: Ipv4Addr, marker: u8) -> Vec<u8> {
+        let mut payload = vec![0u8; 160];
+        for (idx, b) in payload.iter_mut().enumerate() {
+            *b = marker.wrapping_add((idx % 7) as u8);
+        }
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&54321u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(&payload);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn e2e_fec_multihop_relay_recovers_loss_in_both_plain_and_secure_mode() {
+        for secure_mode in [false, true] {
+            let ip_a: Ipv4Addr = "10.91.0.1".parse().unwrap();
+            let ip_r: Ipv4Addr = "10.91.0.2".parse().unwrap();
+            let ip_b: Ipv4Addr = "10.91.0.3".parse().unwrap();
+            let mut peers = Vec::new();
+            let mut receivers = Vec::new();
+            for addr in [ip_a, ip_r, ip_b] {
+                let mut runtime = portable_runtime_config(if secure_mode {
+                    "e2e-fec-secure"
+                } else {
+                    "e2e-fec-plain"
+                });
+                runtime.core.routes.ipv4 = Some(IpPrefix::new(IpAddr::V4(addr), 24).unwrap());
+                runtime.feature_flags.e2e_fec = true;
+                if secure_mode {
+                    runtime.secure_mode = Some(credential_secure_mode());
+                }
+                let mut config = PortablePeerManagerConfig::new(runtime);
+                config.snapshot.flags.enable_encryption = true;
+                config.snapshot.flags.enable_udp_fec = true;
+                config.snapshot.flags.data_compress_algo =
+                    crate::proto::common::CompressionAlgoPb::Lz4 as i32;
+                let (sender, receiver) = host_packet_channel();
+                let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+                peer.e2e_fec().set_allow_non_udp_for_test(true);
+                peer.run().await.unwrap();
+                peers.push(peer);
+                receivers.push(receiver);
+            }
+
+            // Topology: A (0) <-> Relay (1) <-> B (2) with 20% FecSource drop on Relay -> B.
+            let (a_c, r_s1) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let (r_c2, b_s) = crate::tunnel::ring::create_ring_tunnel_pair();
+            let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let lossy_b_s = Box::new(DropEveryNthFecSourceTunnel {
+                inner: b_s,
+                drop_n: 5,
+                dropped: dropped.clone(),
+            });
+
+            let (r1, r2, r3, r4) = tokio::join!(
+                peers[0].add_client_tunnel(a_c),
+                peers[1].add_tunnel_as_server(r_s1),
+                peers[1].add_client_tunnel(r_c2),
+                peers[2].add_tunnel_as_server(lossy_b_s),
+            );
+            r1.unwrap();
+            r2.unwrap();
+            r3.unwrap();
+            r4.unwrap();
+
+            let b_peer_id = peers[2].my_peer_id();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if peers[0].get_msg_dst_peer(&IpAddr::V4(ip_b)).await
+                        == (vec![b_peer_id], false)
+                        && peers[0].peers.peer_supports_e2e_fec(b_peer_id).await
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("OSPF must converge route and e2e_fec flag for multi-hop peer B");
+
+            // In secure_mode, warm up end-to-end RelayHandshake before sending the measured batch
+            // so pending buffer doesn't drop/reorder handshake setup.
+            if secure_mode {
+                let warmup = build_ipv4_udp_test_packet(ip_a, ip_b, 0xee);
+                peers[0]
+                    .send_msg_by_ip(ZCPacket::new_with_payload(&warmup), IpAddr::V4(ip_b), false)
+                    .await
+                    .unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), receivers[2].recv())
+                    .await
+                    .expect("secure_mode warmup packet did not arrive at B")
+                    .unwrap();
+            }
+
+            let mut expected = std::collections::HashSet::new();
+            for i in 0..10u8 {
+                let marker = i.wrapping_add(10);
+                let raw = build_ipv4_udp_test_packet(ip_a, ip_b, marker);
+                expected.insert(raw.clone());
+                peers[0]
+                    .send_msg_by_ip(ZCPacket::new_with_payload(&raw), IpAddr::V4(ip_b), false)
+                    .await
+                    .unwrap();
+            }
+
+            let mut received = std::collections::HashSet::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while received.len() < expected.len() {
+                    if let Some(pkt) = receivers[2].recv().await {
+                        let bytes = pkt.payload().to_vec();
+                        if expected.contains(&bytes) {
+                            received.insert(bytes);
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("all 10 packets must be delivered to B including GF(256)-recovered ones");
+
+            assert_eq!(received, expected);
+            assert!(
+                dropped.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+                "expected at least 2 dropped FecSource packets on Relay->B"
+            );
+            let a_stats = peers[0].e2e_fec().stats_snapshot();
+            let r_stats = peers[1].e2e_fec().stats_snapshot();
+            let b_stats = peers[2].e2e_fec().stats_snapshot();
+            assert!(a_stats.tx_sources >= 10, "A stats={a_stats:?}");
+            assert!(a_stats.tx_repairs >= 2, "A stats={a_stats:?}");
+            assert_eq!(r_stats.tx_sources, 0, "Relay must stay E2E FEC transparent");
+            assert_eq!(r_stats.rx_sources, 0, "Relay must stay E2E FEC transparent");
+            assert!(
+                b_stats.recovered >= 2,
+                "B must recover dropped packets end-to-end (secure_mode={secure_mode}, b_stats={b_stats:?})"
+            );
+
+            for peer in &peers {
+                peer.clear_resources().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_fec_mixed_version_falls_back_to_plain_data_for_legacy_peer() {
+        let ip_new: Ipv4Addr = "10.92.0.1".parse().unwrap();
+        let ip_old: Ipv4Addr = "10.92.0.2".parse().unwrap();
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for (addr, e2e_fec) in [(ip_new, true), (ip_old, false)] {
+            let mut runtime = portable_runtime_config("e2e-fec-mixed");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(IpAddr::V4(addr), 24).unwrap());
+            runtime.feature_flags.e2e_fec = e2e_fec;
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.enable_encryption = true;
+            config.snapshot.flags.enable_udp_fec = true;
+            let (sender, receiver) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+            peer.e2e_fec().set_allow_non_udp_for_test(true);
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(receiver);
+        }
+
+        let (c, s) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (r1, r2) = tokio::join!(
+            peers[0].add_client_tunnel(c),
+            peers[1].add_tunnel_as_server(s),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let old_id = peers[1].my_peer_id();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if peers[0].get_msg_dst_peer(&IpAddr::V4(ip_old)).await == (vec![old_id], false) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let raw = build_ipv4_udp_test_packet(ip_new, ip_old, 77);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&raw), IpAddr::V4(ip_old), false)
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), receivers[1].recv())
+            .await
+            .expect("legacy peer must receive plain Data packet")
+            .unwrap();
+        assert_eq!(delivered.payload(), raw.as_slice());
+        assert_eq!(
+            peers[0].e2e_fec().stats_snapshot().tx_sources,
+            0,
+            "new peer must NOT send E2E FEC frames to legacy peer without e2e_fec flag"
+        );
+
+        for peer in &peers {
+            peer.clear_resources().await;
+        }
+    }
+
+    #[test]
+    fn e2e_fec_packets_respect_disable_relay_data_policy() {
+        for kind in [
+            PacketType::FecSource,
+            PacketType::FecRepair,
+            PacketType::FecFeedback,
+        ] {
+            let mut pkt = ZCPacket::new_with_payload(&[1, 2, 3, 4]);
+            pkt.fill_peer_manager_hdr(10, 20, kind as u8);
+            assert!(is_relay_data_zc_packet(&pkt));
+            assert!(should_drop_relay_data(
+                true,
+                &pkt,
+                99,
+                PeerPacketIngress::Peer {
+                    peer_id: 10,
+                    conn_id: uuid::Uuid::new_v4(),
+                    origin: PeerConnectionOrigin::Listener,
+                },
+                false,
+            ));
+            assert!(!should_drop_relay_data(
+                false,
+                &pkt,
+                99,
+                PeerPacketIngress::Peer {
+                    peer_id: 10,
+                    conn_id: uuid::Uuid::new_v4(),
+                    origin: PeerConnectionOrigin::Listener,
+                },
+                false,
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn mtu_adaptation_applies_narrow_direct_conn_pmtu_without_polluting_other_peers() {
+        let local_tun: IpAddr = "10.93.0.1".parse().unwrap();
+        let remote_tun: IpAddr = "10.93.0.2".parse().unwrap();
+        let lan_src: IpAddr = "192.168.93.10".parse().unwrap();
+        let mut peers = Vec::new();
+        let mut receivers = Vec::new();
+        for addr in [local_tun, remote_tun] {
+            let mut runtime = portable_runtime_config("mtu-direct-conn");
+            runtime.core.routes.ipv4 = Some(IpPrefix::new(addr, 24).unwrap());
+            let mut config = PortablePeerManagerConfig::new(runtime);
+            config.snapshot.flags.mtu = 1380;
+            config.snapshot.flags.enable_encryption = true;
+            config.snapshot.flags.enable_udp_fec = true;
+            let (sender, receiver) = host_packet_channel();
+            let peer = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+            peer.run().await.unwrap();
+            peers.push(peer);
+            receivers.push(receiver);
+        }
+
+        let (client, server) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let (r1, r2) = tokio::join!(
+            peers[0].add_client_tunnel(client),
+            peers[1].add_tunnel_as_server(server),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let remote_id = peers[1].my_peer_id();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if peers[0].get_msg_dst_peer(&remote_tun).await == (vec![remote_id], false) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Simulate P2P optimistic DPLPMTUD converging to a 1418B outer WireGuard link
+        // -> 1298B inner data MTU on this specific direct connection only.
+        peers[0]
+            .peers
+            .get_peer_by_id(remote_id)
+            .unwrap()
+            .set_test_default_conn_effective_pmtu(1298);
+
+        // Local node's global effective MTU stays 1336, while path to remote_id clamps to 1298.
+        assert_eq!(peers[0].context.local_effective_mtu(), 1336);
+        assert_eq!(
+            resolve_peer_path_mtu(
+                peers[0].my_peer_id(),
+                peers[0].peers.as_ref(),
+                peers[0].context.as_ref(),
+                remote_id,
+            )
+            .await,
+            Some(1298)
+        );
+
+        let syn = build_test_syn_packet(lan_src, remote_tun, 1460, 0x02);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&syn), remote_tun, false)
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), receivers[1].recv())
+            .await
+            .expect("remote peer did not receive SYN")
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([delivered.payload()[42], delivered.payload()[43]]),
+            1258 // 1298 - 40
+        );
+
+        let oversized = build_test_oversized_packet(lan_src, remote_tun, 1320);
+        peers[0]
+            .send_msg_by_ip(ZCPacket::new_with_payload(&oversized), remote_tun, false)
+            .await
+            .unwrap();
+        let icmp = tokio::time::timeout(Duration::from_secs(5), receivers[0].recv())
+            .await
+            .expect("sender TUN must receive ICMP Frag Needed for 1298B narrow P2P conn")
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([icmp.payload()[26], icmp.payload()[27]]),
+            1298
+        );
+
+        for peer in &peers {
+            peer.clear_resources().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_foreign_network_packets_do_not_panic_handler() {
+        let runtime = portable_runtime_config("malformed-foreign");
+        let core = build_portable_for_test(runtime).unwrap();
+        let my_id = core.my_peer_id();
+
+        // Short payload (< ForeignNetworkPacketHeader size)
+        let mut short_pkt = ZCPacket::new_with_payload(&[1, 2, 3]);
+        short_pkt.fill_peer_manager_hdr(99, my_id, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                short_pkt,
+                my_id,
+                core.peers.as_ref(),
+                core.foreign_network_manager.as_ref(),
+                core.context.stats_manager().as_ref(),
+                false,
+            )
+            .await
+            .is_ok()
+        );
+
+        // OOB network name offset/len
+        let mut bad_hdr = crate::packet::ForeignNetworkPacketHeader::new(42, "net");
+        bad_hdr.network_name_offset.set(u16::MAX);
+        bad_hdr.network_name_len.set(u16::MAX);
+        let mut oob_pkt = ZCPacket::new_with_payload(zerocopy::AsBytes::as_bytes(&bad_hdr));
+        oob_pkt.fill_peer_manager_hdr(99, my_id, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                oob_pkt,
+                my_id,
+                core.peers.as_ref(),
+                core.foreign_network_manager.as_ref(),
+                core.context.stats_manager().as_ref(),
+                false,
+            )
+            .await
+            .is_ok()
+        );
+
+        // header_len > payload.len()
+        let mut bad_len_hdr = crate::packet::ForeignNetworkPacketHeader::new(42, "");
+        bad_len_hdr.header_len.set(u16::MAX);
+        let mut bad_len_pkt = ZCPacket::new_with_payload(zerocopy::AsBytes::as_bytes(&bad_len_hdr));
+        bad_len_pkt.fill_peer_manager_hdr(99, my_id, PacketType::ForeignNetworkPacket as u8);
+        assert!(
+            try_handle_foreign_network_packet(
+                bad_len_pkt,
+                my_id,
+                core.peers.as_ref(),
+                core.foreign_network_manager.as_ref(),
+                core.context.stats_manager().as_ref(),
+                false,
+            )
+            .await
+            .is_ok()
+        );
+
+        core.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn relayed_unencrypted_packet_is_rejected_even_with_disable_inner_encryption_on_tls() {
+        let mut runtime = portable_runtime_config("cleartext-rx-guard");
+        runtime.core.routes.ipv4 = Some(IpPrefix::new("10.94.0.1".parse().unwrap(), 24).unwrap());
+        let mut config = PortablePeerManagerConfig::new(runtime);
+        config.snapshot.flags.enable_encryption = true;
+        config.snapshot.flags.disable_inner_encryption_on_tls = true;
+        let (sender, mut receiver) = host_packet_channel();
+        let core = PeerManagerCore::new_portable_for_test(config, sender).unwrap();
+        core.run().await.unwrap();
+
+        let my_id = core.my_peer_id();
+        let spoofed_src = my_id.wrapping_add(10);
+        let relay_peer = my_id.wrapping_add(20);
+        let mut spoofed = ZCPacket::new_with_payload(&build_test_syn_packet(
+            "10.94.0.2".parse().unwrap(),
+            "10.94.0.1".parse().unwrap(),
+            1460,
+            0x02,
+        ));
+        spoofed.fill_peer_manager_hdr(spoofed_src, my_id, PacketType::Data as u8);
+        assert!(!spoofed.peer_manager_header().unwrap().is_encrypted());
+
+        // Delivered via a different relay peer (relayed ingress) — must NOT skip decrypt.
+        crate::peers::send_peer_packet_to_chan(
+            &core.peers.packet_send_for_test(),
+            spoofed,
+            PeerPacketIngress::Peer {
+                peer_id: relay_peer,
+                conn_id: PeerConnId::new_v4(),
+                origin: PeerConnectionOrigin::Listener,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Also deliver a validly encrypted packet from the same relay peer to confirm the
+        // router loop has processed both packets in FIFO order.
+        let mut valid = ZCPacket::new_with_payload(&build_test_syn_packet(
+            "10.94.0.3".parse().unwrap(),
+            "10.94.0.1".parse().unwrap(),
+            1460,
+            0x02,
+        ));
+        valid.fill_peer_manager_hdr(spoofed_src, my_id, PacketType::Data as u8);
+        core.encryptor.encrypt(&mut valid).unwrap();
+        crate::peers::send_peer_packet_to_chan(
+            &core.peers.packet_send_for_test(),
+            valid,
+            PeerPacketIngress::Peer {
+                peer_id: relay_peer,
+                conn_id: PeerConnId::new_v4(),
+                origin: PeerConnectionOrigin::Listener,
+            },
+        )
+        .await
+        .unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("valid encrypted packet should be delivered")
+            .unwrap();
+        assert_eq!(
+            &delivered.payload()[12..16],
+            &[10, 94, 0, 3],
+            "unencrypted relayed packet must be dropped; only encrypted packet may reach TUN"
+        );
+        assert!(receiver.try_recv().is_err());
+        core.clear_resources().await;
     }
 }

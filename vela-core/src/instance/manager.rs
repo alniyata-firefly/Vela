@@ -14,16 +14,20 @@ use std::{
 use dashmap::DashMap;
 use uuid::Uuid;
 
-use crate::config::toml::TomlConfig;
+use crate::config::toml::{ConfigLoader as _, TomlConfig};
 use crate::instance::{CoreInstance, CoreInstanceHost, CoreInstanceState};
 use crate::process_runtime::CoreProcessRuntime;
 #[cfg(feature = "web-client")]
-use crate::{
-    config::toml::{ConfigLoader as _, ConfigSource},
-    management::network_instance_running_info,
-};
+use crate::{config::toml::ConfigSource, management::network_instance_running_info};
 #[cfg(feature = "web-client")]
 use vela_proto::api::manage::NetworkInstanceRunningInfo;
+
+/// Runtime owner of a managed instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstanceOwner {
+    MeshNetwork,
+    DeviceProxy,
+}
 
 /// Stable identity required by the instance collection.
 pub trait ManagedInstance: Send + Sync + 'static {
@@ -268,6 +272,7 @@ impl Drop for ActiveStopGuard {
 pub struct InstanceManager<F: InstanceFactory> {
     factory: F,
     instances: Mutex<HashMap<Uuid, Arc<F::Instance>>>,
+    instance_owners: DashMap<Uuid, InstanceOwner>,
     config_controls: DashMap<Uuid, ConfigFileControl>,
     #[cfg(feature = "web-client")]
     retained_config_controls: DashMap<Uuid, ConfigFileControl>,
@@ -300,6 +305,7 @@ impl<F: InstanceFactory> InstanceManager<F> {
         Self {
             factory,
             instances: Mutex::new(HashMap::new()),
+            instance_owners: DashMap::new(),
             config_controls: DashMap::new(),
             #[cfg(feature = "web-client")]
             retained_config_controls: DashMap::new(),
@@ -365,6 +371,10 @@ impl<F: InstanceFactory> InstanceManager<F> {
             .lock()
             .expect("instance map lock poisoned")
             .remove(&instance_id)
+    }
+
+    pub fn instance_owner(&self, id: Uuid) -> Option<InstanceOwner> {
+        self.instance_owners.get(&id).map(|owner| *owner)
     }
 
     pub fn config_control(&self, instance_id: Uuid) -> Option<ConfigFileControl> {
@@ -483,17 +493,70 @@ where
     F::Error: fmt::Debug + fmt::Display + Send + Sync + 'static,
     H: CoreInstanceHost,
 {
+    fn resolve_runtime(&self, action: &str) -> anyhow::Result<tokio::runtime::Handle> {
+        self.runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .ok_or_else(|| anyhow::anyhow!("tokio runtime not found, cannot {action} instance"))
+    }
+
+    fn create_with_owner(
+        &self,
+        config: TomlConfig,
+        owner: InstanceOwner,
+    ) -> anyhow::Result<Arc<CoreInstance<H>>> {
+        let requested_id = config.get_id();
+        match (owner, self.instance_owner(requested_id)) {
+            (InstanceOwner::MeshNetwork, Some(InstanceOwner::DeviceProxy)) => {
+                anyhow::bail!("cannot overwrite device proxy instance {requested_id} via mesh API");
+            }
+            (InstanceOwner::DeviceProxy, Some(InstanceOwner::MeshNetwork)) => {
+                anyhow::bail!(
+                    "cannot overwrite mesh network instance {requested_id} via device proxy API"
+                );
+            }
+            _ => {}
+        }
+
+        let instance = self
+            .factory
+            .create(config, ())
+            .map_err(InstanceCreateError::Factory)
+            .map_err(anyhow::Error::new)?;
+        let instance_id = instance.instance_id();
+        let mut instances = self.instances.lock().expect("instance map lock poisoned");
+
+        match instances.entry(instance_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(instance.clone());
+                self.instance_owners.insert(instance_id, owner);
+                Ok(instance)
+            }
+            Entry::Occupied(_) => match (owner, self.instance_owner(instance_id)) {
+                (InstanceOwner::MeshNetwork, Some(InstanceOwner::DeviceProxy)) => {
+                    anyhow::bail!(
+                        "cannot overwrite device proxy instance {instance_id} via mesh API"
+                    );
+                }
+                (InstanceOwner::DeviceProxy, Some(InstanceOwner::MeshNetwork)) => {
+                    anyhow::bail!(
+                        "cannot overwrite mesh network instance {instance_id} via device proxy API"
+                    );
+                }
+                _ => Err(anyhow::Error::new(
+                    InstanceCreateError::<F::Error>::AlreadyExists { instance_id },
+                )),
+            },
+        }
+    }
+
     pub fn run_network_instance(
         &self,
         config: TomlConfig,
         control: ConfigFileControl,
     ) -> anyhow::Result<Uuid> {
-        let runtime = self
-            .runtime_handle
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-            .ok_or_else(|| anyhow::anyhow!("tokio runtime not found, cannot start instance"))?;
-        let instance = self.create(config, ()).map_err(anyhow::Error::new)?;
+        let runtime = self.resolve_runtime("start")?;
+        let instance = self.create_with_owner(config, InstanceOwner::MeshNetwork)?;
         let instance_id = instance.instance_id();
         self.config_controls.insert(instance_id, control);
         #[cfg(feature = "web-client")]
@@ -514,15 +577,181 @@ where
         Ok(instance_id)
     }
 
+    pub async fn run_device_proxy_instance_and_wait(
+        &self,
+        config: TomlConfig,
+        control: ConfigFileControl,
+        readiness_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<Uuid> {
+        let runtime = self.resolve_runtime("start")?;
+        let instance = self.create_with_owner(config, InstanceOwner::DeviceProxy)?;
+        let instance_id = instance.instance_id();
+        self.config_controls.insert(instance_id, control);
+        #[cfg(feature = "web-client")]
+        self.release_stopped_instance(instance_id);
+
+        let deadline = crate::foundation::time::Instant::now() + timeout;
+        let start_instance = instance.clone();
+        let start_task = tokio_util::task::AbortOnDropHandle::new(
+            runtime.spawn(async move { start_instance.start().await }),
+        );
+        let start_result = match crate::foundation::time::timeout(timeout, start_task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(join_error)) => Err(anyhow::anyhow!(
+                "device proxy instance {instance_id} start task failed: {join_error}"
+            )),
+            Err(_) => Err(anyhow::anyhow!(
+                "device proxy instance {instance_id} start timed out after {timeout:?}"
+            )),
+        };
+
+        let ready_result = match start_result {
+            Ok(()) => match readiness_rx {
+                None => Ok(()),
+                Some(mut rx) => match rx.try_recv() {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(reason)) => Err(anyhow::anyhow!(
+                        "device proxy instance {instance_id} readiness failed: {reason}"
+                    )),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Err(anyhow::anyhow!(
+                        "device proxy instance {instance_id} readiness channel closed before reporting ready"
+                    )),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        let remaining = deadline
+                            .saturating_duration_since(crate::foundation::time::Instant::now());
+                        match crate::foundation::time::timeout(remaining, rx).await {
+                            Ok(Ok(Ok(()))) => Ok(()),
+                            Ok(Ok(Err(reason))) => Err(anyhow::anyhow!(
+                                "device proxy instance {instance_id} readiness failed: {reason}"
+                            )),
+                            Ok(Err(_)) => Err(anyhow::anyhow!(
+                                "device proxy instance {instance_id} readiness channel closed before reporting ready"
+                            )),
+                            Err(_) => Err(anyhow::anyhow!(
+                                "device proxy instance {instance_id} readiness timed out after {timeout:?}"
+                            )),
+                        }
+                    }
+                },
+            },
+            Err(error) => Err(error),
+        };
+
+        if let Err(error) = ready_result {
+            self.active_stops.fetch_add(1, Ordering::AcqRel);
+            let active_stop = ActiveStopGuard {
+                active_stops: self.active_stops.clone(),
+                notifier: self.notifier.clone(),
+            };
+            self.config_controls.remove(&instance_id);
+            self.instance_owners.remove(&instance_id);
+            let removed = self.remove(instance_id).unwrap_or(instance);
+            self.instance_state_changes.mark_changed();
+            if let Err(stop_error) = runtime
+                .spawn(async move {
+                    let _active_stop = active_stop;
+                    removed.stop().await;
+                })
+                .await
+            {
+                tracing::warn!(
+                    error = %stop_error,
+                    %instance_id,
+                    "device proxy instance cleanup stop task failed"
+                );
+            }
+            self.notifier.notify_one();
+            return Err(error);
+        }
+
+        self.instance_state_changes.mark_changed();
+        self.notifier.notify_one();
+        Ok(instance_id)
+    }
+
+    pub async fn stop_device_proxy_instance(&self, instance_id: Uuid) -> anyhow::Result<()> {
+        let runtime = self.resolve_runtime("stop")?;
+        match self.instance_owner(instance_id) {
+            Some(InstanceOwner::MeshNetwork) => {
+                anyhow::bail!(
+                    "cannot stop mesh network instance {instance_id} via device proxy API"
+                );
+            }
+            None if self.get(instance_id).is_some() => {
+                anyhow::bail!("instance {instance_id} is not owned by device proxy");
+            }
+            _ => {}
+        }
+
+        self.active_stops.fetch_add(1, Ordering::AcqRel);
+        let active_stop = ActiveStopGuard {
+            active_stops: self.active_stops.clone(),
+            notifier: self.notifier.clone(),
+        };
+        self.config_controls.remove(&instance_id);
+        self.instance_owners.remove(&instance_id);
+        let Some(instance) = self.remove(instance_id) else {
+            drop(active_stop);
+            return Ok(());
+        };
+        self.instance_state_changes.mark_changed();
+
+        runtime
+            .spawn(async move {
+                let _active_stop = active_stop;
+                instance.stop().await;
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("device proxy instance stop task failed: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn shutdown_all_instances(&self) -> anyhow::Result<()> {
+        let runtime = self.resolve_runtime("stop")?;
+        self.active_stops.fetch_add(1, Ordering::AcqRel);
+        let active_stop = ActiveStopGuard {
+            active_stops: self.active_stops.clone(),
+            notifier: self.notifier.clone(),
+        };
+        let removed = {
+            let mut instances = self.instances.lock().expect("instance map lock poisoned");
+            instances
+                .drain()
+                .map(|(_, instance)| instance)
+                .collect::<Vec<_>>()
+        };
+        self.config_controls.clear();
+        self.instance_owners.clear();
+        #[cfg(feature = "web-client")]
+        {
+            self.explicitly_stopped_instances.clear();
+            self.notifier.notify_waiters();
+        }
+        if removed.is_empty() {
+            drop(active_stop);
+            return Ok(());
+        }
+        self.instance_state_changes.mark_changed();
+
+        runtime
+            .spawn(async move {
+                let _active_stop = active_stop;
+                for instance in removed {
+                    instance.stop().await;
+                }
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("shutdown all instances stop task failed: {error}"))?;
+        Ok(())
+    }
+
     pub async fn delete_network_instances(
         &self,
         instance_ids: impl IntoIterator<Item = Uuid>,
     ) -> anyhow::Result<Vec<Uuid>> {
-        let runtime = self
-            .runtime_handle
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-            .ok_or_else(|| anyhow::anyhow!("tokio runtime not found, cannot stop instance"))?;
+        let runtime = self.resolve_runtime("stop")?;
         self.active_stops.fetch_add(1, Ordering::AcqRel);
         let active_stop = ActiveStopGuard {
             active_stops: self.active_stops.clone(),
@@ -530,7 +759,15 @@ where
         };
         let mut removed = Vec::new();
         for instance_id in instance_ids {
+            if self.instance_owner(instance_id) == Some(InstanceOwner::DeviceProxy) {
+                tracing::debug!(
+                    %instance_id,
+                    "skipping device proxy instance in delete_network_instances"
+                );
+                continue;
+            }
             self.config_controls.remove(&instance_id);
+            self.instance_owners.remove(&instance_id);
             if let Some(instance) = self.remove(instance_id) {
                 removed.push(instance);
             }
@@ -558,7 +795,10 @@ where
             .list()
             .into_iter()
             .map(|instance| instance.instance_id())
-            .filter(|instance_id| !retained.contains(instance_id))
+            .filter(|instance_id| {
+                !retained.contains(instance_id)
+                    && self.instance_owner(*instance_id) != Some(InstanceOwner::DeviceProxy)
+            })
             .collect::<Vec<_>>();
         self.delete_network_instances(removed).await
     }
@@ -889,5 +1129,309 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         drop(snapshot);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod device_proxy_owner_tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::{
+        gateway::dhcp::DhcpHost,
+        host::testkit::{TestDns, TestHost},
+        instance::{CoreHostAdapters, CoreInstanceState, CorePacketPlane, InstanceRuntimeHost},
+    };
+
+    struct ConfigurableRuntime {
+        fail_prepare: Arc<AtomicBool>,
+        shutdown_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl InstanceRuntimeHost for ConfigurableRuntime {
+        async fn prepare(
+            &self,
+            _packet_plane: Arc<CorePacketPlane>,
+        ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
+            if self.fail_prepare.load(Ordering::Acquire) {
+                anyhow::bail!("injected prepare failure");
+            }
+            Ok(None)
+        }
+
+        async fn shutdown(&self) {
+            self.shutdown_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    struct CoreTestFactory {
+        process_runtime: Arc<CoreProcessRuntime>,
+        fail_prepare: Arc<AtomicBool>,
+        shutdown_count: Arc<AtomicUsize>,
+    }
+
+    impl InstanceFactory for CoreTestFactory {
+        type Instance = CoreInstance<TestHost>;
+        type CreateContext = ();
+        type Error = anyhow::Error;
+
+        fn create(&self, config: TomlConfig, (): ()) -> anyhow::Result<Arc<Self::Instance>> {
+            let (sink, _receiver) = tokio::sync::mpsc::channel(16);
+            let mut adapters = CoreHostAdapters::new(
+                Arc::new(TestHost::default()),
+                Arc::new(TestDns),
+                Arc::new(sink),
+                self.process_runtime.clone(),
+            );
+            adapters.instance_runtime = Arc::new(ConfigurableRuntime {
+                fail_prepare: self.fail_prepare.clone(),
+                shutdown_count: self.shutdown_count.clone(),
+            });
+            CoreInstance::from_toml(config, adapters)
+        }
+    }
+
+    fn core_manager() -> (
+        Arc<InstanceManager<CoreTestFactory>>,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+    ) {
+        let fail_prepare = Arc::new(AtomicBool::new(false));
+        let shutdown_count = Arc::new(AtomicUsize::new(0));
+        let manager = Arc::new(InstanceManager::new(
+            CoreTestFactory {
+                process_runtime: CoreProcessRuntime::new(),
+                fail_prepare: fail_prepare.clone(),
+                shutdown_count: shutdown_count.clone(),
+            },
+            None,
+        ));
+        (manager, fail_prepare, shutdown_count)
+    }
+
+    fn test_toml(id: Uuid, name: &str) -> TomlConfig {
+        let config = TomlConfig::default();
+        config.set_id(id);
+        config.set_dhcp(false);
+        config.set_hostname(Some(name.to_owned()));
+        config.set_inst_name(format!("{name}-{id}"));
+        config.set_listeners(Vec::new());
+        let mut flags = config.get_flags();
+        flags.no_tun = false;
+        config.set_flags(flags);
+        config
+    }
+
+    async fn wait_running(manager: &InstanceManager<CoreTestFactory>, id: Uuid) {
+        let instance = manager.instance(id).expect("instance must exist");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while instance.state() != CoreInstanceState::Running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("instance should reach Running state");
+    }
+
+    #[tokio::test]
+    async fn mesh_delete_and_retain_cannot_remove_device_proxy_instance() {
+        let (manager, _fail_prepare, shutdown_count) = core_manager();
+        let mesh_id = Uuid::new_v4();
+        let proxy_id = Uuid::new_v4();
+
+        manager
+            .run_network_instance(test_toml(mesh_id, "mesh"), ConfigFileControl::STATIC_CONFIG)
+            .unwrap();
+        wait_running(&manager, mesh_id).await;
+        assert_eq!(
+            manager.instance_owner(mesh_id),
+            Some(InstanceOwner::MeshNetwork)
+        );
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        ready_tx.send(Ok(())).unwrap();
+        let started_proxy_id = manager
+            .run_device_proxy_instance_and_wait(
+                test_toml(proxy_id, "proxy"),
+                ConfigFileControl::STATIC_CONFIG,
+                Some(ready_rx),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started_proxy_id, proxy_id);
+        assert_eq!(
+            manager.instance_owner(proxy_id),
+            Some(InstanceOwner::DeviceProxy)
+        );
+
+        // Mesh API cannot overwrite the device proxy instance.
+        let overwrite_err = manager
+            .run_network_instance(
+                test_toml(proxy_id, "mesh-override"),
+                ConfigFileControl::STATIC_CONFIG,
+            )
+            .unwrap_err();
+        assert!(overwrite_err.to_string().contains("device proxy"));
+
+        // Device proxy API cannot overwrite a mesh network instance.
+        let proxy_overwrite_err = manager
+            .run_device_proxy_instance_and_wait(
+                test_toml(mesh_id, "proxy-override"),
+                ConfigFileControl::STATIC_CONFIG,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert!(proxy_overwrite_err.to_string().contains("mesh network"));
+
+        // Explicit delete_network_instances must skip DeviceProxy.
+        let remaining = manager.delete_network_instances([proxy_id]).await.unwrap();
+        assert!(remaining.contains(&proxy_id));
+        assert!(remaining.contains(&mesh_id));
+        assert_eq!(
+            manager.instance_owner(proxy_id),
+            Some(InstanceOwner::DeviceProxy)
+        );
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 0);
+
+        // retain_network_instances(&[]) removes mesh instances but preserves DeviceProxy.
+        let remaining = manager.retain_network_instances(&[]).await.unwrap();
+        assert_eq!(remaining, vec![proxy_id]);
+        assert!(manager.instance(mesh_id).is_none());
+        assert!(manager.instance_owner(mesh_id).is_none());
+        assert!(manager.instance(proxy_id).is_some());
+        assert_eq!(
+            manager.instance_owner(proxy_id),
+            Some(InstanceOwner::DeviceProxy)
+        );
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 1);
+
+        // stop_device_proxy_instance removes it cleanly.
+        manager.stop_device_proxy_instance(proxy_id).await.unwrap();
+        assert!(manager.instance(proxy_id).is_none());
+        assert!(manager.instance_owner(proxy_id).is_none());
+        assert!(manager.config_control(proxy_id).is_none());
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_instances_stops_both_mesh_and_device_proxy() {
+        let (manager, _fail_prepare, shutdown_count) = core_manager();
+        let mesh_id = Uuid::new_v4();
+        let proxy_id = Uuid::new_v4();
+
+        manager
+            .run_network_instance(test_toml(mesh_id, "mesh"), ConfigFileControl::STATIC_CONFIG)
+            .unwrap();
+        wait_running(&manager, mesh_id).await;
+
+        manager
+            .run_device_proxy_instance_and_wait(
+                test_toml(proxy_id, "proxy"),
+                ConfigFileControl::STATIC_CONFIG,
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        // stop_device_proxy_instance refuses to stop MeshNetwork.
+        assert!(manager.stop_device_proxy_instance(mesh_id).await.is_err());
+        assert!(manager.instance(mesh_id).is_some());
+
+        manager.shutdown_all_instances().await.unwrap();
+        assert!(manager.instance_ids().is_empty());
+        assert!(manager.instance_owner(mesh_id).is_none());
+        assert!(manager.instance_owner(proxy_id).is_none());
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 2);
+    }
+
+    #[cfg(feature = "web-client")]
+    #[tokio::test]
+    async fn shutdown_all_instances_clears_explicitly_stopped_instances_and_unblocks_wait() {
+        let (manager, _fail_prepare, _shutdown_count) = core_manager();
+        let stopped_id = Uuid::new_v4();
+        manager.retain_stopped_instance(stopped_id);
+        assert!(manager.is_explicitly_stopped(stopped_id));
+
+        let wait_manager = manager.clone();
+        let wait_task = tokio::spawn(async move {
+            wait_manager.wait().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!wait_task.is_finished());
+
+        manager.shutdown_all_instances().await.unwrap();
+        assert!(!manager.is_explicitly_stopped(stopped_id));
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("manager.wait() must unblock after shutdown_all_instances")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_device_proxy_instance_and_wait_cleans_up_on_readiness_failure_and_timeout() {
+        let (manager, fail_prepare, shutdown_count) = core_manager();
+        let proxy_id = Uuid::new_v4();
+
+        // Readiness channel error cleans up and stops the instance.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        ready_tx.send(Err("tun bind failed".to_owned())).unwrap();
+        let err = manager
+            .run_device_proxy_instance_and_wait(
+                test_toml(proxy_id, "proxy-fail"),
+                ConfigFileControl::STATIC_CONFIG,
+                Some(ready_rx),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("tun bind failed"));
+        assert!(manager.instance(proxy_id).is_none());
+        assert!(manager.instance_owner(proxy_id).is_none());
+        assert!(manager.config_control(proxy_id).is_none());
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 1);
+
+        // Readiness timeout cleans up and stops the instance.
+        let (_held_tx, timeout_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let err = manager
+            .run_device_proxy_instance_and_wait(
+                test_toml(proxy_id, "proxy-timeout"),
+                ConfigFileControl::STATIC_CONFIG,
+                Some(timeout_rx),
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(manager.instance(proxy_id).is_none());
+        assert!(manager.instance_owner(proxy_id).is_none());
+        assert!(manager.config_control(proxy_id).is_none());
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 2);
+
+        // Start failure cleans up metadata cleanly.
+        fail_prepare.store(true, Ordering::Release);
+        let err = manager
+            .run_device_proxy_instance_and_wait(
+                test_toml(proxy_id, "proxy-start-err"),
+                ConfigFileControl::STATIC_CONFIG,
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected prepare failure"));
+        assert!(manager.instance(proxy_id).is_none());
+        assert!(manager.instance_owner(proxy_id).is_none());
+        assert!(manager.config_control(proxy_id).is_none());
     }
 }

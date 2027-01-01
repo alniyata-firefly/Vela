@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
@@ -21,7 +21,6 @@ use ring::aead::{self as ring_aead, Aad as RingAad, LessSafeKey, Nonce as RingNo
 use sha1::Sha1;
 use sha2::{Digest as Sha2Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use uuid::Uuid;
 use vela_routing::{
     EndpointProber, ExternalOutboundConfig, OutboundEndpointSpec, ProbeResult, ProtocolSpec,
@@ -29,7 +28,7 @@ use vela_routing::{
 };
 
 use crate::blake3_mini;
-use crate::transport::{BoxedTransport, TransportDialer, shared_tls_connector};
+use crate::transport::{BoxedTransport, TransportDialer, VisionTransport, shared_tls_connector};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetAddr {
@@ -57,10 +56,25 @@ pub struct ExternalOutboundDialer;
 impl ExternalOutboundDialer {
     pub async fn dial_direct(target: &TargetAddr) -> anyhow::Result<BoxedTransport> {
         let tcp = match target {
-            TargetAddr::Ip(ip, port) => TcpStream::connect((*ip, *port)).await?,
-            TargetAddr::Domain(host, port) => TcpStream::connect((host.as_str(), *port)).await?,
+            TargetAddr::Ip(ip, port) => {
+                crate::transport::connect_tcp_tuned(
+                    std::net::SocketAddr::new(*ip, *port),
+                    Duration::from_secs(8),
+                    false,
+                )
+                .await?
+            }
+            TargetAddr::Domain(host, port) => {
+                crate::transport::connect_tcp_cached(host, *port, false).await?
+            }
         };
-        let _ = tcp.set_nodelay(true);
+        Ok(Box::new(tcp))
+    }
+
+    pub(crate) async fn dial_direct_resolved(
+        addrs: &[std::net::SocketAddr],
+    ) -> anyhow::Result<BoxedTransport> {
+        let (tcp, _) = crate::transport::try_connect_candidates(addrs, false).await?;
         Ok(Box::new(tcp))
     }
 
@@ -68,23 +82,45 @@ impl ExternalOutboundDialer {
         cfg: &ExternalOutboundConfig,
         target: &TargetAddr,
     ) -> anyhow::Result<BoxedTransport> {
+        match &cfg.protocol {
+            ProtocolSpec::Hysteria2 { .. } | ProtocolSpec::Tuic { .. } => {
+                return crate::quic_outbound::dial_quic_tcp(cfg, target).await;
+            }
+            _ => {}
+        }
+        if let ProtocolSpec::Vless { uuid, flow } = &cfg.protocol {
+            if is_vision_flow(flow.as_deref())
+                && cfg.transport.reality_public_key.is_some()
+                && (cfg.transport.network.is_empty()
+                    || cfg.transport.network.eq_ignore_ascii_case("tcp"))
+            {
+                let id = Uuid::parse_str(uuid).context("invalid VLESS UUID")?;
+                let vision_transport =
+                    TransportDialer::connect_for_vision(&cfg.server, cfg.port, &cfg.transport)
+                        .await?;
+                let hdr =
+                    encode_vless_request_header(id.as_bytes(), Some("xtls-rprx-vision"), target)?;
+                return Ok(Box::new(VlessVisionStream::new(
+                    vision_transport,
+                    *id.as_bytes(),
+                    hdr,
+                )));
+            }
+        }
         let transport = TransportDialer::connect(&cfg.server, cfg.port, &cfg.transport).await?;
         match &cfg.protocol {
             ProtocolSpec::Vless { uuid, .. } => {
                 let id = Uuid::parse_str(uuid).context("invalid VLESS UUID")?;
-                let mut hdr = Vec::with_capacity(64);
-                hdr.push(0x00); // VLESS version 0
-                hdr.extend_from_slice(id.as_bytes());
-                hdr.push(0x00); // addons length
-                hdr.push(0x01); // command = TCP
-                hdr.extend_from_slice(&target.port().to_be_bytes());
-                encode_vless_addr(target, &mut hdr)?;
+                let hdr = encode_vless_request_header(id.as_bytes(), None, target)?;
                 Ok(Box::new(VlessClientStream {
                     inner: transport,
                     pending_hdr: BytesMut::from(hdr.as_slice()),
                     tx_buf: BytesMut::new(),
                     tx_plain_len: 0,
-                    resp_hdr_parsed: false,
+                    resp_state: VlessRespState::Header {
+                        buf: [0u8; 2],
+                        read: 0,
+                    },
                 }))
             }
             ProtocolSpec::Trojan { password } => {
@@ -113,9 +149,53 @@ impl ExternalOutboundDialer {
                 )?;
                 Ok(Box::new(ss))
             }
-            other => bail!("external protocol {other:?} is scheduled for phase 2"),
+            ProtocolSpec::Vmess {
+                uuid,
+                alter_id,
+                security,
+            } => {
+                let vmess = crate::vmess::VmessStream::connect(
+                    transport, uuid, *alter_id, security, target,
+                )?;
+                Ok(Box::new(vmess))
+            }
+            other => bail!("external protocol {other:?} is unsupported on TCP dial"),
         }
     }
+}
+
+fn is_vision_flow(flow: Option<&str>) -> bool {
+    matches!(
+        flow.map(str::trim),
+        Some("xtls-rprx-vision") | Some("xtls-rprx-vision-udp443")
+    )
+}
+
+fn encode_vless_request_header(
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+    target: &TargetAddr,
+) -> anyhow::Result<Vec<u8>> {
+    let mut hdr = Vec::with_capacity(96);
+    hdr.push(0x00); // VLESS version 0
+    hdr.extend_from_slice(uuid);
+    if let Some(flow_name) = flow.filter(|s| !s.is_empty()) {
+        // Protobuf Addons { string Flow = 1; } -> tag 0x0a, varint len, UTF-8 bytes
+        let fb = flow_name.as_bytes();
+        if fb.len() >= 120 {
+            bail!("VLESS flow addon exceeds single-byte varint length");
+        }
+        hdr.push((2 + fb.len()) as u8);
+        hdr.push(0x0a);
+        hdr.push(fb.len() as u8);
+        hdr.extend_from_slice(fb);
+    } else {
+        hdr.push(0x00);
+    }
+    hdr.push(0x01); // command = TCP
+    hdr.extend_from_slice(&target.port().to_be_bytes());
+    encode_vless_addr(target, &mut hdr)?;
+    Ok(hdr)
 }
 
 fn encode_vless_addr(target: &TargetAddr, out: &mut Vec<u8>) -> anyhow::Result<()> {
@@ -167,12 +247,18 @@ fn encode_socks5_addr(target: &TargetAddr, out: &mut Vec<u8>) -> anyhow::Result<
     Ok(())
 }
 
+enum VlessRespState {
+    Header { buf: [u8; 2], read: usize },
+    Addons { remaining: usize },
+    Payload,
+}
+
 struct VlessClientStream {
     inner: BoxedTransport,
     pending_hdr: BytesMut,
     tx_buf: BytesMut,
     tx_plain_len: usize,
-    resp_hdr_parsed: bool,
+    resp_state: VlessRespState,
 }
 
 impl AsyncRead for VlessClientStream {
@@ -181,43 +267,72 @@ impl AsyncRead for VlessClientStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.resp_hdr_parsed {
-            let mut hdr = [0u8; 2];
-            let mut rbuf = ReadBuf::new(&mut hdr);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    if rbuf.filled().is_empty() {
-                        return Poll::Ready(Ok(()));
-                    }
-                    if rbuf.filled().len() < 2 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated VLESS response header",
-                        )));
-                    }
-                    if hdr[0] != 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unsupported VLESS response version {}", hdr[0]),
-                        )));
-                    }
-                    let addons_len = hdr[1] as usize;
-                    if addons_len > 0 {
-                        let mut skip = vec![0u8; addons_len];
-                        let mut sb = ReadBuf::new(&mut skip);
-                        match Pin::new(&mut self.inner).poll_read(cx, &mut sb) {
-                            Poll::Ready(Ok(())) => {}
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        let this = self.as_mut().get_mut();
+        loop {
+            match &mut this.resp_state {
+                VlessRespState::Header { buf: hdr, read } => {
+                    let mut rbuf = ReadBuf::new(&mut hdr[*read..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = rbuf.filled().len();
+                            if n == 0 {
+                                if *read == 0 {
+                                    return Poll::Ready(Ok(()));
+                                }
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated VLESS response header",
+                                )));
+                            }
+                            *read += n;
+                            if *read == 2 {
+                                if hdr[0] != 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!("unsupported VLESS response version {}", hdr[0]),
+                                    )));
+                                }
+                                let addons_len = hdr[1] as usize;
+                                this.resp_state = if addons_len > 0 {
+                                    VlessRespState::Addons {
+                                        remaining: addons_len,
+                                    }
+                                } else {
+                                    VlessRespState::Payload
+                                };
+                            }
                         }
                     }
-                    self.resp_hdr_parsed = true;
+                }
+                VlessRespState::Addons { remaining } => {
+                    let mut skip = [0u8; 255];
+                    let want = (*remaining).min(skip.len());
+                    let mut rbuf = ReadBuf::new(&mut skip[..want]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = rbuf.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated VLESS response addons",
+                                )));
+                            }
+                            *remaining -= n;
+                            if *remaining == 0 {
+                                this.resp_state = VlessRespState::Payload;
+                            }
+                        }
+                    }
+                }
+                VlessRespState::Payload => {
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
                 }
             }
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -311,6 +426,438 @@ impl AsyncWrite for VlessClientStream {
             &mut this.tx_plain_len,
             cx,
         )
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// ============================================================================
+// VLESS XTLS-Vision (`xtls-rprx-vision`) single-encryption splice stream
+// ============================================================================
+
+const VISION_CMD_CONTINUE: u8 = 0x00;
+const VISION_CMD_END: u8 = 0x01;
+const VISION_CMD_DIRECT: u8 = 0x02;
+const VISION_MAX_CHUNK: usize = 8192;
+const VISION_MAX_FILTER_PACKETS: u8 = 8;
+
+trait VisionCapableStream: AsyncRead + AsyncWrite + Unpin + Send {
+    fn supports_split_direct(&self) -> bool;
+    fn enable_tx_direct(&mut self);
+    fn enable_rx_direct(&mut self);
+}
+
+impl VisionCapableStream for VisionTransport {
+    fn supports_split_direct(&self) -> bool {
+        matches!(self, Self::Reality(_))
+    }
+
+    fn enable_tx_direct(&mut self) {
+        VisionTransport::enable_tx_direct(self);
+    }
+
+    fn enable_rx_direct(&mut self) {
+        VisionTransport::enable_rx_direct(self);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisionRxState {
+    RespHeader,
+    RespAddons(usize),
+    FirstUuid,
+    BlockHeader,
+    BlockContent {
+        cmd: u8,
+        rem_content: usize,
+        rem_pad: usize,
+    },
+    BlockPadding {
+        cmd: u8,
+        rem_pad: usize,
+    },
+    UnpaddedOuter,
+    DirectPassthrough,
+}
+
+struct VlessVisionStream<S> {
+    inner: S,
+    uuid: [u8; 16],
+    pending_hdr: BytesMut,
+    tx_buf: BytesMut,
+    tx_plain_len: usize,
+    tx_first_block_sent: bool,
+    tx_padding_ended: bool,
+    tx_pending_direct: bool,
+    tx_direct: bool,
+    tx_filter_remaining: u8,
+    client_tls_seen: bool,
+    tls13_confirmed: bool,
+    rx_state: VisionRxState,
+    rx_raw: BytesMut,
+    rx_plain: BytesMut,
+}
+
+impl<S: VisionCapableStream> VlessVisionStream<S> {
+    fn new(inner: S, uuid: [u8; 16], vless_hdr: Vec<u8>) -> Self {
+        Self {
+            inner,
+            uuid,
+            pending_hdr: BytesMut::from(vless_hdr.as_slice()),
+            tx_buf: BytesMut::with_capacity(16 * 1024),
+            tx_plain_len: 0,
+            tx_first_block_sent: false,
+            tx_padding_ended: false,
+            tx_pending_direct: false,
+            tx_direct: false,
+            tx_filter_remaining: VISION_MAX_FILTER_PACKETS,
+            client_tls_seen: false,
+            tls13_confirmed: false,
+            rx_state: VisionRxState::RespHeader,
+            rx_raw: BytesMut::with_capacity(16 * 1024),
+            rx_plain: BytesMut::with_capacity(16 * 1024),
+        }
+    }
+
+    fn push_vision_block(&mut self, cmd: u8, content: &[u8]) {
+        if !self.pending_hdr.is_empty() {
+            self.tx_buf.extend_from_slice(&self.pending_hdr);
+            self.pending_hdr.clear();
+        }
+        if !self.tx_first_block_sent {
+            self.tx_buf.extend_from_slice(&self.uuid);
+            self.tx_first_block_sent = true;
+        }
+        let mut rand_bytes = [0u8; 2];
+        rand::thread_rng().fill_bytes(&mut rand_bytes);
+        let r = u16::from_be_bytes(rand_bytes) as usize;
+        let pad_len = if content.len() < 900 && cmd == VISION_CMD_CONTINUE {
+            let extra = 900usize.saturating_sub(content.len());
+            (r % 256) + extra.min(500)
+        } else {
+            r % 256
+        };
+        let pad_len = pad_len.min(u16::MAX as usize);
+        self.tx_buf.put_u8(cmd);
+        self.tx_buf.put_u16(content.len() as u16);
+        self.tx_buf.put_u16(pad_len as u16);
+        self.tx_buf.extend_from_slice(content);
+        if pad_len > 0 {
+            let start = self.tx_buf.len();
+            self.tx_buf.resize(start + pad_len, 0);
+            rand::thread_rng().fill_bytes(&mut self.tx_buf[start..]);
+        }
+    }
+
+    fn process_rx_raw(&mut self) -> io::Result<()> {
+        loop {
+            match self.rx_state {
+                VisionRxState::RespHeader => {
+                    if self.rx_raw.len() < 2 {
+                        return Ok(());
+                    }
+                    let ver = self.rx_raw[0];
+                    let addons_len = self.rx_raw[1] as usize;
+                    self.rx_raw.advance(2);
+                    if ver != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unsupported VLESS Vision response version {ver}"),
+                        ));
+                    }
+                    self.rx_state = if addons_len > 0 {
+                        VisionRxState::RespAddons(addons_len)
+                    } else {
+                        VisionRxState::FirstUuid
+                    };
+                }
+                VisionRxState::RespAddons(rem) => {
+                    if self.rx_raw.is_empty() {
+                        return Ok(());
+                    }
+                    let take = rem.min(self.rx_raw.len());
+                    self.rx_raw.advance(take);
+                    if take == rem {
+                        self.rx_state = VisionRxState::FirstUuid;
+                    } else {
+                        self.rx_state = VisionRxState::RespAddons(rem - take);
+                    }
+                }
+                VisionRxState::FirstUuid => {
+                    if self.rx_raw.len() < 16 {
+                        return Ok(());
+                    }
+                    if &self.rx_raw[..16] == &self.uuid {
+                        self.rx_raw.advance(16);
+                        self.rx_state = VisionRxState::BlockHeader;
+                    } else {
+                        // Peer did not send Vision UUID prefix: fall back to unpadded outer TLS.
+                        self.rx_plain.extend_from_slice(&self.rx_raw);
+                        self.rx_raw.clear();
+                        self.rx_state = VisionRxState::UnpaddedOuter;
+                        return Ok(());
+                    }
+                }
+                VisionRxState::BlockHeader => {
+                    if self.rx_raw.len() < 5 {
+                        return Ok(());
+                    }
+                    let cmd = self.rx_raw[0];
+                    let content_len = u16::from_be_bytes([self.rx_raw[1], self.rx_raw[2]]) as usize;
+                    let pad_len = u16::from_be_bytes([self.rx_raw[3], self.rx_raw[4]]) as usize;
+                    self.rx_raw.advance(5);
+                    self.rx_state = VisionRxState::BlockContent {
+                        cmd,
+                        rem_content: content_len,
+                        rem_pad: pad_len,
+                    };
+                }
+                VisionRxState::BlockContent {
+                    cmd,
+                    rem_content,
+                    rem_pad,
+                } => {
+                    if rem_content == 0 {
+                        self.rx_state = VisionRxState::BlockPadding { cmd, rem_pad };
+                        continue;
+                    }
+                    if self.rx_raw.is_empty() {
+                        return Ok(());
+                    }
+                    let take = rem_content.min(self.rx_raw.len());
+                    let chunk = self.rx_raw.split_to(take);
+                    if !self.tls13_confirmed && detect_tls13_server_hello(&chunk) {
+                        self.tls13_confirmed = true;
+                    }
+                    self.rx_plain.extend_from_slice(&chunk);
+                    let left = rem_content - take;
+                    if left == 0 {
+                        self.rx_state = VisionRxState::BlockPadding { cmd, rem_pad };
+                    } else {
+                        self.rx_state = VisionRxState::BlockContent {
+                            cmd,
+                            rem_content: left,
+                            rem_pad,
+                        };
+                        return Ok(());
+                    }
+                }
+                VisionRxState::BlockPadding { cmd, rem_pad } => {
+                    if rem_pad > 0 {
+                        if self.rx_raw.is_empty() {
+                            return Ok(());
+                        }
+                        let drop_n = rem_pad.min(self.rx_raw.len());
+                        self.rx_raw.advance(drop_n);
+                        if drop_n < rem_pad {
+                            self.rx_state = VisionRxState::BlockPadding {
+                                cmd,
+                                rem_pad: rem_pad - drop_n,
+                            };
+                            return Ok(());
+                        }
+                    }
+                    match cmd {
+                        VISION_CMD_CONTINUE => {
+                            self.rx_state = VisionRxState::BlockHeader;
+                        }
+                        VISION_CMD_END => {
+                            if !self.rx_raw.is_empty() {
+                                self.rx_plain.extend_from_slice(&self.rx_raw);
+                                self.rx_raw.clear();
+                            }
+                            self.rx_state = VisionRxState::UnpaddedOuter;
+                            return Ok(());
+                        }
+                        VISION_CMD_DIRECT => {
+                            if !self.rx_raw.is_empty() {
+                                self.rx_plain.extend_from_slice(&self.rx_raw);
+                                self.rx_raw.clear();
+                            }
+                            self.inner.enable_rx_direct();
+                            self.rx_state = VisionRxState::DirectPassthrough;
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("unknown VLESS Vision command 0x{other:02x}"),
+                            ));
+                        }
+                    }
+                }
+                VisionRxState::UnpaddedOuter | VisionRxState::DirectPassthrough => {
+                    if !self.rx_raw.is_empty() {
+                        self.rx_plain.extend_from_slice(&self.rx_raw);
+                        self.rx_raw.clear();
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn is_tls_client_hello(buf: &[u8]) -> bool {
+    buf.len() >= 6 && buf[0] == 0x16 && buf[1] == 0x03 && buf[2] <= 0x03 && buf[5] == 0x01
+}
+
+fn is_tls_record_like(buf: &[u8]) -> bool {
+    buf.len() >= 5 && matches!(buf[0], 0x14 | 0x16 | 0x17) && buf[1] == 0x03 && buf[2] <= 0x03
+}
+
+fn is_tls_app_data(buf: &[u8]) -> bool {
+    buf.len() >= 5 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03
+}
+
+/// Detect TLS 1.3 ServerHello (`0x16 0x03 0x03` + HandshakeType=ServerHello `0x02` +
+/// `supported_versions` extension `0x00 0x2b 0x00 0x02 0x03 0x04`).
+fn detect_tls13_server_hello(buf: &[u8]) -> bool {
+    if buf.len() < 44 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] != 0x03 || buf[5] != 0x02 {
+        return false;
+    }
+    buf.windows(6)
+        .any(|w| w == [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
+}
+
+impl<S: VisionCapableStream> AsyncRead for VlessVisionStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        loop {
+            if !this.rx_plain.is_empty() {
+                let n = buf.remaining().min(this.rx_plain.len());
+                buf.put_slice(&this.rx_plain.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            if matches!(
+                this.rx_state,
+                VisionRxState::UnpaddedOuter | VisionRxState::DirectPassthrough
+            ) {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            let mut tmp = [0u8; 8192];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.rx_raw.extend_from_slice(filled);
+                    if let Err(e) = this.process_rx_raw() {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S: VisionCapableStream> AsyncWrite for VlessVisionStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if this.tx_direct
+            || (this.tx_padding_ended && this.tx_buf.is_empty() && this.pending_hdr.is_empty())
+        {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+
+        if this.tx_buf.is_empty() && !this.tx_pending_direct {
+            let chunk_len = buf.len().min(VISION_MAX_CHUNK);
+            let slice = &buf[..chunk_len];
+            if is_tls_client_hello(slice) {
+                this.client_tls_seen = true;
+            }
+            let cmd = if this.tls13_confirmed
+                && this.inner.supports_split_direct()
+                && is_tls_app_data(slice)
+            {
+                this.tx_pending_direct = true;
+                VISION_CMD_DIRECT
+            } else if this.client_tls_seen
+                && this.tx_filter_remaining > 0
+                && is_tls_record_like(slice)
+            {
+                this.tx_filter_remaining -= 1;
+                VISION_CMD_CONTINUE
+            } else {
+                this.tx_padding_ended = true;
+                VISION_CMD_END
+            };
+            this.push_vision_block(cmd, slice);
+            this.tx_plain_len = chunk_len;
+        }
+
+        while !this.tx_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "VLESS Vision write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.tx_buf.advance(n),
+            }
+        }
+
+        if this.tx_pending_direct {
+            match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    this.inner.enable_tx_direct();
+                    this.tx_direct = true;
+                    this.tx_pending_direct = false;
+                }
+            }
+        }
+
+        let written = this.tx_plain_len;
+        this.tx_plain_len = 0;
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        while !this.tx_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "VLESS Vision flush write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.tx_buf.advance(n),
+            }
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                if this.tx_pending_direct {
+                    this.inner.enable_tx_direct();
+                    this.tx_direct = true;
+                    this.tx_pending_direct = false;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -561,11 +1108,13 @@ pub struct ShadowsocksStream {
     psk: Arc<[u8]>,
     tx_key: LessSafeKey,
     tx_salt: Option<Vec<u8>>,
+    tx_salt_sent: Vec<u8>,
     tx_prefix: Option<Vec<u8>>,
     tx_nonce: u64,
     tx_pending: BytesMut,
     tx_plain_len: usize,
     rx_key: Option<LessSafeKey>,
+    rx_2022_hdr_parsed: bool,
     rx_nonce: u64,
     rx_pending_payload_len: Option<usize>,
     rx_plain: BytesMut,
@@ -590,23 +1139,87 @@ impl ShadowsocksStream {
         rand::thread_rng().fill_bytes(&mut salt);
         let tx_subkey = derive_subkey(kind, &psk, &salt)?;
         let tx_key = make_ring_key(kind, &tx_subkey)?;
+        let tx_salt_sent = salt.clone();
         Ok(Self {
             inner,
             kind,
             psk,
             tx_key,
             tx_salt: Some(salt),
+            tx_salt_sent,
             tx_prefix,
             tx_nonce: 0,
             tx_pending: BytesMut::with_capacity(0x4000 + 128),
             tx_plain_len: 0,
             rx_key: None,
+            rx_2022_hdr_parsed: false,
             rx_nonce: 0,
             rx_pending_payload_len: None,
             rx_plain: BytesMut::with_capacity(0x4000),
             rx_raw: BytesMut::with_capacity(32 * 1024),
             rx_eof: false,
         })
+    }
+
+    fn encode_tx_2022_request(
+        &mut self,
+        prefix: &[u8],
+        pad_len: usize,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let var_len = prefix.len() + 2 + pad_len + payload.len();
+        if var_len > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SS-2022 variable request header exceeds u16::MAX",
+            ));
+        }
+        let salt = self.tx_salt.take().unwrap_or_default();
+        self.tx_pending.clear();
+        self.tx_pending.reserve(salt.len() + 11 + 16 + var_len + 16);
+        self.tx_pending.extend_from_slice(&salt);
+
+        // 1. SIP022 fixed-length request header: type(0x00) | timestamp(u64_be) | var_len(u16_be)
+        let fixed_start = self.tx_pending.len();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.tx_pending.put_u8(0x00);
+        self.tx_pending.extend_from_slice(&ts.to_be_bytes());
+        self.tx_pending
+            .extend_from_slice(&(var_len as u16).to_be_bytes());
+        let fixed_tag = ring_seal_in_place(
+            &self.tx_key,
+            self.tx_nonce,
+            &mut self.tx_pending[fixed_start..fixed_start + 11],
+        )?;
+        self.tx_nonce += 1;
+        self.tx_pending.extend_from_slice(&fixed_tag);
+
+        // 2. SIP022 variable-length request header: target_addr | pad_len(u16_be) | pad | payload
+        let var_start = self.tx_pending.len();
+        if !prefix.is_empty() {
+            self.tx_pending.extend_from_slice(prefix);
+        }
+        self.tx_pending
+            .extend_from_slice(&(pad_len as u16).to_be_bytes());
+        if pad_len > 0 {
+            let pstart = self.tx_pending.len();
+            self.tx_pending.resize(pstart + pad_len, 0);
+            rand::thread_rng().fill_bytes(&mut self.tx_pending[pstart..]);
+        }
+        if !payload.is_empty() {
+            self.tx_pending.extend_from_slice(payload);
+        }
+        let var_tag = ring_seal_in_place(
+            &self.tx_key,
+            self.tx_nonce,
+            &mut self.tx_pending[var_start..var_start + var_len],
+        )?;
+        self.tx_nonce += 1;
+        self.tx_pending.extend_from_slice(&var_tag);
+        Ok(())
     }
 
     fn encode_tx_chunk(&mut self, prefix: &[u8], payload: &[u8]) -> io::Result<()> {
@@ -654,14 +1267,30 @@ impl AsyncWrite for ShadowsocksStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
         if this.tx_pending.is_empty() {
-            if buf.is_empty() && this.tx_prefix.is_none() {
-                return Poll::Ready(Ok(0));
+            if this.kind.is_2022() && this.tx_salt.is_some() {
+                let prefix = this.tx_prefix.take().unwrap_or_default();
+                let mut r = [0u8; 1];
+                rand::thread_rng().fill_bytes(&mut r);
+                let pad_len = 16usize + (r[0] as usize % 49);
+                let max_payload = (u16::MAX as usize).saturating_sub(prefix.len() + 2 + pad_len);
+                let chunk_len = buf.len().min(max_payload);
+                this.encode_tx_2022_request(&prefix, pad_len, &buf[..chunk_len])?;
+                this.tx_plain_len = chunk_len;
+            } else {
+                if buf.is_empty() && this.tx_prefix.is_none() {
+                    return Poll::Ready(Ok(0));
+                }
+                let prefix = this.tx_prefix.take().unwrap_or_default();
+                let max_chunk = if this.kind.is_2022() {
+                    u16::MAX as usize
+                } else {
+                    0x3fffusize
+                };
+                let max_payload = max_chunk.saturating_sub(prefix.len());
+                let chunk_len = buf.len().min(max_payload);
+                this.encode_tx_chunk(&prefix, &buf[..chunk_len])?;
+                this.tx_plain_len = chunk_len;
             }
-            let prefix = this.tx_prefix.take().unwrap_or_default();
-            let max_payload = 0x3fffusize.saturating_sub(prefix.len());
-            let chunk_len = buf.len().min(max_payload);
-            this.encode_tx_chunk(&prefix, &buf[..chunk_len])?;
-            this.tx_plain_len = chunk_len;
         }
 
         while !this.tx_pending.is_empty() {
@@ -685,7 +1314,14 @@ impl AsyncWrite for ShadowsocksStream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
         if this.tx_pending.is_empty() {
-            if let Some(prefix) = this.tx_prefix.take() {
+            if this.kind.is_2022() && this.tx_salt.is_some() {
+                let prefix = this.tx_prefix.take().unwrap_or_default();
+                let mut r = [0u8; 1];
+                rand::thread_rng().fill_bytes(&mut r);
+                let pad_len = 16usize + (r[0] as usize % 49);
+                this.encode_tx_2022_request(&prefix, pad_len, &[])?;
+                this.tx_plain_len = 0;
+            } else if let Some(prefix) = this.tx_prefix.take() {
                 this.encode_tx_chunk(&prefix, &[])?;
                 this.tx_plain_len = 0;
             }
@@ -737,15 +1373,55 @@ impl AsyncRead for ShadowsocksStream {
                 }
             }
 
-            // 2. Decode length header ONCE per frame, then decrypt payload in-place once complete.
+            // 2. Decode SIP022 response fixed header or chunk length header ONCE per frame,
+            // then decrypt payload in-place once complete.
             if let Some(rx_key) = &this.rx_key {
-                if this.rx_pending_payload_len.is_none() && this.rx_raw.len() >= 18 {
+                if this.kind.is_2022() && !this.rx_2022_hdr_parsed {
+                    let klen = this.kind.key_len();
+                    let hdr_ct_len = 1 + 8 + klen + 2 + 16;
+                    if this.rx_raw.len() >= hdr_ct_len {
+                        let mut hdr_block = this.rx_raw.split_to(hdr_ct_len);
+                        let plain = ring_open_in_place(rx_key, this.rx_nonce, &mut hdr_block)?;
+                        this.rx_nonce += 1;
+                        if plain[0] != 0x01 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid SS-2022 response header type 0x{:02x}", plain[0]),
+                            )));
+                        }
+                        let server_ts = u64::from_be_bytes(plain[1..9].try_into().unwrap());
+                        let now_ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        if now_ts.abs_diff(server_ts) > 30 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SS-2022 response timestamp outside +/-30s window",
+                            )));
+                        }
+                        if &plain[9..9 + klen] != this.tx_salt_sent.as_slice() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SS-2022 response request salt mismatch",
+                            )));
+                        }
+                        let first_payload_len =
+                            u16::from_be_bytes([plain[9 + klen], plain[10 + klen]]) as usize;
+                        this.rx_2022_hdr_parsed = true;
+                        this.rx_pending_payload_len = Some(first_payload_len);
+                    }
+                } else if this.rx_pending_payload_len.is_none() && this.rx_raw.len() >= 18 {
                     let mut len_block = this.rx_raw.split_to(18);
                     let plain_len_bytes =
                         ring_open_in_place(rx_key, this.rx_nonce, &mut len_block)?;
                     this.rx_nonce += 1;
-                    let payload_len = (u16::from_be_bytes([plain_len_bytes[0], plain_len_bytes[1]])
-                        & 0x3fff) as usize;
+                    let raw_len = u16::from_be_bytes([plain_len_bytes[0], plain_len_bytes[1]]);
+                    let payload_len = if this.kind.is_2022() {
+                        raw_len as usize
+                    } else {
+                        (raw_len & 0x3fff) as usize
+                    };
                     this.rx_pending_payload_len = Some(payload_len);
                 }
 
@@ -808,6 +1484,10 @@ pub struct CompatEndpointProber;
 
 #[async_trait]
 impl EndpointProber for CompatEndpointProber {
+    fn supports_endpoint(&self, endpoint: &OutboundEndpointSpec) -> bool {
+        endpoint.kind == vela_routing::OutboundKind::External && endpoint.external.is_some()
+    }
+
     async fn probe(
         &self,
         endpoint: &OutboundEndpointSpec,
@@ -1034,7 +1714,7 @@ mod tests {
             return;
         }
 
-        // Select up to 6 supported (SS/VLESS/Trojan) endpoints prioritizing HK/TW/JP for live probing.
+        // Select supported (SS/VLESS/Trojan/VMess) endpoints prioritizing HK/TW/JP for live probing.
         let mut candidates: Vec<_> = parsed
             .endpoints
             .iter()
@@ -1045,6 +1725,7 @@ mod tests {
                         ProtocolSpec::Shadowsocks { .. }
                             | ProtocolSpec::Vless { .. }
                             | ProtocolSpec::Trojan { .. }
+                            | ProtocolSpec::Vmess { .. }
                     )
                 )
             })
@@ -1059,7 +1740,7 @@ mod tests {
         });
         let mut sample = Vec::new();
         for region in ["HK", "TW", "JP", "SG"] {
-            for ep in candidates.iter().filter(|e| e.region == region).take(2) {
+            for ep in candidates.iter().filter(|e| e.region == region).take(3) {
                 sample.push(ep.clone());
             }
         }
@@ -1232,5 +1913,365 @@ mod tests {
             }
             _ => println!("PROXY_IPV6_HTTP: exit node has no IPv6 egress"),
         }
+    }
+
+    struct MockVisionStream {
+        duplex: tokio::io::DuplexStream,
+        tx_direct: Arc<std::sync::atomic::AtomicBool>,
+        rx_direct: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for MockVisionStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.duplex).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for MockVisionStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.duplex).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.duplex).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.duplex).poll_shutdown(cx)
+        }
+    }
+
+    impl VisionCapableStream for MockVisionStream {
+        fn supports_split_direct(&self) -> bool {
+            true
+        }
+        fn enable_tx_direct(&mut self) {
+            self.tx_direct
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn enable_rx_direct(&mut self) {
+            self.rx_direct
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn vless_vision_tls13_transitions_both_directions_to_direct_splice() {
+        let uuid = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let target = TargetAddr::Domain("example.com".to_owned(), 443);
+        let hdr = encode_vless_request_header(uuid.as_bytes(), Some("xtls-rprx-vision"), &target)
+            .unwrap();
+        // Verify protobuf Addons { Flow = "xtls-rprx-vision" }
+        assert_eq!(hdr[0], 0x00);
+        assert_eq!(&hdr[1..17], uuid.as_bytes());
+        assert_eq!(hdr[17], 18); // 2 + 16
+        assert_eq!(hdr[18], 0x0a);
+        assert_eq!(hdr[19], 16);
+        assert_eq!(&hdr[20..36], b"xtls-rprx-vision");
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let tx_direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rx_direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut client = VlessVisionStream::new(
+            MockVisionStream {
+                duplex: client_io,
+                tx_direct: tx_direct.clone(),
+                rx_direct: rx_direct.clone(),
+            },
+            *uuid.as_bytes(),
+            hdr.clone(),
+        );
+
+        // 1. Client writes inner TLS ClientHello -> server sees VLESS hdr + UUID + cmd=0x00
+        let client_hello = [0x16u8, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00];
+        client.write_all(&client_hello).await.unwrap();
+        client.flush().await.unwrap();
+        assert!(!tx_direct.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut recv_hdr = vec![0u8; hdr.len()];
+        server_io.read_exact(&mut recv_hdr).await.unwrap();
+        assert_eq!(recv_hdr, hdr);
+        let mut recv_uuid = [0u8; 16];
+        server_io.read_exact(&mut recv_uuid).await.unwrap();
+        assert_eq!(&recv_uuid, uuid.as_bytes());
+        let mut blk = [0u8; 5];
+        server_io.read_exact(&mut blk).await.unwrap();
+        assert_eq!(blk[0], VISION_CMD_CONTINUE);
+        let clen = u16::from_be_bytes([blk[1], blk[2]]) as usize;
+        let plen = u16::from_be_bytes([blk[3], blk[4]]) as usize;
+        assert_eq!(clen, client_hello.len());
+        let mut payload = vec![0u8; clen + plen];
+        server_io.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload[..clen], &client_hello);
+
+        // 2. Server replies with VLESS response hdr + Vision UUID + TLS 1.3 ServerHello (cmd=0x00)
+        //    followed by Vision DIRECT (cmd=0x02) + raw passthrough payload.
+        let mut server_hello = vec![0x16, 0x03, 0x03, 0x00, 0x30, 0x02];
+        server_hello.resize(40, 0xaa);
+        server_hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]); // supported_versions=TLS 1.3
+        let mut srv_wire = Vec::new();
+        srv_wire.extend_from_slice(&[0x00, 0x00]); // VLESS resp hdr
+        srv_wire.extend_from_slice(uuid.as_bytes());
+        srv_wire.push(VISION_CMD_CONTINUE);
+        srv_wire.extend_from_slice(&(server_hello.len() as u16).to_be_bytes());
+        srv_wire.extend_from_slice(&4u16.to_be_bytes());
+        srv_wire.extend_from_slice(&server_hello);
+        srv_wire.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let direct_app = [0x17u8, 0x03, 0x03, 0x00, 0x03, 1, 2, 3];
+        srv_wire.push(VISION_CMD_DIRECT);
+        srv_wire.extend_from_slice(&(direct_app.len() as u16).to_be_bytes());
+        srv_wire.extend_from_slice(&2u16.to_be_bytes());
+        srv_wire.extend_from_slice(&direct_app);
+        srv_wire.extend_from_slice(&[0x99, 0x88]);
+        srv_wire.extend_from_slice(b"RAW_DIRECT_RX");
+        server_io.write_all(&srv_wire).await.unwrap();
+
+        let mut got_sh = vec![0u8; server_hello.len()];
+        client.read_exact(&mut got_sh).await.unwrap();
+        assert_eq!(got_sh, server_hello);
+        let mut got_app = vec![0u8; direct_app.len()];
+        client.read_exact(&mut got_app).await.unwrap();
+        assert_eq!(got_app, direct_app);
+        assert!(rx_direct.load(std::sync::atomic::Ordering::SeqCst));
+        let mut got_raw = [0u8; 13];
+        client.read_exact(&mut got_raw).await.unwrap();
+        assert_eq!(&got_raw, b"RAW_DIRECT_RX");
+
+        // 3. Client now sends TLS 1.3 Application Data -> triggers VISION_CMD_DIRECT + tx_direct!
+        let cli_app = [0x17u8, 0x03, 0x03, 0x00, 0x04, 9, 8, 7, 6];
+        client.write_all(&cli_app).await.unwrap();
+        assert!(tx_direct.load(std::sync::atomic::Ordering::SeqCst));
+        server_io.read_exact(&mut blk).await.unwrap();
+        assert_eq!(blk[0], VISION_CMD_DIRECT);
+        let clen2 = u16::from_be_bytes([blk[1], blk[2]]) as usize;
+        let plen2 = u16::from_be_bytes([blk[3], blk[4]]) as usize;
+        let mut payload2 = vec![0u8; clen2 + plen2];
+        server_io.read_exact(&mut payload2).await.unwrap();
+        assert_eq!(&payload2[..clen2], &cli_app);
+
+        // 4. Subsequent client writes bypass Vision framing completely (raw direct TCP splice)
+        client.write_all(b"RAW_DIRECT_TX").await.unwrap();
+        let mut srv_raw = [0u8; 13];
+        server_io.read_exact(&mut srv_raw).await.unwrap();
+        assert_eq!(&srv_raw, b"RAW_DIRECT_TX");
+    }
+
+    #[tokio::test]
+    async fn vless_vision_non_tls_falls_back_to_padding_end() {
+        let uuid = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let target = TargetAddr::Domain("example.com".to_owned(), 80);
+        let hdr = encode_vless_request_header(uuid.as_bytes(), Some("xtls-rprx-vision"), &target)
+            .unwrap();
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let tx_direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rx_direct = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut client = VlessVisionStream::new(
+            MockVisionStream {
+                duplex: client_io,
+                tx_direct: tx_direct.clone(),
+                rx_direct: rx_direct.clone(),
+            },
+            *uuid.as_bytes(),
+            hdr.clone(),
+        );
+
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(!tx_direct.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut skip_hdr = vec![0u8; hdr.len() + 16];
+        server_io.read_exact(&mut skip_hdr).await.unwrap();
+        let mut blk = [0u8; 5];
+        server_io.read_exact(&mut blk).await.unwrap();
+        assert_eq!(blk[0], VISION_CMD_END);
+        let clen = u16::from_be_bytes([blk[1], blk[2]]) as usize;
+        let plen = u16::from_be_bytes([blk[3], blk[4]]) as usize;
+        let mut p = vec![0u8; clen + plen];
+        server_io.read_exact(&mut p).await.unwrap();
+        assert_eq!(&p[..clen], b"GET / HTTP/1.1\r\n\r\n");
+
+        // Next write goes directly unpadded (still over outer TLS, not direct raw TCP)
+        client.write_all(b"SECOND").await.unwrap();
+        let mut second = [0u8; 6];
+        server_io.read_exact(&mut second).await.unwrap();
+        assert_eq!(&second, b"SECOND");
+        assert!(!tx_direct.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn compat_prober_skips_vela_native_and_preserves_native_rtt() {
+        use std::sync::Arc;
+        use vela_routing::{
+            OutboundEndpointSpec, OutboundKind, PolicyRouter, ProbeScheduler, ProxyPolicyBundle,
+        };
+
+        let router = Arc::new(PolicyRouter::new());
+        let bundle = ProxyPolicyBundle {
+            enabled: true,
+            endpoints: vec![OutboundEndpointSpec {
+                id: "native:vpn:hk-exit".to_owned(),
+                name: "HK-Exit".to_owned(),
+                kind: OutboundKind::VelaNative,
+                region: "HK".to_owned(),
+                tags: Vec::new(),
+                native_peer_ip: None,
+                native_member_id: None,
+                source_network_id: None,
+                source_network_name: None,
+                native_l3: None,
+                external: None,
+                weight: 1,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        router.apply_bundle(bundle, &std::collections::HashMap::new());
+        router.update_endpoint_health("native:vpn:hk-exit", true, Some(45));
+
+        let scheduler = ProbeScheduler::new(router.clone(), Arc::new(CompatEndpointProber));
+        let results = scheduler.probe_now(None, None).await;
+        let hk = results
+            .iter()
+            .find(|r| r.id == "native:vpn:hk-exit")
+            .expect("native endpoint present");
+        assert!(hk.alive);
+        assert_eq!(
+            hk.rtt_ms,
+            Some(45),
+            "CompatEndpointProber must not overwrite VelaNative RTT with dial_direct"
+        );
+    }
+
+    #[tokio::test]
+    async fn vless_client_stream_resumes_partial_1byte_header_and_addons() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let mut client = VlessClientStream {
+            inner: Box::new(client_io),
+            pending_hdr: BytesMut::new(),
+            tx_buf: BytesMut::new(),
+            tx_plain_len: 0,
+            resp_state: VlessRespState::Header {
+                buf: [0u8; 2],
+                read: 0,
+            },
+        };
+
+        let server = tokio::spawn(async move {
+            // Drip VLESS response 1 byte at a time across yields: ver=0, addons_len=3, 3 addon bytes, payload.
+            for &b in &[0x00u8, 0x03, 0xaa, 0xbb, 0xcc, b'O', b'K', b'!'] {
+                server_io.write_all(&[b]).await.unwrap();
+                server_io.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            server_io.shutdown().await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(out, b"OK!");
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_2022_sip022_handshake_and_large_chunk_roundtrip() {
+        let psk_bytes = [0x5Au8; 16];
+        let psk_b64 = base64::engine::general_purpose::STANDARD.encode(psk_bytes);
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+
+        let mut target_addr = Vec::new();
+        encode_socks5_addr(
+            &TargetAddr::Domain("example.com".to_owned(), 443),
+            &mut target_addr,
+        )
+        .unwrap();
+
+        let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
+        let mut client = ShadowsocksStream::connect_with_prefix(
+            Box::new(client_io),
+            "2022-blake3-aes-128-gcm",
+            &psk_b64,
+            Some(target_addr.clone()),
+        )
+        .unwrap();
+
+        let large_reply = vec![0x7Du8; 20_000]; // > 0x3fff to verify full 16-bit SIP022 chunk length
+        let large_reply_srv = large_reply.clone();
+        let target_addr_srv = target_addr.clone();
+
+        let server = tokio::spawn(async move {
+            // 1. Read client salt (16B) and derive client->server subkey.
+            let mut req_salt = [0u8; 16];
+            server_io.read_exact(&mut req_salt).await.unwrap();
+            let c2s_subkey = derive_subkey(kind, &psk_bytes, &req_salt).unwrap();
+
+            // 2. Decrypt SIP022 fixed request header (11 + 16 = 27 bytes, nonce 0).
+            let mut fixed = vec![0u8; 11 + 16];
+            server_io.read_exact(&mut fixed).await.unwrap();
+            aead_open(kind, &c2s_subkey, 0, &mut fixed).unwrap();
+            assert_eq!(fixed[0], 0x00, "SIP022 client header type must be 0x00");
+            let client_ts = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert!(now_ts.abs_diff(client_ts) <= 30);
+            let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+
+            // 3. Decrypt SIP022 variable request header (var_len + 16 bytes, nonce 1).
+            let mut var = vec![0u8; var_len + 16];
+            server_io.read_exact(&mut var).await.unwrap();
+            aead_open(kind, &c2s_subkey, 1, &mut var).unwrap();
+            assert_eq!(&var[..target_addr_srv.len()], target_addr_srv.as_slice());
+            let pad_off = target_addr_srv.len();
+            let pad_len = u16::from_be_bytes([var[pad_off], var[pad_off + 1]]) as usize;
+            assert!((1..=900).contains(&pad_len));
+            let init_payload = &var[pad_off + 2 + pad_len..];
+            assert_eq!(init_payload, b"hello-2022");
+
+            // 4. Send SIP022 server response: salt + fixed response header (type=1, ts, req_salt, first_len)
+            //    + first payload chunk ("first-ok") + large 20000-byte chunk.
+            let resp_salt = [0x99u8; 16];
+            let s2c_subkey = derive_subkey(kind, &psk_bytes, &resp_salt).unwrap();
+            server_io.write_all(&resp_salt).await.unwrap();
+
+            let first_chunk = b"first-ok";
+            let mut resp_fixed = Vec::with_capacity(1 + 8 + 16 + 2 + 16);
+            resp_fixed.push(0x01);
+            resp_fixed.extend_from_slice(&now_ts.to_be_bytes());
+            resp_fixed.extend_from_slice(&req_salt);
+            resp_fixed.extend_from_slice(&(first_chunk.len() as u16).to_be_bytes());
+            aead_seal(kind, &s2c_subkey, 0, &mut resp_fixed).unwrap();
+            server_io.write_all(&resp_fixed).await.unwrap();
+
+            let mut first_ct = first_chunk.to_vec();
+            aead_seal(kind, &s2c_subkey, 1, &mut first_ct).unwrap();
+            server_io.write_all(&first_ct).await.unwrap();
+
+            let mut len2 = (large_reply_srv.len() as u16).to_be_bytes().to_vec();
+            aead_seal(kind, &s2c_subkey, 2, &mut len2).unwrap();
+            server_io.write_all(&len2).await.unwrap();
+
+            let mut body2 = large_reply_srv;
+            aead_seal(kind, &s2c_subkey, 3, &mut body2).unwrap();
+            server_io.write_all(&body2).await.unwrap();
+            server_io.flush().await.unwrap();
+            server_io.shutdown().await.unwrap();
+        });
+
+        client.write_all(b"hello-2022").await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(&received[..8], b"first-ok");
+        assert_eq!(&received[8..], large_reply.as_slice());
     }
 }

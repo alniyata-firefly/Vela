@@ -293,6 +293,73 @@ impl Db {
             .await
             .map_err(sqlx_db_error)?;
         }
+        // Migrate device_proxy_sync_states so monotonic sync_seq watermarks and
+        // revoked native endpoint tombstones survive device rebinding.
+        let old_sync =
+            super::proxy_policy::load_device_proxy_sync_state_in_tx(&mut transaction, owner, &old)
+                .await?;
+        let new_sync =
+            super::proxy_policy::load_device_proxy_sync_state_in_tx(&mut transaction, owner, &new)
+                .await?;
+        match (old_sync, new_sync) {
+            (Some(_), None) => {
+                sqlx::query(
+                    "UPDATE device_proxy_sync_states SET device_id=? WHERE user_id=? AND device_id=?",
+                )
+                .bind(&new)
+                .bind(owner)
+                .bind(&old)
+                .execute(&mut *transaction)
+                .await
+                .map_err(sqlx_db_error)?;
+            }
+            (Some(old_state), Some(new_state)) => {
+                let mut auth_nets: std::collections::BTreeSet<String> = old_state
+                    .authoritative_network_ids
+                    .into_iter()
+                    .chain(new_state.authoritative_network_ids)
+                    .collect();
+                auth_nets.retain(|net| !net.trim().is_empty());
+                let mut revoked: std::collections::BTreeSet<String> = old_state
+                    .revoked_endpoint_ids
+                    .into_iter()
+                    .chain(new_state.revoked_endpoint_ids)
+                    .collect();
+                revoked.retain(|ep| !ep.trim().is_empty());
+                let next_seq = old_state.sync_seq.max(new_state.sync_seq).saturating_add(1);
+                let auth_json = serde_json::to_string(&auth_nets.into_iter().collect::<Vec<_>>())
+                    .map_err(|e| DbErr::Json(e.to_string()))?;
+                let revoked_json = serde_json::to_string(&revoked.into_iter().collect::<Vec<_>>())
+                    .map_err(|e| DbErr::Json(e.to_string()))?;
+                sqlx::query("DELETE FROM device_proxy_sync_states WHERE user_id=? AND device_id=?")
+                    .bind(owner)
+                    .bind(&old)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(sqlx_db_error)?;
+                sqlx::query(
+                    r#"
+                    UPDATE device_proxy_sync_states
+                    SET sync_seq=?,
+                        authoritative_networks_json=?,
+                        revoked_endpoints_json=?,
+                        apply_state='pending',
+                        update_time=?
+                    WHERE user_id=? AND device_id=?
+                    "#,
+                )
+                .bind(next_seq as i64)
+                .bind(auth_json)
+                .bind(revoked_json)
+                .bind(&now)
+                .bind(owner)
+                .bind(&new)
+                .execute(&mut *transaction)
+                .await
+                .map_err(sqlx_db_error)?;
+            }
+            (None, _) => {}
+        }
         sqlx::query("UPDATE device_access_tokens SET machine_id=?,bound_at=?,last_used_at=NULL,auth_generation=auth_generation+1 WHERE user_id=? AND id=?")
             .bind(&new).bind(&now).bind(owner).bind(&token_id).execute(&mut *transaction).await.map_err(sqlx_db_error)?;
         sqlx::query("UPDATE device_rebind_requests SET status=CASE WHEN id=? THEN 'approved' ELSE 'superseded' END,decided_at=? WHERE user_id=? AND token_id=? AND auth_generation=? AND status='pending'")
@@ -883,6 +950,110 @@ mod tests {
         assert_eq!(
             db.list_device_rebind_requests(owner).await.unwrap().len(),
             15
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_migrates_and_merges_device_proxy_sync_states() {
+        // Case 1: new device has no prior sync state row -> old row moves intact.
+        let (db, owner, token, _, old, new) = fixture().await;
+        let old_str = old.to_string();
+        let new_str = new.to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO device_proxy_sync_states (
+                user_id, device_id, sync_seq, controller_revision_sha256,
+                authoritative_networks_json, revoked_endpoints_json,
+                last_acked_sync_seq, persisted_controller_rev,
+                applied_effective_rev, apply_state, last_apply_error, update_time
+            ) VALUES (?, ?, 12, 'ctrl-12', '["net-1"]', '["native:net-1:exit-old"]', 12, 'p-12', 'e-12', 'applied', NULL, ?)
+            "#,
+        )
+        .bind(owner)
+        .bind(&old_str)
+        .bind(now_string())
+        .execute(&db.db)
+        .await
+        .unwrap();
+
+        let id = request(&db, owner, &token, new).await;
+        db.approve_device_rebind_request(owner, id).await.unwrap();
+
+        assert!(
+            db.load_device_proxy_sync_state(owner, &old_str)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let migrated = db
+            .load_device_proxy_sync_state(owner, &new_str)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(migrated.sync_seq, 12);
+        assert_eq!(migrated.last_acked_sync_seq, 12);
+        assert_eq!(migrated.authoritative_network_ids, vec!["net-1"]);
+        assert_eq!(migrated.revoked_endpoint_ids, vec!["native:net-1:exit-old"]);
+
+        // Case 2: new device already has a lower sync state row -> merge tombstones and bump sync_seq.
+        let (db2, owner2, token2, _, old2, new2) = fixture().await;
+        let old2_str = old2.to_string();
+        let new2_str = new2.to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO device_proxy_sync_states (
+                user_id, device_id, sync_seq, controller_revision_sha256,
+                authoritative_networks_json, revoked_endpoints_json,
+                last_acked_sync_seq, persisted_controller_rev,
+                applied_effective_rev, apply_state, last_apply_error, update_time
+            ) VALUES (?, ?, 20, 'ctrl-20', '["net-a"]', '["native:net-a:exit-1"]', 20, 'p-20', 'e-20', 'applied', NULL, ?)
+            "#,
+        )
+        .bind(owner2)
+        .bind(&old2_str)
+        .bind(now_string())
+        .execute(&db2.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO device_proxy_sync_states (
+                user_id, device_id, sync_seq, controller_revision_sha256,
+                authoritative_networks_json, revoked_endpoints_json,
+                last_acked_sync_seq, persisted_controller_rev,
+                applied_effective_rev, apply_state, last_apply_error, update_time
+            ) VALUES (?, ?, 5, 'ctrl-5', '["net-b"]', '["native:net-b:exit-2"]', 5, 'p-5', 'e-5', 'applied', NULL, ?)
+            "#,
+        )
+        .bind(owner2)
+        .bind(&new2_str)
+        .bind(now_string())
+        .execute(&db2.db)
+        .await
+        .unwrap();
+
+        let id2 = request(&db2, owner2, &token2, new2).await;
+        db2.approve_device_rebind_request(owner2, id2)
+            .await
+            .unwrap();
+
+        assert!(
+            db2.load_device_proxy_sync_state(owner2, &old2_str)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let merged = db2
+            .load_device_proxy_sync_state(owner2, &new2_str)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.sync_seq, 21);
+        assert_eq!(merged.apply_state, "pending");
+        assert_eq!(merged.authoritative_network_ids, vec!["net-a", "net-b"]);
+        assert_eq!(
+            merged.revoked_endpoint_ids,
+            vec!["native:net-a:exit-1", "native:net-b:exit-2"]
         );
     }
 }

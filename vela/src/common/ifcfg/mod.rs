@@ -275,6 +275,24 @@ pub(crate) fn list_ipv6_ndp_proxy(
     netlink::NetlinkIfConfiger::list_ipv6_ndp_proxy(name)
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+pub(crate) fn install_transparent_proxy_policy_routing(
+    tun_name: &str,
+    enable_v4: bool,
+    enable_v6: bool,
+    table_id: u32,
+    fwmark: u32,
+) -> Result<(), Error> {
+    netlink::NetlinkIfConfiger::install_transparent_proxy_policy_routing(
+        tun_name, enable_v4, enable_v6, table_id, fwmark,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-netlink"))]
+pub(crate) fn remove_transparent_proxy_policy_routing(table_id: u32, fwmark: u32) {
+    netlink::NetlinkIfConfiger::remove_transparent_proxy_policy_routing(table_id, fwmark)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Error, ignore_removed_shell_cmd_not_found};

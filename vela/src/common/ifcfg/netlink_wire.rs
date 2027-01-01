@@ -11,6 +11,7 @@ pub(crate) const NLM_F_REQUEST: u16 = 0x01;
 pub(crate) const NLM_F_ACK: u16 = 0x04;
 pub(crate) const NLM_F_DUMP_INTR: u16 = 0x10;
 pub(crate) const NLM_F_DUMP: u16 = 0x300;
+pub(crate) const NLM_F_REPLACE: u16 = 0x100;
 pub(crate) const NLM_F_EXCL: u16 = 0x200;
 pub(crate) const NLM_F_CREATE: u16 = 0x400;
 
@@ -24,6 +25,16 @@ pub(crate) const RTM_GETROUTE: u16 = 26;
 pub(crate) const RTM_NEWNEIGH: u16 = 28;
 pub(crate) const RTM_DELNEIGH: u16 = 29;
 pub(crate) const RTM_GETNEIGH: u16 = 30;
+pub(crate) const RTM_NEWRULE: u16 = 32;
+pub(crate) const RTM_DELRULE: u16 = 33;
+
+const FR_ACT_TO_TBL: u8 = 1;
+const FIB_RULE_INVERT: u32 = 0x0000_0002;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+const FRA_TABLE: u16 = 15;
+const FRA_FWMASK: u16 = 16;
 
 const NLMSG_HEADER_LEN: usize = 16;
 const ATTRIBUTE_HEADER_LEN: usize = 4;
@@ -622,6 +633,181 @@ impl NetlinkEncode for NeighborMessage {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct FibRuleMessage {
+    family: u8,
+    dst_len: u8,
+    src_len: u8,
+    tos: u8,
+    table: u8,
+    res1: u8,
+    res2: u8,
+    action: u8,
+    flags: u32,
+    attributes: Vec<Attribute>,
+}
+
+#[cfg(test)]
+impl FibRuleMessage {
+    pub(crate) fn family(&self) -> u8 {
+        self.family
+    }
+
+    pub(crate) fn is_inverted(&self) -> bool {
+        (self.flags & FIB_RULE_INVERT) != 0
+    }
+
+    pub(crate) fn table_id(&self) -> io::Result<u32> {
+        match self
+            .attributes
+            .iter()
+            .find(|attr| attr.kind & NLA_TYPE_MASK == FRA_TABLE)
+        {
+            Some(attr) => read_u32(&attr.value),
+            None => Ok(self.table.into()),
+        }
+    }
+
+    pub(crate) fn priority(&self) -> Option<u32> {
+        self.attributes
+            .iter()
+            .find(|attr| attr.kind & NLA_TYPE_MASK == FRA_PRIORITY)
+            .and_then(|attr| read_u32(&attr.value).ok())
+    }
+
+    pub(crate) fn fwmark(&self) -> Option<(u32, u32)> {
+        let mark = self
+            .attributes
+            .iter()
+            .find(|attr| attr.kind & NLA_TYPE_MASK == FRA_FWMARK)
+            .and_then(|attr| read_u32(&attr.value).ok())?;
+        let mask = self
+            .attributes
+            .iter()
+            .find(|attr| attr.kind & NLA_TYPE_MASK == FRA_FWMASK)
+            .and_then(|attr| read_u32(&attr.value).ok())
+            .unwrap_or(0xffff_ffff);
+        Some((mark, mask))
+    }
+
+    pub(crate) fn suppress_prefixlen(&self) -> Option<u32> {
+        self.attributes
+            .iter()
+            .find(|attr| attr.kind & NLA_TYPE_MASK == FRA_SUPPRESS_PREFIXLEN)
+            .and_then(|attr| read_u32(&attr.value).ok())
+    }
+}
+
+impl NetlinkEncode for FibRuleMessage {
+    fn write_to(&self, bytes: &mut Vec<u8>) -> io::Result<()> {
+        bytes.extend_from_slice(&[
+            self.family,
+            self.dst_len,
+            self.src_len,
+            self.tos,
+            self.table,
+            self.res1,
+            self.res2,
+            self.action,
+        ]);
+        bytes.extend_from_slice(&self.flags.to_ne_bytes());
+        write_attributes(&self.attributes, bytes)
+    }
+}
+
+#[cfg(test)]
+impl NetlinkDecode for FibRuleMessage {
+    const MESSAGE_TYPE: u16 = RTM_NEWRULE;
+
+    fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < 12 {
+            return Err(invalid_data("truncated fib rule message"));
+        }
+        let attributes = parse_attributes(&bytes[12..])?;
+        Ok(Self {
+            family: bytes[0],
+            dst_len: bytes[1],
+            src_len: bytes[2],
+            tos: bytes[3],
+            table: bytes[4],
+            res1: bytes[5],
+            res2: bytes[6],
+            action: bytes[7],
+            flags: read_u32(&bytes[8..])?,
+            attributes,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FibRuleMessageBuilder {
+    message: FibRuleMessage,
+}
+
+impl FibRuleMessageBuilder {
+    pub(crate) fn new(family: u8) -> Self {
+        Self {
+            message: FibRuleMessage {
+                family,
+                dst_len: 0,
+                src_len: 0,
+                tos: 0,
+                table: 0,
+                res1: 0,
+                res2: 0,
+                action: FR_ACT_TO_TBL,
+                flags: 0,
+                attributes: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn priority(mut self, priority: u32) -> Self {
+        self.message.attributes.push(Attribute::new(
+            FRA_PRIORITY,
+            priority.to_ne_bytes().to_vec(),
+        ));
+        self
+    }
+
+    pub(crate) fn table(mut self, table: u32) -> Self {
+        if let Ok(small) = u8::try_from(table) {
+            self.message.table = small;
+        } else {
+            self.message.table = 0;
+            self.message
+                .attributes
+                .push(Attribute::new(FRA_TABLE, table.to_ne_bytes().to_vec()));
+        }
+        self
+    }
+
+    pub(crate) fn suppress_prefixlen(mut self, prefixlen: u32) -> Self {
+        self.message.attributes.push(Attribute::new(
+            FRA_SUPPRESS_PREFIXLEN,
+            prefixlen.to_ne_bytes().to_vec(),
+        ));
+        self
+    }
+
+    pub(crate) fn fwmark(mut self, mark: u32, mask: u32, invert: bool) -> Self {
+        if invert {
+            self.message.flags |= FIB_RULE_INVERT;
+        }
+        self.message
+            .attributes
+            .push(Attribute::new(FRA_FWMARK, mark.to_ne_bytes().to_vec()));
+        self.message
+            .attributes
+            .push(Attribute::new(FRA_FWMASK, mask.to_ne_bytes().to_vec()));
+        self
+    }
+
+    pub(crate) fn build(self) -> FibRuleMessage {
+        self.message
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,5 +903,37 @@ mod tests {
         bytes[0..4].copy_from_slice(&17_u32.to_ne_bytes());
         bytes.push(0);
         assert!(MessageIter::new(&bytes).next().unwrap().is_err());
+    }
+
+    #[test]
+    fn fib_rule_round_trip_dual_stack_suppress_and_inverted_fwmark() {
+        for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+            let suppress = FibRuleMessageBuilder::new(family)
+                .priority(9000)
+                .suppress_prefixlen(0)
+                .table(libc::RT_TABLE_MAIN.into())
+                .build();
+            let decoded_sup = FibRuleMessage::from_bytes(&encode(&suppress)).unwrap();
+            assert_eq!(decoded_sup.family(), family);
+            assert_eq!(decoded_sup.priority(), Some(9000));
+            assert_eq!(decoded_sup.suppress_prefixlen(), Some(0));
+            assert_eq!(
+                decoded_sup.table_id().unwrap(),
+                u32::from(libc::RT_TABLE_MAIN)
+            );
+            assert!(!decoded_sup.is_inverted());
+
+            let mark_rule = FibRuleMessageBuilder::new(family)
+                .priority(9010)
+                .fwmark(0x5645_4c41, 0xffff_ffff, true)
+                .table(20260)
+                .build();
+            let decoded_mark = FibRuleMessage::from_bytes(&encode(&mark_rule)).unwrap();
+            assert_eq!(decoded_mark.family(), family);
+            assert_eq!(decoded_mark.priority(), Some(9010));
+            assert_eq!(decoded_mark.fwmark(), Some((0x5645_4c41, 0xffff_ffff)));
+            assert_eq!(decoded_mark.table_id().unwrap(), 20260);
+            assert!(decoded_mark.is_inverted());
+        }
     }
 }

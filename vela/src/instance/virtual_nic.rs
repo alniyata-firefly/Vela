@@ -273,12 +273,15 @@ struct MobileAsyncFdStream {
     fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>,
     slab: BytesMut,
     payload_offset: usize,
+    ready_queue: std::collections::VecDeque<ZCPacket>,
+    eof: bool,
 }
 
 #[cfg(any(mobile, all(test, unix)))]
 impl MobileAsyncFdStream {
     const READ_SIZE: usize = 16 * 1024;
-    const SLAB_RESERVE: usize = 128 * 1024;
+    const SLAB_RESERVE: usize = 256 * 1024;
+    const READ_BATCH_LIMIT: usize = 32;
 
     fn new(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>, has_packet_info: bool) -> Self {
         let mut payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
@@ -289,6 +292,8 @@ impl MobileAsyncFdStream {
             fd,
             slab: BytesMut::with_capacity(Self::SLAB_RESERVE),
             payload_offset,
+            ready_queue: std::collections::VecDeque::with_capacity(Self::READ_BATCH_LIMIT),
+            eof: false,
         }
     }
 }
@@ -300,6 +305,13 @@ impl Stream for MobileAsyncFdStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamItem>> {
         let this = self.as_mut().get_mut();
         loop {
+            if let Some(pkt) = this.ready_queue.pop_front() {
+                return Poll::Ready(Some(Ok(pkt)));
+            }
+            if this.eof {
+                return Poll::Ready(None);
+            }
+
             let mut guard = match ready!(this.fd.poll_read_ready(cx)) {
                 Ok(g) => g,
                 Err(err) => {
@@ -307,44 +319,55 @@ impl Stream for MobileAsyncFdStream {
                     return Poll::Ready(None);
                 }
             };
-            let needed = this.payload_offset + Self::READ_SIZE + TAIL_RESERVED_SIZE;
-            if this.slab.capacity().saturating_sub(this.slab.len()) < needed {
-                this.slab.reserve(Self::SLAB_RESERVE.max(needed));
-            }
-            if this.slab.is_empty() {
-                this.slab.resize(this.payload_offset, 0);
-            }
-            let spare = &mut this.slab.spare_capacity_mut()[..Self::READ_SIZE];
-            let res = guard.try_io(|inner| {
+
+            let raw_fd = guard.get_inner().as_raw_fd();
+            for _ in 0..Self::READ_BATCH_LIMIT {
+                let needed = this.payload_offset + Self::READ_SIZE + TAIL_RESERVED_SIZE;
+                if this.slab.capacity().saturating_sub(this.slab.len()) < needed {
+                    this.slab.reserve(Self::SLAB_RESERVE.max(needed));
+                }
+                if this.slab.is_empty() {
+                    this.slab.resize(this.payload_offset, 0);
+                }
+                let spare = &mut this.slab.spare_capacity_mut()[..Self::READ_SIZE];
                 let n = unsafe {
                     nix::libc::read(
-                        inner.as_raw_fd(),
+                        raw_fd,
                         spare.as_mut_ptr() as *mut nix::libc::c_void,
                         spare.len(),
                     )
                 };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            });
-            match res {
-                Ok(Ok(0)) => return Poll::Ready(None),
-                Ok(Ok(len)) => {
+                if n > 0 {
+                    let len = n as usize;
                     unsafe { this.slab.advance_mut(len + TAIL_RESERVED_SIZE) };
                     let mut pkt = this.slab.split();
                     let cur_len = pkt.len();
                     pkt.truncate(cur_len - TAIL_RESERVED_SIZE);
-                    return Poll::Ready(Some(Ok(ZCPacket::new_from_buf(pkt, ZCPacketType::NIC))));
-                }
-                Ok(Err(err)) => {
+                    this.ready_queue
+                        .push_back(ZCPacket::new_from_buf(pkt, ZCPacketType::NIC));
+                } else if n == 0 {
                     this.slab.clear();
-                    tracing::error!(?err, "mobile tun async fd read error");
-                    return Poll::Ready(None);
+                    this.eof = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            this.slab.clear();
+                            tracing::error!(?err, "mobile tun async fd read error");
+                            this.eof = true;
+                            break;
+                        }
+                    }
                 }
-                Err(_would_block) => continue,
             }
+            // If the batch limit was reached without EAGAIN, leave AsyncFd marked ready
+            // so the next refill drains immediately without waiting for another epoll wakeup.
         }
     }
 }
@@ -392,44 +415,45 @@ impl futures::Sink<vela_core::tunnel::SinkItem> for MobileAsyncFdSink {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.as_mut().get_mut();
-        while let Some(front) = this.pending.front() {
+        while !this.pending.is_empty() {
             let mut guard = match ready!(this.fd.poll_write_ready(cx)) {
                 Ok(g) => g,
                 Err(err) => return Poll::Ready(Err(TunnelError::IOError(err))),
             };
-            let res = guard.try_io(|inner| {
+            let raw_fd = guard.get_inner().as_raw_fd();
+            while let Some(front) = this.pending.front() {
                 let n = unsafe {
                     nix::libc::write(
-                        inner.as_raw_fd(),
+                        raw_fd,
                         front.as_ptr() as *const nix::libc::c_void,
                         front.len(),
                     )
                 };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
+                if n >= 0 {
+                    this.pending.pop_front();
                 } else {
-                    Ok(n as usize)
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::WouldBlock => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        io::ErrorKind::Interrupted => continue,
+                        _ if matches!(
+                            err.raw_os_error(),
+                            Some(nix::libc::ENOBUFS) | Some(nix::libc::EMSGSIZE)
+                        ) =>
+                        {
+                            tracing::trace!(
+                                ?err,
+                                len = front.len(),
+                                "mobile tun transient packet write error"
+                            );
+                            this.pending.pop_front();
+                        }
+                        _ => return Poll::Ready(Err(TunnelError::IOError(err))),
+                    }
                 }
-            });
-            match res {
-                Ok(Ok(_)) => {
-                    this.pending.pop_front();
-                }
-                Ok(Err(err))
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(nix::libc::ENOBUFS) | Some(nix::libc::EMSGSIZE)
-                    ) =>
-                {
-                    tracing::trace!(
-                        ?err,
-                        len = front.len(),
-                        "mobile tun transient packet write error"
-                    );
-                    this.pending.pop_front();
-                }
-                Ok(Err(err)) => return Poll::Ready(Err(TunnelError::IOError(err))),
-                Err(_would_block) => continue,
             }
         }
         Poll::Ready(Ok(()))
@@ -1678,6 +1702,22 @@ impl NicCtx {
                     cur_proxy_cidrs.insert(cidr);
                 }
                 Err(err) => {
+                    if cidr.network_length() == 0
+                        && matches!(backend, NicBackend::Shared(_))
+                        && matches!(
+                            &err,
+                            Error::AnyhowError(inner)
+                                if inner
+                                    .chain()
+                                    .any(|e| e.is::<super::shared_virtual_nic::SharedIfConfigConflict>())
+                        )
+                    {
+                        tracing::debug!(
+                            ?cidr,
+                            "skipping conflicting catch-all IPv4 route on shared virtual nic"
+                        );
+                        continue;
+                    }
                     tracing::error!(?cidr, ?err, "add route failed");
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -1723,6 +1763,14 @@ impl NicCtx {
     }
 
     async fn run_proxy_cidrs_route_updater(&mut self) -> Result<(), Error> {
+        self.run_proxy_cidrs_route_updater_with_default_policy(true)
+            .await
+    }
+
+    async fn run_proxy_cidrs_route_updater_with_default_policy(
+        &mut self,
+        allow_default_v4: bool,
+    ) -> Result<(), Error> {
         let packet_plane = self.packet_plane.clone();
         let global_ctx = self.global_ctx.clone();
         let backend = self.backend.clone();
@@ -1730,10 +1778,13 @@ impl NicCtx {
 
         let mut cur_proxy_cidrs = BTreeSet::<cidr::Ipv4Cidr>::new();
 
-        let Some(diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
+        let Some(mut diff) = packet_plane.proxy_cidr_diff(&cur_proxy_cidrs).await else {
             tracing::error!("proxy CIDR monitor host is unavailable");
             return Ok(());
         };
+        if !allow_default_v4 {
+            diff.added.retain(|cidr| cidr.network_length() > 0);
+        }
         if let Err(err) =
             Self::apply_route_changes(&backend, &mut cur_proxy_cidrs, diff.added, diff.removed)
                 .await
@@ -1825,6 +1876,14 @@ impl NicCtx {
     }
 
     async fn run_public_ipv6_addr_updater(&mut self) -> Result<(), Error> {
+        self.run_public_ipv6_addr_updater_with_default_policy(true)
+            .await
+    }
+
+    async fn run_public_ipv6_addr_updater_with_default_policy(
+        &mut self,
+        allow_default_v6: bool,
+    ) -> Result<(), Error> {
         let packet_plane = self.packet_plane.clone();
         let global_ctx = self.global_ctx.clone();
         let backend = self.backend.clone();
@@ -1841,9 +1900,10 @@ impl NicCtx {
             {
                 tracing::warn!(addr = ?addr, ?err, "failed to add public ipv6 address");
             }
-            if let Err(err) = backend
-                .add_ipv6_route_with_cost(Ipv6Addr::UNSPECIFIED, 0, Some(5))
-                .await
+            if allow_default_v6
+                && let Err(err) = backend
+                    .add_ipv6_route_with_cost(Ipv6Addr::UNSPECIFIED, 0, Some(5))
+                    .await
             {
                 tracing::warn!(route = %Ipv6Addr::UNSPECIFIED, prefix = 0, ?err, "failed to add default public ipv6 route");
             }
@@ -1984,6 +2044,20 @@ impl NicCtx {
                 .ipv6_routes
                 .insert(SharedIpv6Route::new(Ipv6Addr::UNSPECIFIED, 0, Some(5)));
         }
+        if !crate::instance::runtime_host::mesh_topology_bridge::is_local_proxy_instance(global_ctx)
+        {
+            let flags = global_ctx.get_flags();
+            if flags.mtu > 0 {
+                let mut mtu = flags.mtu;
+                if flags.enable_encryption {
+                    mtu = mtu.saturating_sub(vela_core::packet::StandardAeadTail::SIZE as u32);
+                }
+                if flags.enable_udp_fec {
+                    mtu = mtu.saturating_sub(vela_core::packet::FEC_MAX_OVERHEAD as u32);
+                }
+                claims.mtu = Some(mtu.clamp(1280, 9000));
+            }
+        }
         claims
     }
 
@@ -2025,6 +2099,8 @@ impl NicCtx {
         replace_tun_fd: bool,
         claims: super::shared_virtual_nic::SharedIfConfigClaims,
     ) -> Result<(), Error> {
+        let allow_default_v4 = claims.ipv4_routes.iter().any(|route| route.prefix == 0);
+        let allow_default_v6 = claims.ipv6_routes.iter().any(|route| route.prefix == 0);
         // 先整体校验并登记成员配置，再操作共享 fd。
         self.apply_mobile_tun_claims(claims).await?;
         let (tunnel, ifname) = match self
@@ -2042,9 +2118,11 @@ impl NicCtx {
             }
         };
 
-        self.run_proxy_cidrs_route_updater().await?;
+        self.run_proxy_cidrs_route_updater_with_default_policy(allow_default_v4)
+            .await?;
         self.run_public_ipv6_route_updater().await?;
-        self.run_public_ipv6_addr_updater().await?;
+        self.run_public_ipv6_addr_updater_with_default_policy(allow_default_v6)
+            .await?;
 
         self.global_ctx.set_tun_device_ready(ifname);
 
@@ -2114,7 +2192,35 @@ mod tests {
         assert_eq!(n, 9000);
         assert_eq!(&recv_buf[..n], jumbo_v6.as_slice());
 
-        // 3. Dropping stream & sink closes only the dup'd fd; caller's original fd stays valid.
+        // 3. Multi-packet batch drain & batch flush preserve strict ordering with zero loss.
+        const BATCH: usize = 40;
+        for i in 0..BATCH {
+            let mut pkt = vec![0x45u8; 256];
+            pkt[1] = i as u8;
+            peer_b.send(&pkt).unwrap();
+        }
+        for i in 0..BATCH {
+            let rx = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(rx.payload().len(), 256);
+            assert_eq!(rx.payload()[1], i as u8);
+        }
+        for i in 0..BATCH {
+            let mut pkt = vec![0x60u8; 256];
+            pkt[1] = i as u8;
+            sink.feed(ZCPacket::new_with_payload(&pkt)).await.unwrap();
+        }
+        sink.flush().await.unwrap();
+        for i in 0..BATCH {
+            let n = peer_b.recv(&mut recv_buf).unwrap();
+            assert_eq!(n, 256);
+            assert_eq!(recv_buf[1], i as u8);
+        }
+
+        // 4. Dropping stream & sink closes only the dup'd fd; caller's original fd stays valid.
         drop(stream);
         drop(sink);
         peer_a.send(b"still-open").unwrap();

@@ -473,3 +473,187 @@ async fn detach_for_mobile_releases_cloned_tun_fd_synchronously() {
         "释放 mobile_fd_owner 后对端应立即收到 EOF",
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ensure_dispatcher_for_mobile_replace_error_preserves_dispatcher_and_owner() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixStream;
+
+    let (tun1, _peer1) = UnixStream::pair().unwrap();
+    let (tun2, _peer2) = UnixStream::pair().unwrap();
+    // Regular file fd clones cleanly via dup, then fails AsyncFd::new with EPERM on Linux epoll.
+    let unpollable = tempfile::tempfile().unwrap();
+
+    let mut nic = SharedVirtualNic::new(virtual_nic_config(1500, None));
+    nic.ensure_dispatcher_for_mobile(tun1.as_raw_fd(), false)
+        .await
+        .unwrap();
+    let original_owner_fd = nic.mobile_fd_owner.as_ref().unwrap().as_raw_fd();
+    assert!(nic.is_valid());
+    assert!(nic.dispatcher.is_some());
+
+    let replace_err = nic
+        .ensure_dispatcher_for_mobile(unpollable.as_raw_fd(), true)
+        .await;
+    assert!(replace_err.is_err());
+    assert!(
+        nic.is_valid(),
+        "failed replace_tun_fd must not invalidate shared virtual nic"
+    );
+    assert!(
+        nic.dispatcher.is_some(),
+        "failed replace_tun_fd must preserve active dispatcher"
+    );
+    assert_eq!(
+        nic.mobile_fd_owner.as_ref().unwrap().as_raw_fd(),
+        original_owner_fd,
+        "failed replace_tun_fd must keep existing mobile_fd_owner intact"
+    );
+
+    // Subsequent valid fd swap succeeds on the preserved dispatcher.
+    nic.ensure_dispatcher_for_mobile(tun2.as_raw_fd(), true)
+        .await
+        .unwrap();
+    assert!(nic.is_valid());
+    assert!(nic.dispatcher.is_some());
+    assert_ne!(
+        nic.mobile_fd_owner.as_ref().unwrap().as_raw_fd(),
+        original_owner_fd
+    );
+
+    nic.shutdown_dispatcher().await;
+}
+
+#[test]
+fn narrow_local_proxy_link_prefixes_coexist_with_broader_mesh_routes_only() {
+    let proxy_id = uuid::Uuid::from_u128(1);
+    let mesh_id = uuid::Uuid::from_u128(2);
+    let proxy_claims = SharedIfConfigClaims {
+        ipv4_addresses: BTreeSet::from(["172.19.0.1/30".parse().unwrap()]),
+        ipv6_addresses: BTreeSet::from(["fdfe:dcba:9876::1/126".parse().unwrap()]),
+        ipv4_routes: BTreeSet::from([
+            SharedIpv4Route::new("0.0.0.0".parse().unwrap(), 0, None),
+            SharedIpv4Route::new("172.19.0.2".parse().unwrap(), 32, None),
+        ]),
+        ipv6_routes: BTreeSet::from([SharedIpv6Route::new("::".parse().unwrap(), 0, None)]),
+        mtu: None,
+    };
+    let mesh_broad_routes = SharedIfConfigClaims {
+        ipv4_addresses: BTreeSet::from(["10.144.144.2/24".parse().unwrap()]),
+        ipv4_routes: BTreeSet::from([
+            SharedIpv4Route::new("172.16.0.0".parse().unwrap(), 12, None),
+            SharedIpv4Route::new("172.19.0.0".parse().unwrap(), 24, None),
+        ]),
+        ipv6_routes: BTreeSet::from([
+            SharedIpv6Route::new("fc00::".parse().unwrap(), 7, None),
+            SharedIpv6Route::new("fd00::".parse().unwrap(), 8, None),
+        ]),
+        ..Default::default()
+    };
+
+    // Both registration orders must succeed.
+    for (first_id, first_claims, second_id, second_claims) in [
+        (proxy_id, &proxy_claims, mesh_id, &mesh_broad_routes),
+        (mesh_id, &mesh_broad_routes, proxy_id, &proxy_claims),
+    ] {
+        let mut ifcfg = SharedIfConfig::default();
+        ifcfg.apply_member_claims(first_id, first_claims.clone());
+        assert!(
+            ifcfg.ensure_disjoint(second_id, second_claims).is_ok(),
+            "narrow local proxy link prefixes must coexist with strictly broader Mesh routes"
+        );
+    }
+
+    // Equal-prefix route and exact-address conflicts MUST still be rejected.
+    let mut with_proxy = SharedIfConfig::default();
+    with_proxy.apply_member_claims(proxy_id, proxy_claims);
+    for conflicting in [
+        SharedIfConfigClaims {
+            ipv4_routes: BTreeSet::from([SharedIpv4Route::new(
+                "172.19.0.0".parse().unwrap(),
+                30,
+                None,
+            )]),
+            ..Default::default()
+        },
+        SharedIfConfigClaims {
+            ipv4_routes: BTreeSet::from([SharedIpv4Route::new(
+                "172.19.0.2".parse().unwrap(),
+                32,
+                None,
+            )]),
+            ..Default::default()
+        },
+        SharedIfConfigClaims {
+            ipv4_addresses: BTreeSet::from(["172.19.0.1/30".parse().unwrap()]),
+            ..Default::default()
+        },
+        SharedIfConfigClaims {
+            ipv4_addresses: BTreeSet::from(["172.19.0.5/24".parse().unwrap()]),
+            ..Default::default()
+        },
+        SharedIfConfigClaims {
+            ipv6_routes: BTreeSet::from([SharedIpv6Route::new(
+                "fdfe:dcba:9876::".parse().unwrap(),
+                126,
+                None,
+            )]),
+            ..Default::default()
+        },
+        SharedIfConfigClaims {
+            ipv6_addresses: BTreeSet::from(["fdfe:dcba:9876::2/126".parse().unwrap()]),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            with_proxy.ensure_disjoint(mesh_id, &conflicting).is_err(),
+            "conflict must be rejected for {conflicting:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn update_active_mobile_member_claims_updates_in_place_without_detaching() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixStream;
+
+    let (tun, _peer) = UnixStream::pair().unwrap();
+    let mut registry = SharedVirtualNicRegistry::new();
+    let member = create_member(&mut registry, "", 1300, None);
+    let member_id = member.member_id;
+    {
+        let mut nic = member.shared_nic.lock().await;
+        nic.attach_member_registration(member_id, member.registration.registration_id)
+            .await
+            .unwrap();
+        nic.ensure_dispatcher_for_mobile(tun.as_raw_fd(), false)
+            .await
+            .unwrap();
+        nic.apply_member_claims(member_id, address_claims("10.144.144.2/24"), false)
+            .await
+            .unwrap();
+    }
+
+    let mut updated = address_claims("10.144.144.2/24");
+    updated
+        .ipv4_routes
+        .insert(SharedIpv4Route::new("10.0.2.0".parse().unwrap(), 23, None));
+    assert!(
+        registry
+            .update_active_mobile_member_claims(member_id, updated.clone())
+            .await
+            .unwrap()
+    );
+    let nic = member.shared_nic.lock().await;
+    assert!(nic.is_valid());
+    assert!(nic.dispatcher.is_some());
+    assert_eq!(
+        nic.ifcfg.claims_of(member_id).ipv4_routes,
+        updated.ipv4_routes
+    );
+    drop(nic);
+
+    member.detach_for_mobile().await;
+}

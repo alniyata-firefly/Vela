@@ -281,6 +281,7 @@ message PeerFeatureFlag {
   bool ipv6_public_addr_provider = 11;
   bool support_cleartext_on_tls = 12;
   bool is_proxy_exit = 13;
+  bool e2e_fec = 14;
 }
 
 enum SocketType {

@@ -27,6 +27,7 @@ export function SettingsPanel({
   snapshot,
   localProxyConfig,
   proxyBusy,
+  remoteManaged = false,
   onProxyConfigChange,
   initialSection = 'general',
 }: {
@@ -34,7 +35,8 @@ export function SettingsPanel({
   snapshot: SessionSnapshot;
   localProxyConfig: LocalProxyConfig;
   proxyBusy: boolean;
-  onProxyConfigChange: (next: LocalProxyConfig) => Promise<void>;
+  remoteManaged?: boolean;
+  onProxyConfigChange: (next: LocalProxyConfig) => Promise<boolean>;
   initialSection?: 'general' | 'proxy';
 }) {
   const { t, i18n } = useTranslation('client');
@@ -45,6 +47,9 @@ export function SettingsPanel({
   const [aboutOpen, setAboutOpen] = useState(false);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [draft, setDraft] = useState<Mode>(() => structuredClone(snapshot.mode));
+  const [rpcPortText, setRpcPortText] = useState(() =>
+    String(snapshot.mode.mode === 'normal' ? (snapshot.mode.rpc_listen_port ?? 15999) : 15999),
+  );
   const [address, setAddress] = useState('');
   const [token, setToken] = useState('');
   const [publicKey, setPublicKey] = useState('');
@@ -59,6 +64,9 @@ export function SettingsPanel({
   const showManagementDeviceId = snapshot.mode.mode === 'normal' && !!snapshot.mode.config_server_url;
   const connectionStatus = managementStatus(snapshot);
   const controlsBusy = snapshot.busy || modePreparing;
+  const parsedRpcPort = /^\d+$/.test(rpcPortText.trim()) ? Number(rpcPortText.trim()) : Number.NaN;
+  const isValidRpcPort = Number.isInteger(parsedRpcPort) && parsedRpcPort >= 1 && parsedRpcPort <= 65535;
+  const normalRpcPortInvalid = draft.mode === 'normal' && !!draft.enable_rpc_port_listen && !isValidRpcPort;
 
   useEffect(() => {
     let active = true;
@@ -133,6 +141,7 @@ export function SettingsPanel({
   const openMode = async (service = false) => {
     const fresh = structuredClone(snapshot.mode);
     setDraft(fresh);
+    setRpcPortText(String(fresh.mode === 'normal' ? (fresh.rpc_listen_port ?? 15999) : 15999));
     if (service) await switchMode('service', fresh);
     setModeOpen(true);
   };
@@ -161,6 +170,8 @@ export function SettingsPanel({
         remote_rpc_address: 'remote_rpc_address' in current ? current.remote_rpc_address : 'tcp://127.0.0.1:15999',
       });
     } else {
+      const nextPort = current.mode === 'normal' ? (current.rpc_listen_port ?? 15999) : 15999;
+      setRpcPortText(String(nextPort));
       setDraft({
         ...current,
         mode: 'normal',
@@ -193,6 +204,8 @@ export function SettingsPanel({
         <ProxySettingsSection
           config={localProxyConfig}
           busy={proxyBusy}
+          platform={snapshot.platform}
+          remoteManaged={remoteManaged}
           onConfigChange={onProxyConfigChange}
         />
       ) : (
@@ -373,7 +386,23 @@ export function SettingsPanel({
             </Button>
             <Button
               busy={controlsBusy}
-              onClick={() => void runOperation(() => session.applyMode(draft), () => setModeOpen(false))}
+              disabled={controlsBusy || normalRpcPortInvalid}
+              onClick={() => {
+                if (draft.mode === 'normal' && draft.enable_rpc_port_listen) {
+                  if (!isValidRpcPort) {
+                    notice('RPC 端口需为 1-65535 之间的整数', 'error');
+                    return;
+                  }
+                  const nextDraft: Mode = {
+                    ...draft,
+                    rpc_listen_port: parsedRpcPort,
+                    rpc_portal: `tcp://0.0.0.0:${parsedRpcPort}`,
+                  };
+                  void runOperation(() => session.applyMode(nextDraft), () => setModeOpen(false));
+                  return;
+                }
+                void runOperation(() => session.applyMode(draft), () => setModeOpen(false));
+              }}
             >
               {t('save')}
             </Button>
@@ -401,7 +430,13 @@ export function SettingsPanel({
                 checked={!!draft.enable_rpc_port_listen}
                 onChange={event => {
                   const enabled = event.target.checked;
-                  const port = draft.rpc_listen_port || 15999;
+                  const port =
+                    Number.isInteger(draft.rpc_listen_port) &&
+                    (draft.rpc_listen_port as number) >= 1 &&
+                    (draft.rpc_listen_port as number) <= 65535
+                      ? (draft.rpc_listen_port as number)
+                      : 15999;
+                  setRpcPortText(String(port));
                   setDraft({
                     ...draft,
                     enable_rpc_port_listen: enabled,
@@ -413,18 +448,28 @@ export function SettingsPanel({
               {t('rpcListen')}
             </label>
             {draft.enable_rpc_port_listen && (
-              <Field label={t('rpcPort')}>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={draft.rpc_listen_port ?? 15999}
-                  onChange={event => {
-                    const port = Number(event.target.value);
-                    setDraft({ ...draft, rpc_listen_port: port, rpc_portal: `tcp://0.0.0.0:${port}` });
-                  }}
-                />
-              </Field>
+              <>
+                <Field label={t('rpcPort')}>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={rpcPortText}
+                    onChange={event => {
+                      const raw = event.target.value;
+                      setRpcPortText(raw);
+                      const trimmed = raw.trim();
+                      if (/^\d+$/.test(trimmed)) {
+                        const port = Number(trimmed);
+                        if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+                          setDraft({ ...draft, rpc_listen_port: port, rpc_portal: `tcp://0.0.0.0:${port}` });
+                        }
+                      }
+                    }}
+                  />
+                </Field>
+                {normalRpcPortInvalid && <Alert tone="error">RPC 端口需为 1-65535 之间的整数</Alert>}
+              </>
             )}
           </>
         )}

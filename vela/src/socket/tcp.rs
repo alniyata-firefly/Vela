@@ -335,6 +335,12 @@ pub(crate) async fn create_tcp_socket(
             Ok(socket)
         })?;
     protect_native_socket(&SockRef::from(&socket), bind_options.need_protect).await?;
+    #[cfg(target_os = "android")]
+    if bind_options.need_protect && !remote_addr.ip().is_loopback() {
+        crate::socket::android_net::bind_socket_to_primary_network_best_effort(&SockRef::from(
+            &socket,
+        ));
+    }
     Ok(socket)
 }
 

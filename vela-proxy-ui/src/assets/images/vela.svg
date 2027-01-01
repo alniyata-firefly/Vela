@@ -1,0 +1,17 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="vela-bg" x1="4" y1="2" x2="32" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b6fd8" />
+      <stop offset="100%" stop-color="#5b6cf9" />
+    </linearGradient>
+  </defs>
+  <rect width="36" height="36" rx="10" fill="url(#vela-bg)" />
+  <path d="M19.2 9.0C13.7 12.7 10.5 18.2 9.6 24.8C15.1 23.2 21.0 22.8 26.6 23.3C25.2 17.6 22.7 12.5 19.2 9.0Z" fill="#ffffff" fill-opacity="0.18" />
+  <path d="M17.5 10.2C13.2 13.6 10.7 18.2 9.8 23.1" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round" />
+  <path d="M20.5 10.6C23.1 13.9 25.0 17.7 26.1 21.6" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round" />
+  <path d="M11.6 24.4C16.0 23.2 20.6 22.9 24.8 23.3" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" />
+  <path d="M18.9 11.1L16.9 23.2" stroke="#ffffff" stroke-width="1.55" stroke-linecap="round" />
+  <circle cx="19.2" cy="9.0" r="2.2" fill="#ffffff" />
+  <circle cx="9.7" cy="24.8" r="1.95" fill="#ffffff" />
+  <circle cx="26.6" cy="23.4" r="1.95" fill="#ffffff" />
+</svg>

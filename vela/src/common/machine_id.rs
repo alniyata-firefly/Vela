@@ -66,6 +66,23 @@ fn resolve_machine_id_state_file(state_dir: Option<&Path>) -> anyhow::Result<Pat
     Ok(state_dir.join("machine_id"))
 }
 
+pub fn default_vela_state_dir() -> anyhow::Result<PathBuf> {
+    default_machine_id_state_dir()
+}
+
+pub fn resolve_proxy_state_dir(
+    state_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(dir) = state_dir.filter(|path| !path.as_os_str().is_empty()) {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(dir) = config_dir.filter(|path| !path.as_os_str().is_empty()) {
+        return Ok(dir.to_path_buf());
+    }
+    default_vela_state_dir()
+}
+
 fn non_empty_os_string(value: Option<OsString>) -> Option<OsString> {
     value.filter(|value| !value.is_empty())
 }
@@ -592,5 +609,27 @@ mod tests {
         assert!(should_attempt_legacy_machine_uid_migration(
             &empty_dir.join("machine_id")
         ));
+    }
+
+    #[test]
+    fn test_resolve_proxy_state_dir_priority_order() {
+        let state_dir = PathBuf::from("/tmp/vela-explicit-state");
+        let config_dir = PathBuf::from("/tmp/vela-explicit-config");
+        assert_eq!(
+            resolve_proxy_state_dir(Some(state_dir.as_path()), Some(config_dir.as_path())).unwrap(),
+            state_dir
+        );
+        assert_eq!(
+            resolve_proxy_state_dir(Some(Path::new("")), Some(config_dir.as_path())).unwrap(),
+            config_dir
+        );
+        assert_eq!(
+            resolve_proxy_state_dir(None, Some(config_dir.as_path())).unwrap(),
+            config_dir
+        );
+        assert_eq!(
+            resolve_proxy_state_dir(None, None).unwrap(),
+            default_vela_state_dir().unwrap()
+        );
     }
 }

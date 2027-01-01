@@ -10,6 +10,7 @@ import {
   type LocalProxyConfig,
 } from '../../native/local_proxy';
 import { copyText } from '../../native/bridge';
+import { validateProxyCidrSettings } from '../lib/proxy-helpers';
 import { Alert, Button, Dialog, Field, Panel, useNotice } from './ui';
 
 const PROBE_URL_PRESETS: Array<{ label: string; url: string }> = [
@@ -31,6 +32,7 @@ const REMOTE_DNS_PRESETS: Array<{ label: string; value: string }> = [
 ];
 
 interface SettingsDraft {
+  tunEnabled: boolean;
   tunMtu: number;
   enableIpv6: boolean;
   enableUdp: boolean;
@@ -64,6 +66,7 @@ interface SettingsDraft {
 function buildSettingsDraft(config: LocalProxyConfig): SettingsDraft {
   const c = normalizeLocalProxyConfig(config);
   return {
+    tunEnabled: c.network.tunEnabled,
     tunMtu: c.network.tunMtu,
     enableIpv6: c.network.enableIpv6,
     enableUdp: c.network.enableUdp,
@@ -98,16 +101,21 @@ function buildSettingsDraft(config: LocalProxyConfig): SettingsDraft {
 export function ProxySettingsSection({
   config,
   busy,
+  platform,
+  remoteManaged = false,
   onConfigChange,
 }: {
   config: LocalProxyConfig;
   busy: boolean;
-  onConfigChange: (next: LocalProxyConfig) => Promise<void>;
+  platform?: string;
+  remoteManaged?: boolean;
+  onConfigChange: (next: LocalProxyConfig) => Promise<boolean>;
 }) {
   const notice = useNotice();
   const [saving, setSaving] = useState(false);
   const [settingsDraft, setSettingsDraft] = useState<SettingsDraft>(() => buildSettingsDraft(config));
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const [validationError, setValidationError] = useState('');
 
   const [backupDialogOpen, setBackupDialogOpen] = useState(false);
   const [backupText, setBackupText] = useState('');
@@ -161,6 +169,7 @@ export function ProxySettingsSection({
   const updateDraft = <K extends keyof SettingsDraft>(key: K, value: SettingsDraft[K]) => {
     setSettingsDraft(prev => ({ ...prev, [key]: value }));
     setSettingsDirty(true);
+    setValidationError('');
   };
 
   const currentBypassAppSet = useMemo(
@@ -204,6 +213,23 @@ export function ProxySettingsSection({
 
   const handleSaveSettings = async (event?: FormEvent) => {
     event?.preventDefault();
+    const customBypassCidrs = settingsDraft.customBypassCidrsText
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const fakeipV4Range = settingsDraft.fakeipV4Range.trim() || '198.18.0.0/15';
+    const fakeipV6Range = settingsDraft.fakeipV6Range.trim() || 'fc00:f853:ccd:e793::/64';
+    const cidrError = validateProxyCidrSettings({
+      customBypassCidrs,
+      fakeipV4Range,
+      fakeipV6Range,
+    });
+    if (cidrError) {
+      setValidationError(cidrError);
+      notice(cidrError, 'error');
+      return;
+    }
+    setValidationError('');
     setSaving(true);
     try {
       const next: LocalProxyConfig = normalizeLocalProxyConfig({
@@ -218,11 +244,9 @@ export function ProxySettingsSection({
           enableIpv6: settingsDraft.enableIpv6,
           enableUdp: settingsDraft.enableUdp,
           allowInsecure: settingsDraft.allowInsecure,
+          tunEnabled: settingsDraft.tunEnabled,
           tunMtu: Number(settingsDraft.tunMtu) || 9000,
-          customBypassCidrs: settingsDraft.customBypassCidrsText
-            .split(/\r?\n/)
-            .map(s => s.trim())
-            .filter(Boolean),
+          customBypassCidrs,
         },
         inbound: {
           enabled: settingsDraft.inboundEnabled,
@@ -243,15 +267,16 @@ export function ProxySettingsSection({
           upstreamStrategy: settingsDraft.dnsUpstreamStrategy,
           domesticServer: parseDnsUpstreamList(settingsDraft.domesticServer, '223.5.5.5').join('\n'),
           remoteServer: parseDnsUpstreamList(settingsDraft.remoteServer, 'https://dns.google/dns-query').join('\n'),
-          fakeipV4Range: settingsDraft.fakeipV4Range.trim() || '198.18.0.0/15',
-          fakeipV6Range: settingsDraft.fakeipV6Range.trim() || 'fc00:f853:ccd:e793::/64',
+          fakeipV4Range,
+          fakeipV6Range,
           fakeipTtlSecs: Number(settingsDraft.fakeipTtlSecs) || 5,
           hijackPort53: settingsDraft.hijackPort53,
           snifferEnabled: settingsDraft.snifferEnabled,
           reverseMapping: settingsDraft.reverseMapping,
         },
       });
-      await onConfigChange(next);
+      const ok = await onConfigChange(next);
+      if (!ok) return;
       setSettingsDirty(false);
       notice('代理设置已保存并应用');
     } finally {
@@ -260,41 +285,70 @@ export function ProxySettingsSection({
   };
 
   const handleResetSettings = async () => {
-    const defaults = defaultLocalProxyConfig();
-    const next: LocalProxyConfig = {
-      ...config,
-      bypassLan: defaults.bypassLan,
-      perAppEnabled: defaults.perAppEnabled,
-      network: defaults.network,
-      inbound: defaults.inbound,
-      probe: defaults.probe,
-      dns: defaults.dns,
-    };
-    setSettingsDraft(buildSettingsDraft(next));
-    setSettingsDirty(false);
-    await onConfigChange(next);
-    notice('已恢复默认代理设置');
+    setSaving(true);
+    try {
+      const defaults = defaultLocalProxyConfig();
+      const next: LocalProxyConfig = {
+        ...config,
+        bypassLan: defaults.bypassLan,
+        perAppEnabled: defaults.perAppEnabled,
+        network: defaults.network,
+        inbound: defaults.inbound,
+        probe: defaults.probe,
+        dns: defaults.dns,
+      };
+      const ok = await onConfigChange(next);
+      if (!ok) return;
+      setSettingsDraft(buildSettingsDraft(next));
+      setSettingsDirty(false);
+      setValidationError('');
+      setResetConfirmOpen(false);
+      notice('已恢复默认代理设置');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleImportBackupJson = async (event: FormEvent) => {
     event.preventDefault();
     setBackupError('');
+    let next: LocalProxyConfig;
     try {
       const parsed = JSON.parse(backupText) as Partial<LocalProxyConfig>;
-      const next = normalizeLocalProxyConfig(parsed);
-      await onConfigChange(next);
-      setSettingsDraft(buildSettingsDraft(next));
-      setSettingsDirty(false);
-      setBackupDialogOpen(false);
-      notice('已导入本地代理备份配置');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('invalid');
+      }
+      next = normalizeLocalProxyConfig(parsed);
     } catch {
       setBackupError('JSON 格式无效，请检查后重试');
+      return;
+    }
+    setSaving(true);
+    try {
+      const ok = await onConfigChange(next);
+      if (!ok) {
+        setBackupError('配置应用失败，请重试');
+        return;
+      }
+      setSettingsDraft(buildSettingsDraft(next));
+      setSettingsDirty(false);
+      setValidationError('');
+      setBackupDialogOpen(false);
+      notice('已导入本地代理备份配置');
+    } finally {
+      setSaving(false);
     }
   };
 
   return (
     <>
       <form className="form-stack" onSubmit={event => void handleSaveSettings(event)}>
+        {remoteManaged && (
+          <Alert tone="info">
+            <span>当前代理策略由控制器远程托管，本地基线修改将在解除远程覆盖后生效。</span>
+          </Alert>
+        )}
+        {validationError && <Alert tone="error">{validationError}</Alert>}
         {settingsDirty && (
           <div className="proxy-settings-toolbar sticky">
             <Button type="submit" icon="check" tone="primary" busy={busy || saving}>
@@ -317,6 +371,16 @@ export function ProxySettingsSection({
             </Field>
           </div>
           <div className="form-stack setting-actions">
+            {platform !== 'android' && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={settingsDraft.tunEnabled}
+                  onChange={event => updateDraft('tunEnabled', event.target.checked)}
+                />
+                启用系统 TUN 透明代理
+              </label>
+            )}
             <label className="check-row">
               <input
                 type="checkbox"
@@ -767,10 +831,7 @@ export function ProxySettingsSection({
             <Button
               tone="danger"
               busy={busy || saving}
-              onClick={() => {
-                setResetConfirmOpen(false);
-                void handleResetSettings();
-              }}
+              onClick={() => void handleResetSettings()}
             >
               确认恢复
             </Button>

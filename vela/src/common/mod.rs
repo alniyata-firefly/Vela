@@ -24,7 +24,9 @@ pub(crate) mod uplink;
 #[cfg(feature = "upnp")]
 pub mod upnp;
 
-pub use machine_id::{MachineIdOptions, resolve_machine_id};
+pub use machine_id::{
+    MachineIdOptions, default_vela_state_dir, resolve_machine_id, resolve_proxy_state_dir,
+};
 
 pub fn shrink_dashmap<K: Eq + std::hash::Hash, V>(
     map: &dashmap::DashMap<K, V>,

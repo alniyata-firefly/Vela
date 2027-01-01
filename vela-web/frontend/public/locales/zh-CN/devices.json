@@ -67,6 +67,8 @@
     "loading": "正在读取实例",
     "checkPermissions": "正在核对权限",
     "readOnly": "只读配置",
+    "internalProxy": "内置代理实例（只读）",
+    "internalProxyName": "设备代理实例",
     "deviceManaged": "设备实例",
     "none": "还没有网络实例",
     "noneDetail": "创建独立实例，或在中央网络中将此设备加入为成员。",

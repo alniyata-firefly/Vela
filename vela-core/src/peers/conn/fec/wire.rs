@@ -25,7 +25,7 @@ pub(super) enum FrameKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FecFeedback {
+pub(crate) struct FecFeedback {
     pub acked_highest: u64,
     pub loss_permille: u16,
     pub max_burst: u8,
@@ -244,7 +244,10 @@ mod tests {
             | PacketType::RelayHandshakeAck
             | PacketType::DataWithKcpSrcModified
             | PacketType::DataWithQuicSrcModified
-            | PacketType::DataVnet => assert!((kind as u8) < SOURCE),
+            | PacketType::DataVnet
+            | PacketType::FecSource
+            | PacketType::FecRepair
+            | PacketType::FecFeedback => assert!((kind as u8) < SOURCE),
         };
         for kind in [
             PacketType::Invalid,
@@ -270,6 +273,9 @@ mod tests {
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
             PacketType::DataVnet,
+            PacketType::FecSource,
+            PacketType::FecRepair,
+            PacketType::FecFeedback,
         ] {
             check(kind);
         }
@@ -337,6 +343,9 @@ mod tests {
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
             PacketType::DataVnet,
+            PacketType::FecSource,
+            PacketType::FecRepair,
+            PacketType::FecFeedback,
         ] {
             control.mut_peer_manager_header().unwrap().packet_type = kind as u8;
             assert!(parse_source(&wrap_source(0, &control), 1400).is_none());

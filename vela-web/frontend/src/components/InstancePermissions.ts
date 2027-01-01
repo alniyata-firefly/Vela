@@ -1,6 +1,8 @@
 import { ConfigFilePermission, type NetworkMeta } from '../../../frontend-lib/src/modules/api';
+import { isLocalProxyInstanceId } from '../lib/device-proxy';
 
 export type InstanceControl = {
+  id?: string;
   meta?: NetworkMeta & { instance_name?: string };
   centralName?: string;
 };
@@ -14,13 +16,16 @@ export function normalizeInstanceMeta(value: NetworkMeta | undefined): InstanceC
 }
 
 export function canEditInstance(row?: InstanceControl): boolean {
+  if (isLocalProxyInstanceId(row?.id)) return false;
   return !!row?.meta && !row.centralName && ConfigFilePermission.isEditable(row.meta.config_permission ?? 0);
 }
 
 export function canDeleteInstance(row?: InstanceControl): boolean {
+  if (isLocalProxyInstanceId(row?.id)) return false;
   return !!row?.meta && !row.centralName && ConfigFilePermission.isDeletable(row.meta.config_permission ?? 0);
 }
 
 export function canChangeInstanceState(row: InstanceControl | undefined, disabled: boolean): boolean {
+  if (isLocalProxyInstanceId(row?.id)) return false;
   return disabled ? canDeleteInstance(row) : canEditInstance(row);
 }

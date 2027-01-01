@@ -1,4 +1,5 @@
 use std::{
+    net::Ipv6Addr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -75,17 +76,43 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     )
 }
 
+pub(crate) fn is_on_link_ula(remote: Ipv6Addr, local_prefixes: &[(Ipv6Addr, u8)]) -> bool {
+    if !remote.is_unique_local() {
+        return false;
+    }
+    let remote_bits = u128::from(remote);
+    local_prefixes.iter().any(|&(prefix_ip, prefix_len)| {
+        if !prefix_ip.is_unique_local() || !(1..=128).contains(&prefix_len) {
+            return false;
+        }
+        let shift = 128 - u32::from(prefix_len);
+        (remote_bits >> shift) == (u128::from(prefix_ip) >> shift)
+    })
+}
+
+#[cfg(test)]
 fn preferred_conn_sort_key(
     latency_us: u64,
     is_hole_punched: bool,
     is_ipv6: bool,
     confirmed: bool,
 ) -> (u8, u64) {
-    let rank = match (confirmed, is_ipv6, is_hole_punched) {
-        (true, true, _) => 0,
-        (true, false, _) => 1,
-        (false, _, false) => 2,
-        (false, _, true) => 3,
+    preferred_conn_sort_key_with_scope(latency_us, is_hole_punched, is_ipv6, false, confirmed)
+}
+
+fn preferred_conn_sort_key_with_scope(
+    latency_us: u64,
+    is_hole_punched: bool,
+    is_ipv6: bool,
+    is_ula: bool,
+    confirmed: bool,
+) -> (u8, u64) {
+    let rank = match (confirmed, is_ipv6, is_ula, is_hole_punched) {
+        (true, true, false, _) => 0,
+        (true, true, true, _) => 1,
+        (true, false, _, _) => 2,
+        (false, _, _, false) => 3,
+        (false, _, _, true) => 4,
     };
     (rank, latency_us)
 }
@@ -96,12 +123,37 @@ fn preferred_key(conn: &PeerConn) -> (u8, u64) {
         u64::from(conn.get_jitter_us()),
         conn.get_loss_rate_pct(),
     );
-    preferred_conn_sort_key(
+    let remote_v6 = conn.remote_ipv6_addr();
+    preferred_conn_sort_key_with_scope(
         cost,
         conn.is_hole_punched(),
-        conn.uses_ipv6_underlay(),
+        remote_v6.is_some(),
+        remote_v6.is_some_and(|ip| ip.is_unique_local()),
         conn.has_confirmed_liveness(),
     )
+}
+
+fn compute_live_conn_flags(conns: &ConnMap) -> (bool, bool) {
+    let mut has_live = false;
+    let mut all_gso = true;
+    let mut all_cleartext_tls = true;
+    for entry in conns.iter() {
+        let conn = entry.value();
+        if conn.is_closed() {
+            continue;
+        }
+        has_live = true;
+        if !conn.supports_tunnel_gso() {
+            all_gso = false;
+        }
+        if !conn.supports_cleartext_on_tls() {
+            all_cleartext_tls = false;
+        }
+        if !all_gso && !all_cleartext_tls {
+            break;
+        }
+    }
+    (has_live && all_gso, has_live && all_cleartext_tls)
 }
 
 pub struct Peer {
@@ -184,17 +236,9 @@ impl Peer {
                                         default_conn_copy.store(None);
                                     }
                                 }
-                                let gso_ok = !conns_copy.is_empty()
-                                    && conns_copy
-                                        .iter()
-                                        .filter(|e| !e.value().is_closed())
-                                        .all(|e| e.value().supports_tunnel_gso());
+                                let (gso_ok, cleartext_tls_ok) =
+                                    compute_live_conn_flags(&conns_copy);
                                 supports_tunnel_gso_copy.store(gso_ok, Ordering::Release);
-                                let cleartext_tls_ok = !conns_copy.is_empty()
-                                    && conns_copy
-                                        .iter()
-                                        .filter(|e| !e.value().is_closed())
-                                        .all(|e| e.value().supports_cleartext_on_tls());
                                 supports_cleartext_on_tls_copy
                                     .store(cleartext_tls_ok, Ordering::Release);
                                 removed_conn
@@ -349,19 +393,8 @@ impl Peer {
         let conn = Arc::new(conn);
         let conn_gso = conn.supports_tunnel_gso();
         self.conns.insert(conn.get_conn_id(), conn);
-        let all_gso = !self.conns.is_empty()
-            && self
-                .conns
-                .iter()
-                .filter(|e| !e.value().is_closed())
-                .all(|e| e.value().supports_tunnel_gso());
+        let (all_gso, all_cleartext_tls) = compute_live_conn_flags(&self.conns);
         self.supports_tunnel_gso.store(all_gso, Ordering::Release);
-        let all_cleartext_tls = !self.conns.is_empty()
-            && self
-                .conns
-                .iter()
-                .filter(|e| !e.value().is_closed())
-                .all(|e| e.value().supports_cleartext_on_tls());
         self.supports_cleartext_on_tls
             .store(all_cleartext_tls, Ordering::Release);
         if conn_gso {
@@ -435,6 +468,24 @@ impl Peer {
     fn select_parallel_reality_lane(&self, bucket: usize) -> Option<ArcPeerConn> {
         let flags = self.context.flags();
         let prefer_v6 = flags.enable_ipv6 && flags.prefer_ipv6;
+        let overall_best = self
+            .conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .min_by_key(|entry| {
+                let c = entry.value();
+                if prefer_v6 {
+                    (preferred_key(c), c.get_conn_id().as_u128())
+                } else {
+                    (conn_selection_key(c), c.get_conn_id().as_u128())
+                }
+            })?
+            .value()
+            .clone();
+        if overall_best.tunnel_type() != Some("reality") {
+            return None;
+        }
+
         let mut candidates: Vec<ArcPeerConn> = self
             .conns
             .iter()
@@ -447,16 +498,7 @@ impl Peer {
             return None;
         }
 
-        let best = candidates
-            .iter()
-            .min_by_key(|c| {
-                if prefer_v6 {
-                    (preferred_key(c), c.get_conn_id().as_u128())
-                } else {
-                    (conn_selection_key(c), c.get_conn_id().as_u128())
-                }
-            })?
-            .clone();
+        let best = overall_best;
         let best_v6 = best.uses_ipv6_underlay();
         let best_loss = best.get_loss_rate_pct();
         let best_cost = conn_selection_key(&best).1;
@@ -527,34 +569,39 @@ impl Peer {
         }
     }
 
-    /// 仅当没有可选的可用连接时返回未发送的原始报文。
-    pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
-        if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
-            self.data_active.store(true, Ordering::Relaxed);
-        }
+    pub(crate) fn pick_direct_conn_for_msg(&self, msg: &ZCPacket) -> Option<ArcPeerConn> {
         if let Some(key) = msg.flow_hash
             && self.conns.len() > 1
         {
-            let Some(conn) = self.select_flow_conn(key) else {
-                return Ok(Some(msg));
-            };
-            conn.send_msg(msg).await?;
-            return Ok(None);
+            return self.select_flow_conn(key);
         }
         let default_conn = self.default_conn.load();
         if let Some(conn) = default_conn.as_ref()
             && !conn.is_closed()
         {
-            conn.send_msg(msg).await?;
-            return Ok(None);
+            return Some(conn.clone());
         }
         drop(default_conn);
+        self.select_conn()
+    }
 
-        let Some(conn) = self.select_conn() else {
+    pub(crate) async fn send_msg_on_conn(
+        &self,
+        conn: &ArcPeerConn,
+        msg: ZCPacket,
+    ) -> Result<(), Error> {
+        if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
+            self.data_active.store(true, Ordering::Relaxed);
+        }
+        conn.send_msg(msg).await
+    }
+
+    /// 仅当没有可选的可用连接时返回未发送的原始报文。
+    pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
+        let Some(conn) = self.pick_direct_conn_for_msg(&msg) else {
             return Ok(Some(msg));
         };
-        conn.send_msg(msg).await?;
-
+        self.send_msg_on_conn(&conn, msg).await?;
         Ok(None)
     }
 
@@ -572,6 +619,12 @@ impl Peer {
 
     pub(crate) fn supports_cleartext_on_tls(&self) -> bool {
         self.supports_cleartext_on_tls.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn conn_supports_cleartext_on_tls(&self, conn_id: PeerConnId) -> bool {
+        self.conns
+            .get(&conn_id)
+            .is_some_and(|conn| conn.value().supports_cleartext_on_tls())
     }
 
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
@@ -625,6 +678,48 @@ impl Peer {
         self.conns
             .iter()
             .any(|entry| !entry.value().is_closed() && entry.value().uses_ipv6_underlay())
+    }
+
+    pub fn has_preferred_ipv6_connection(&self, local_ula_prefixes: &[(Ipv6Addr, u8)]) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed()
+                && conn.remote_ipv6_addr().is_some_and(|ip| {
+                    !ip.is_unique_local() || is_on_link_ula(ip, local_ula_prefixes)
+                })
+        })
+    }
+
+    pub(crate) fn active_conn_effective_pmtu(&self) -> Option<u16> {
+        if let Some(conn) = self.default_conn.load().as_ref()
+            && !conn.is_closed()
+            && let Some(mtu) = conn.effective_pmtu()
+        {
+            return Some(mtu);
+        }
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .filter_map(|entry| entry.value().effective_pmtu())
+            .min()
+    }
+
+    pub(crate) fn default_conn_is_udp(&self) -> bool {
+        if let Some(conn) = self.default_conn.load().as_ref()
+            && !conn.is_closed()
+        {
+            return conn.is_udp_tunnel();
+        }
+        self.conns
+            .iter()
+            .any(|entry| !entry.value().is_closed() && entry.value().is_udp_tunnel())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_default_conn_effective_pmtu(&self, mtu: u16) {
+        if let Some(conn) = self.default_conn.load().as_ref() {
+            conn.set_test_effective_pmtu(mtu);
+        }
     }
 
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
@@ -1227,5 +1322,154 @@ mod tests {
                 reality_ids[0].0
             );
         }
+
+        // Adding a faster direct udp:// connection must override parallel reality striping.
+        let (udp_client, _udp_server) =
+            connection_pair(context.clone(), "udp://198.51.100.2:11010").await;
+        let udp_id = udp_client.get_conn_id();
+        udp_client.record_latency_for_test(5_000);
+        peer.add_peer_conn(udp_client).await.unwrap();
+        peer.default_conn.store(None);
+        peer.flow_bindings.lock().buckets.clear();
+        for port in 2000..2032u16 {
+            assert_eq!(
+                peer.select_flow_conn(flow(port)).unwrap().get_conn_id(),
+                udp_id,
+                "faster non-reality udp:// conn must not be overridden by reality lanes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_only_conns_never_vacuously_enable_gso_or_cleartext_on_tls() {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(Flags {
+            disable_inner_encryption_on_tls: true,
+            ..Default::default()
+        }));
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer = Peer::new(2, sender, context.clone());
+
+        let (udp_conn, _udp_server) =
+            connection_pair(context.clone(), "udp://198.51.100.10:11010").await;
+        let udp_id = udp_conn.get_conn_id();
+        peer.add_peer_conn(udp_conn).await.unwrap();
+        assert!(!peer.supports_tunnel_gso());
+        assert!(!peer.supports_cleartext_on_tls());
+
+        // Mark the only connection closed while it is still present in `conns`.
+        peer.conns.get(&udp_id).unwrap().close_for_test();
+        let (all_gso, all_cleartext_tls) = compute_live_conn_flags(&peer.conns);
+        assert!(!all_gso, "closed-only conns must not vacuously enable GSO");
+        assert!(
+            !all_cleartext_tls,
+            "closed-only conns must not vacuously enable cleartext-on-TLS"
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_ipv6_connection_distinguishes_gua_on_link_ula_and_off_link_ula() {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(Flags {
+            enable_ipv6: true,
+            prefer_ipv6: true,
+            ..Default::default()
+        }));
+        let (client_tx, _client_rx) = create_packet_recv_chan();
+        let (server_tx, _server_rx) = create_packet_recv_chan();
+        let client = Peer::new(2, client_tx, context.clone());
+        let server = Peer::new(1, server_tx, context.clone());
+
+        let local_prefixes = vec![("fd00:2:2::1".parse::<Ipv6Addr>().unwrap(), 64u8)];
+
+        // Off-link ULA counts as a live IPv6 connection, but NOT as preferred IPv6.
+        let (off_link, remote_off_link) =
+            connection_pair(context.clone(), "udp://[fd00:3:1::1]:11010").await;
+        let off_link_id = off_link.get_conn_id();
+        off_link.record_test_latency(5_000);
+        client.add_peer_conn(off_link).await.unwrap();
+        server.add_peer_conn(remote_off_link).await.unwrap();
+        assert!(client.has_live_ipv6_connection());
+        assert!(!client.has_preferred_ipv6_connection(&local_prefixes));
+        assert_eq!(client.select_conn().unwrap().get_conn_id(), off_link_id);
+
+        // Once a GUA connection is added and confirmed, it satisfies preferred IPv6 and upgrades default_conn.
+        let (gua, remote_gua) =
+            connection_pair(context.clone(), "udp://[2408:8207::1]:11010").await;
+        let gua_id = gua.get_conn_id();
+        client.add_peer_conn(gua).await.unwrap();
+        server.add_peer_conn(remote_gua).await.unwrap();
+        assert!(client.has_preferred_ipv6_connection(&local_prefixes));
+        assert_eq!(
+            client.select_conn().unwrap().get_conn_id(),
+            off_link_id,
+            "unconfirmed GUA must not steal active traffic from confirmed ULA"
+        );
+        client
+            .conns
+            .get(&gua_id)
+            .unwrap()
+            .record_test_latency(20_000);
+        assert_eq!(
+            client.select_conn().unwrap().get_conn_id(),
+            gua_id,
+            "confirmed GUA must upgrade over confirmed ULA"
+        );
+
+        // On-link ULA matches local prefix and counts as preferred IPv6.
+        let on_link_prefixes = vec![("fd00:3:1::2".parse::<Ipv6Addr>().unwrap(), 64u8)];
+        let (client2_tx, _client2_rx) = create_packet_recv_chan();
+        let (server2_tx, _server2_rx) = create_packet_recv_chan();
+        let client2 = Peer::new(2, client2_tx, context.clone());
+        let server2 = Peer::new(1, server2_tx, context.clone());
+        let (on_link, remote_on_link) = connection_pair(context, "udp://[fd00:3:1::9]:11010").await;
+        client2.add_peer_conn(on_link).await.unwrap();
+        server2.add_peer_conn(remote_on_link).await.unwrap();
+        assert!(client2.has_preferred_ipv6_connection(&on_link_prefixes));
+        assert!(!client2.has_preferred_ipv6_connection(&local_prefixes));
+    }
+
+    #[tokio::test]
+    async fn active_conn_effective_pmtu_prefers_default_and_falls_back_to_min_live() {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (client_tx, _client_rx) = create_packet_recv_chan();
+        let (server_tx, _server_rx) = create_packet_recv_chan();
+        let client = Peer::new(2, client_tx, context.clone());
+        let server = Peer::new(1, server_tx, context.clone());
+
+        assert_eq!(client.active_conn_effective_pmtu(), None);
+
+        let (c1, s1) = connection_pair(context.clone(), "udp://198.51.100.1:11010").await;
+        let c1_id = c1.get_conn_id();
+        c1.record_test_latency(10_000);
+        client.add_peer_conn(c1).await.unwrap();
+        server.add_peer_conn(s1).await.unwrap();
+
+        let (c2, s2) = connection_pair(context, "udp://198.51.100.2:11010").await;
+        let c2_id = c2.get_conn_id();
+        c2.record_test_latency(50_000);
+        client.add_peer_conn(c2).await.unwrap();
+        server.add_peer_conn(s2).await.unwrap();
+
+        assert_eq!(client.active_conn_effective_pmtu(), None);
+
+        // No default_conn selected yet: picks minimum non-zero among live conns.
+        client
+            .conns
+            .get(&c1_id)
+            .unwrap()
+            .set_test_effective_pmtu(1380);
+        client
+            .conns
+            .get(&c2_id)
+            .unwrap()
+            .set_test_effective_pmtu(1298);
+        assert_eq!(client.active_conn_effective_pmtu(), Some(1298));
+
+        // Once default_conn (c1, lower latency) is selected, prefers default_conn's PMTU.
+        assert_eq!(client.select_conn().unwrap().get_conn_id(), c1_id);
+        assert_eq!(client.active_conn_effective_pmtu(), Some(1380));
+
+        // If default_conn has 0 (unprobed), falls back to minimum non-zero live conn.
+        client.conns.get(&c1_id).unwrap().set_test_effective_pmtu(0);
+        assert_eq!(client.active_conn_effective_pmtu(), Some(1298));
     }
 }

@@ -799,7 +799,7 @@ legend {
   flex-shrink: 0;
 }
 
-.status.online, .status.applied, .status.active, .status.bound {
+.status.online, .status.applied, .status.active, .status.bound, .status.enforced {
   color: var(--success);
   border-color: var(--success-border);
   background: var(--success-soft);
@@ -811,7 +811,7 @@ legend {
   background: var(--accent-soft);
 }
 
-.status.pending, .status.waiting_offline, .status.unbound {
+.status.pending, .status.waiting_offline, .status.unbound, .status.degraded, .status.unsupported_legacy_exit {
   color: var(--warning);
   border-color: var(--warning-border);
   background: var(--warning-soft);
@@ -821,6 +821,26 @@ legend {
   color: var(--danger);
   border-color: var(--danger-border);
   background: var(--danger-soft);
+}
+
+.status-stack {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.proxy-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--muted-soft);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .address-chip {

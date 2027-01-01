@@ -36,6 +36,9 @@ pub struct ManagementStatus {
 pub trait ManagementHost: Clone + Send + Sync + 'static {
     fn emit<S: serde::Serialize + Clone>(&self, event: &str, payload: S) -> anyhow::Result<()>;
     fn shared_tun(&self) -> bool;
+    fn has_other_active_tun(&self) -> bool {
+        false
+    }
     async fn observe_instance(&self, instance_id: Uuid);
 }
 
@@ -653,7 +656,8 @@ impl<H: ManagementHost> ApplicationClient<H> {
     }
 
     pub fn notify_vpn_stop_if_no_tun(&self, app: &H) -> Result<(), String> {
-        let has_tun = self.get_enabled_instances_with_tun_ids().any(|_| true);
+        let has_tun =
+            self.get_enabled_instances_with_tun_ids().any(|_| true) || app.has_other_active_tun();
         if has_tun && app.shared_tun() {
             app.emit("vpn_service_config_changed", "")
                 .map_err(|e| e.to_string())?;
@@ -1347,6 +1351,7 @@ mod tests {
     struct TestHost(
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         Arc<AtomicBool>,
+        Arc<AtomicBool>,
     );
     #[async_trait]
     impl ManagementHost for TestHost {
@@ -1357,6 +1362,9 @@ mod tests {
         }
         fn shared_tun(&self) -> bool {
             true
+        }
+        fn has_other_active_tun(&self) -> bool {
+            self.2.load(Ordering::SeqCst)
         }
         async fn observe_instance(&self, _: Uuid) {}
     }
@@ -1448,6 +1456,30 @@ mod tests {
         add(&client, PersistedConfigSource::User, false);
         client.notify_vpn_stop_if_no_tun(&host).unwrap();
         assert_eq!(*host.0.lock().unwrap(), vec!["vpn_service_config_changed"]);
+    }
+
+    #[tokio::test]
+    async fn notify_vpn_stop_emits_config_changed_when_other_active_tun_is_running() {
+        let (client, control, _) = fault_client();
+        let host = TestHost::default();
+        host.2.store(true, Ordering::SeqCst);
+        let mesh_id = add(&client, PersistedConfigSource::User, false);
+        control.running.lock().unwrap().insert(mesh_id);
+
+        let outcome = client.stop_network(&host, mesh_id, false).await.unwrap();
+        assert!(outcome.runtime_applied);
+        let events = host.0.lock().unwrap().clone();
+        assert!(events.contains(&"vpn_service_config_changed".into()));
+        assert!(!events.contains(&"vpn_service_stop".into()));
+
+        host.0.lock().unwrap().clear();
+        client.notify_vpn_stop_if_no_tun(&host).unwrap();
+        assert_eq!(*host.0.lock().unwrap(), vec!["vpn_service_config_changed"]);
+
+        host.0.lock().unwrap().clear();
+        host.2.store(false, Ordering::SeqCst);
+        client.notify_vpn_stop_if_no_tun(&host).unwrap();
+        assert_eq!(*host.0.lock().unwrap(), vec!["vpn_service_stop"]);
     }
 
     #[test]

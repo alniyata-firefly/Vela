@@ -15,6 +15,85 @@ const BURST_HOLD_DURATION: Duration = Duration::from_secs(2);
 // 针对紧跟在 1400B 大包之后的少量小包（如 60B DNS/游戏包）尾批次，
 // 若按整个滑动窗口历史大包长度补零会导致超过 4 倍字节放大，则缩窄尾部修复覆盖范围。
 const MAX_TAIL_REPAIR_AMPLIFICATION: usize = 4;
+const GE_BURST_WINDOW_CAP: usize = 16;
+
+/// Online Gilbert-Elliott two-state Markov burst-loss estimator `(p = P(G->B), q = P(B->G))`.
+/// Smoothly tracks burst correlation length `1 / q` and steady-state loss `p / (p + q)` without
+/// changing the on-wire `FecFeedback` format.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GilbertElliottEstimator {
+    p_ewma: f64,
+    q_ewma: f64,
+    samples: u32,
+}
+
+impl Default for GilbertElliottEstimator {
+    fn default() -> Self {
+        Self {
+            p_ewma: 0.0,
+            q_ewma: 1.0,
+            samples: 0,
+        }
+    }
+}
+
+impl GilbertElliottEstimator {
+    pub(super) fn observe(&mut self, fb: wire::FecFeedback) {
+        if fb.sample_count == 0 {
+            return;
+        }
+        let pi = (f64::from(fb.loss_permille) / 1000.0).clamp(0.0, 0.99);
+        let q_obs = if fb.max_burst >= 2 {
+            (1.0 / f64::from(fb.max_burst)).clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        let p_obs = if pi <= 0.0001 {
+            0.0
+        } else {
+            ((pi * q_obs) / (1.0 - pi)).clamp(0.0, 1.0)
+        };
+        let alpha = if self.samples == 0 { 1.0 } else { 0.35 };
+        self.p_ewma = (1.0 - alpha) * self.p_ewma + alpha * p_obs;
+        self.q_ewma = (1.0 - alpha) * self.q_ewma + alpha * q_obs;
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    pub(super) fn expected_burst_len(&self) -> f64 {
+        (1.0 / self.q_ewma.max(0.1)).clamp(1.0, 10.0)
+    }
+
+    pub(super) fn steady_loss(&self) -> f64 {
+        let denom = self.p_ewma + self.q_ewma;
+        if denom <= 1e-6 {
+            0.0
+        } else {
+            (self.p_ewma / denom).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Burst-tail minimum repairs per 10 sources (strictly returns 0 under RFC 9265 >35% congestion).
+    pub(super) fn burst_min_repairs(&self, raw_loss_permille: u16) -> usize {
+        if raw_loss_permille > 350 || self.samples == 0 {
+            return 0;
+        }
+        let burst_len = self.expected_burst_len();
+        if self.steady_loss() >= 0.01 && burst_len >= 2.2 {
+            (burst_len * 0.9).ceil().clamp(2.0, 5.0) as usize
+        } else {
+            0
+        }
+    }
+
+    /// Tighten active sliding-window coverage during correlated burst episodes to cut decode latency.
+    pub(super) fn effective_window_cap(&self) -> usize {
+        if self.samples > 0 && self.expected_burst_len() >= 3.0 {
+            GE_BURST_WINDOW_CAP
+        } else {
+            codec::WINDOW
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RepairRate {
@@ -70,7 +149,14 @@ struct Source {
     accepted_at: Instant,
 }
 
-pub(super) struct Tx {
+pub(crate) struct RawRepair {
+    pub(crate) first_id: u64,
+    pub(crate) count: usize,
+    pub(crate) repair_idx: u32,
+    pub(crate) symbol: Vec<u8>,
+}
+
+pub(crate) struct Tx {
     max_symbol_len: usize,
     sources: VecDeque<Source>,
     next_source: u64,
@@ -83,6 +169,7 @@ pub(super) struct Tx {
     rate: RepairRate,
     rate_updated_at: Option<Instant>,
     last_burst_at: Option<Instant>,
+    ge: GilbertElliottEstimator,
 }
 
 impl Tx {
@@ -100,6 +187,7 @@ impl Tx {
             rate: RepairRate::DEFAULT,
             rate_updated_at: None,
             last_burst_at: None,
+            ge: GilbertElliottEstimator::default(),
         }
     }
 
@@ -109,10 +197,15 @@ impl Tx {
         {
             return;
         }
+        self.ge.observe(fb);
         if fb.max_burst >= 2 {
             self.last_burst_at = Some(now);
         }
         let mut next = RepairRate::from_feedback(fb);
+        let ge_floor = self.ge.burst_min_repairs(fb.loss_permille);
+        if ge_floor > 0 && next.per_sources == BATCH_SIZE && ge_floor > next.repairs {
+            next.repairs = ge_floor.min(5);
+        }
         // 稀疏突发迟滞保持：观测到连续多包突发丢包后，至少维持 20% 基线冗余 BURST_HOLD_DURATION，
         // 避免迅速退回 5% 干净模式而被稀疏突发丢包击穿。
         if let Some(burst_at) = self.last_burst_at
@@ -134,6 +227,17 @@ impl Tx {
             self.rate_updated_at = None;
         }
         self.rate
+    }
+
+    pub(crate) fn next_source_id(&self, body_len: usize) -> Option<u64> {
+        if self.exhausted
+            || self.next_source == u64::MAX
+            || body_len > u16::MAX as usize
+            || body_len + 2 > self.max_symbol_len
+        {
+            return None;
+        }
+        Some(self.next_source)
     }
 
     /// 构造源帧时不消耗序号或修复额度，待底层 Sink 实际接受发送后再由写协程提交。
@@ -191,7 +295,7 @@ impl Tx {
                 .is_some_and(|start| start + BATCH_DELAY <= now)
     }
 
-    pub fn take_repairs(&mut self, now: Instant) -> Vec<ZCPacket> {
+    pub(crate) fn take_raw_repairs(&mut self, now: Instant) -> Vec<RawRepair> {
         self.expire(now);
         if !self.repairs_due(now) {
             return Vec::new();
@@ -238,6 +342,10 @@ impl Tx {
             .map(|s| s.symbol.len())
             .max()
             .unwrap_or(0);
+        let ge_skip = self
+            .sources
+            .len()
+            .saturating_sub(self.ge.effective_window_cap());
         let skip = if finished
             && batch_sources_snapshot > 0
             && batch_sources_snapshot < 5
@@ -246,7 +354,7 @@ impl Tx {
         {
             self.sources.len() - batch_sources_snapshot
         } else {
-            0
+            ge_skip
         };
         let first = self.sources[skip].id;
         let active_count = self.sources.len() - skip;
@@ -259,10 +367,22 @@ impl Tx {
                     .skip(skip)
                     .map(|source| source.symbol.as_slice()),
             );
-            repairs.push(wire::wrap_repair(first, active_count, repair, &symbol));
+            repairs.push(RawRepair {
+                first_id: first,
+                count: active_count,
+                repair_idx: repair,
+                symbol,
+            });
         }
         self.next_repair = next_repair;
         repairs
+    }
+
+    pub fn take_repairs(&mut self, now: Instant) -> Vec<ZCPacket> {
+        self.take_raw_repairs(now)
+            .into_iter()
+            .map(|r| wire::wrap_repair(r.first_id, r.count, r.repair_idx, &r.symbol))
+            .collect()
     }
 
     /// 出站业务队列拥塞时丢弃到期修复额度，确保冗余帧不会阻塞实时业务包。
@@ -606,5 +726,37 @@ mod tests {
             guard_repairs += tx.take_repairs(now).len();
         }
         assert_eq!(guard_repairs, 2);
+    }
+
+    #[test]
+    fn gilbert_elliott_estimator_tracks_burst_correlation_and_respects_rfc9265() {
+        let mut ge = GilbertElliottEstimator::default();
+        // Clean observations keep burst length near 1.0 and zero burst floor.
+        for _ in 0..4 {
+            ge.observe(wire::FecFeedback {
+                acked_highest: 100,
+                loss_permille: 0,
+                max_burst: 0,
+                sample_count: 32,
+            });
+        }
+        assert!(ge.expected_burst_len() <= 1.05);
+        assert_eq!(ge.burst_min_repairs(0), 0);
+        assert_eq!(ge.effective_window_cap(), codec::WINDOW);
+
+        // Sustained correlated 4-packet bursts raise expected burst length & tighten decode window.
+        for _ in 0..6 {
+            ge.observe(wire::FecFeedback {
+                acked_highest: 200,
+                loss_permille: 80,
+                max_burst: 4,
+                sample_count: 64,
+            });
+        }
+        assert!(ge.expected_burst_len() >= 3.0);
+        assert!(ge.burst_min_repairs(80) >= 3);
+        assert_eq!(ge.effective_window_cap(), GE_BURST_WINDOW_CAP);
+        // RFC 9265 guard still overrides under >35% congestion.
+        assert_eq!(ge.burst_min_repairs(400), 0);
     }
 }

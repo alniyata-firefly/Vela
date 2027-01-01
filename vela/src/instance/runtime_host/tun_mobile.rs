@@ -74,11 +74,19 @@ impl NativeTunRuntime {
         shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
         claims: Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims>,
     ) -> anyhow::Result<()> {
-        nic_state.drain().await;
         if fd <= 0 {
+            nic_state.drain().await;
             return Ok(());
         }
         let closed = Arc::new(Notify::new());
+        let claims = match claims {
+            Some(claims) => claims,
+            None => NicCtx::mobile_tun_claims(&global_ctx, &packet_plane).await,
+        };
+        // Stop any active NIC or PacketDrain right before `run_for_mobile` starts
+        // forwarding so inbound replies are never discarded by PacketDrain while the
+        // new forwarding task is waiting on the receiver mutex.
+        nic_state.stop().await;
         let mut nic = NicCtx::new(
             global_ctx.clone(),
             packet_plane.clone(),
@@ -87,13 +95,15 @@ impl NativeTunRuntime {
             shared_virtual_nic_registry,
         )
         .await;
-        let claims = match claims {
-            Some(claims) => claims,
-            None => NicCtx::mobile_tun_claims(&global_ctx, &packet_plane).await,
-        };
-        nic.run_for_mobile(fd, replace_tun_fd, claims)
+        if let Err(err) = nic
+            .run_for_mobile(fd, replace_tun_fd, claims)
             .await
-            .context("attach mobile TUN failed")?;
+            .context("attach mobile TUN failed")
+        {
+            nic.stop_mobile().await;
+            nic_state.drain().await;
+            return Err(err);
+        }
         let magic_dns = if let Some(ip) = global_ctx.get_ipv4() {
             let shared_route_backend = nic.shared_route_backend_for_dns();
             MagicDnsRuntime::start(global_ctx, packet_plane, None, ip, shared_route_backend)
@@ -219,10 +229,42 @@ impl NativeTunRuntime {
         })
     }
 
+    pub(super) async fn replace_mobile_tun_fd_in_place(&self, fd: i32) -> anyhow::Result<bool> {
+        use std::os::fd::BorrowedFd;
+        if fd <= 0 {
+            anyhow::bail!("invalid mobile TUN fd {fd}");
+        }
+        let owner = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let registry = self.shared_virtual_nic_registry.lock().await;
+        registry
+            .replace_active_mobile_tun_fd(owner.as_raw_fd())
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
     pub(super) async fn current_mobile_tun_claims(
         &self,
     ) -> Option<crate::instance::shared_virtual_nic::SharedIfConfigClaims> {
         self.nic.mobile_tun_claims().await
+    }
+
+    pub(super) async fn update_mobile_tun_claims_in_place(
+        &self,
+        claims: crate::instance::shared_virtual_nic::SharedIfConfigClaims,
+    ) -> anyhow::Result<bool> {
+        let _guard = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => anyhow::bail!("instance is closing; TUN claim update cancelled"),
+            guard = self.installation.lock() => guard,
+        };
+        if self.nic.mobile_tun_claims().await.is_none() {
+            return Ok(false);
+        }
+        let registry = self.shared_virtual_nic_registry.lock().await;
+        registry
+            .update_active_mobile_member_claims(self.global_ctx.get_id(), claims)
+            .await
+            .map_err(anyhow::Error::from)
     }
     pub(super) async fn attach_fd_confirmed(&self, fd: OwnedFd) -> anyhow::Result<()> {
         self.attach_mobile_fd(fd.as_raw_fd(), true, None).await

@@ -117,6 +117,12 @@ pub enum PacketType {
     DataWithQuicSrcModified = 19,
     /// End-to-end 64 KiB Virtio-Net GSO/USO super-packet (`[10B VirtioNetHdr][IP packet]`).
     DataVnet = 22,
+    /// End-to-end FEC source frame (FEC-then-Encrypt, transparent to relays/XDP).
+    FecSource = 23,
+    /// End-to-end FEC GF(256) repair frame (FEC-then-Encrypt, transparent to relays/XDP).
+    FecRepair = 24,
+    /// End-to-end FEC adaptive loss/burst feedback frame.
+    FecFeedback = 25,
 }
 
 /// 相对于完整节点包的最大扩展开销：14 字节独立 FEC 修复头 + 2 字节编码原始长度。
@@ -332,12 +338,18 @@ impl ForeignNetworkPacketHeader {
         }
     }
 
-    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
+    /// 按头部声明的偏移与长度取出网络名；越界或非 UTF-8 时返回 `None`。
+    pub fn try_get_network_name<'a>(&self, zc_packet_payload: &'a [u8]) -> Option<&'a str> {
         let offset = self.network_name_offset.get() as usize;
         let len = self.network_name_len.get() as usize;
-        std::str::from_utf8(&zc_packet_payload[offset..offset + len])
-            .unwrap()
-            .to_string()
+        let end = offset.checked_add(len)?;
+        std::str::from_utf8(zc_packet_payload.get(offset..end)?).ok()
+    }
+
+    pub fn get_network_name(&self, zc_packet_payload: &[u8]) -> String {
+        self.try_get_network_name(zc_packet_payload)
+            .map(str::to_owned)
+            .unwrap_or_default()
     }
 
     pub fn get_dst_peer_id(&self) -> u32 {
@@ -961,6 +973,9 @@ impl ZCPacket {
                 let kind = hdr.packet_type;
                 kind == PacketType::Data as u8
                     || kind == PacketType::DataVnet as u8
+                    || kind == PacketType::FecSource as u8
+                    || kind == PacketType::FecRepair as u8
+                    || kind == PacketType::FecFeedback as u8
                     || kind == FEC_SOURCE_KIND
                     || kind & FEC_KIND_MASK == FEC_REPAIR_KIND
             })
@@ -968,8 +983,7 @@ impl ZCPacket {
     }
 
     pub fn foreign_network_hdr(&self) -> Option<&ForeignNetworkPacketHeader> {
-        if self.peer_manager_header().unwrap().packet_type == PacketType::ForeignNetworkPacket as u8
-        {
+        if self.peer_manager_header()?.packet_type == PacketType::ForeignNetworkPacket as u8 {
             ForeignNetworkPacketHeader::ref_from_prefix(self.payload())
         } else {
             None
@@ -994,28 +1008,36 @@ impl ZCPacket {
         Some((peer_manager_header, payload_len))
     }
 
-    pub fn foreign_network_packet(mut self) -> Self {
+    /// 解出跨网络封装的内层包。头部截断、`header_len` 越界或内层缺少节点包头时返回 `None`；
+    /// 批量中的畸形子包被单独丢弃。
+    pub fn try_foreign_network_packet(mut self) -> Option<Self> {
         let batch = self.batch.take();
-        let hdr = self.foreign_network_hdr().unwrap();
-        let foreign_hdr_len = hdr.get_header_len();
-
-        let mut packet = Self::new_from_buf(
-            {
-                self.inner.advance(foreign_hdr_len + self.payload_offset());
-                self.inner
-            },
-            ZCPacketType::DummyTunnel,
-        );
+        let foreign_hdr_len = self.foreign_network_hdr()?.get_header_len();
+        if foreign_hdr_len < std::mem::size_of::<ForeignNetworkPacketHeader>() {
+            return None;
+        }
+        let advance = foreign_hdr_len.checked_add(self.payload_offset())?;
+        if advance > self.inner.len() {
+            return None;
+        }
+        self.inner.advance(advance);
+        let mut packet = Self::new_from_buf(self.inner, ZCPacketType::DummyTunnel);
+        packet.peer_manager_header()?;
         packet.flow_hash = self.flow_hash;
-        packet.batch = batch.map(|rest| {
-            Box::new(
-                (*rest)
-                    .into_iter()
-                    .map(Self::foreign_network_packet)
-                    .collect(),
-            )
+        packet.batch = batch.and_then(|rest| {
+            let rest: Vec<_> = (*rest)
+                .into_iter()
+                .filter_map(Self::try_foreign_network_packet)
+                .collect();
+            (!rest.is_empty()).then(|| Box::new(rest))
         });
-        packet
+        Some(packet)
+    }
+
+    #[cfg(test)]
+    pub fn foreign_network_packet(self) -> Self {
+        self.try_foreign_network_packet()
+            .expect("well-formed foreign network packet")
     }
 
     pub fn get_src_peer_id(&self) -> Option<u32> {
@@ -1097,6 +1119,76 @@ mod tests {
             })
             .collect();
         assert_eq!(restored, expected);
+    }
+
+    fn raw_foreign_packet(payload: &[u8]) -> ZCPacket {
+        let mut packet = ZCPacket::new_with_payload(payload);
+        packet.fill_peer_manager_hdr(1, 2, PacketType::ForeignNetworkPacket as u8);
+        packet
+    }
+
+    #[test]
+    fn malformed_foreign_network_packets_are_rejected_without_panic() {
+        // 载荷短于固定头部。
+        for len in 0..std::mem::size_of::<ForeignNetworkPacketHeader>() {
+            let packet = raw_foreign_packet(&vec![0u8; len]);
+            assert!(packet.foreign_network_hdr().is_none());
+            assert!(packet.try_foreign_network_packet().is_none());
+        }
+
+        // 网络名偏移/长度越界，以及非 UTF-8 网络名。
+        let mut hdr = ForeignNetworkPacketHeader::new(7, "net");
+        hdr.network_name_offset.set(u16::MAX);
+        hdr.network_name_len.set(u16::MAX);
+        let packet = raw_foreign_packet(hdr.as_bytes());
+        let parsed = packet.foreign_network_hdr().unwrap();
+        assert_eq!(parsed.try_get_network_name(packet.payload()), None);
+        assert_eq!(parsed.get_network_name(packet.payload()), "");
+
+        let hdr = ForeignNetworkPacketHeader::new(7, "ab");
+        let mut bytes = hdr.as_bytes().to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        let packet = raw_foreign_packet(&bytes);
+        let parsed = packet.foreign_network_hdr().unwrap();
+        assert_eq!(parsed.try_get_network_name(packet.payload()), None);
+
+        // header_len 超出载荷或小于固定头部，以及内层缺少节点包头。
+        for header_len in [u16::MAX, 3, 0] {
+            let mut hdr = ForeignNetworkPacketHeader::new(7, "");
+            hdr.header_len.set(header_len);
+            assert!(
+                raw_foreign_packet(hdr.as_bytes())
+                    .try_foreign_network_packet()
+                    .is_none()
+            );
+        }
+        let hdr = ForeignNetworkPacketHeader::new(7, "net");
+        let mut bytes = hdr.as_bytes().to_vec();
+        bytes.extend_from_slice(b"net\x01\x02");
+        assert!(
+            raw_foreign_packet(&bytes)
+                .try_foreign_network_packet()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn well_formed_foreign_network_packet_round_trips_and_drops_bad_batch_members() {
+        let mut inner = ZCPacket::new_with_payload(b"inner");
+        inner.fill_peer_manager_hdr(3, 4, PacketType::Data as u8);
+        let mut wrapped = ZCPacket::new_for_foreign_network(&"net".to_owned(), 9, &inner);
+        wrapped.fill_peer_manager_hdr(1, 2, PacketType::ForeignNetworkPacket as u8);
+        let hdr = wrapped.foreign_network_hdr().unwrap();
+        assert_eq!(hdr.try_get_network_name(wrapped.payload()), Some("net"));
+        assert_eq!(hdr.get_dst_peer_id(), 9);
+
+        let mut bad = ForeignNetworkPacketHeader::new(9, "");
+        bad.header_len.set(u16::MAX);
+        let batch = ZCPacket::batch(vec![wrapped.clone(), raw_foreign_packet(bad.as_bytes())]);
+        let restored = batch.try_foreign_network_packet().unwrap();
+        assert_eq!(restored.batch_len(), 1);
+        assert_eq!(restored.payload(), b"inner");
+        assert_eq!(restored.get_src_peer_id(), Some(3));
     }
 
     #[test]

@@ -649,3 +649,214 @@ fn authenticated_source_large_jump_commits_and_deduplicates() {
             .is_none()
     );
 }
+
+struct RejectPayloadMarker(u8);
+
+impl TunnelFilter for RejectPayloadMarker {
+    type FilterOutput = ();
+
+    fn after_received(&self, data: StreamItem) -> Option<StreamItem> {
+        match data {
+            Ok(pkt) if pkt.payload().first() == Some(&self.0) => None,
+            other => Some(other),
+        }
+    }
+
+    fn filter_output(&self) {}
+}
+
+#[tokio::test]
+async fn aead_rejected_recovered_symbol_is_evicted_before_valid_repair() {
+    let (left, right) = udp_pair().await;
+    let (_left_stream, mut sink) = left.split();
+    let fec = Arc::new(PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            ..Default::default()
+        },
+        None,
+    ));
+    fec.set_remote_features(&[FEATURE.to_owned()]);
+    let mut right_io = PeerConnFecIo::new(right, RejectPayloadMarker(0xEE), fec.clone());
+    let mut stream = right_io.get_stream();
+
+    let s0 = source(0x10, 64);
+    let s1_real = source(0x11, 64);
+    let s1_forged = source(0xEE, 64);
+
+    let sym = |pkt: &ZCPacket| {
+        let peer = pkt.tunnel_payload();
+        let mut out = (peer.len() as u16).to_le_bytes().to_vec();
+        out.extend_from_slice(peer);
+        out
+    };
+
+    // Deliver authentic source 0 first.
+    sink.send(wire::wrap_source(0, &s0)).await.unwrap();
+    assert_eq!(
+        next(&mut stream).await.tunnel_payload(),
+        s0.tunnel_payload()
+    );
+
+    // Inject a forged repair solving slot 1 with a payload that AEAD rejects.
+    let forged_sym = sym(&s1_forged);
+    let forged_repair = codec::encode_repair(1, [forged_sym.as_slice()]);
+    sink.send(wire::wrap_repair(1, 1, 1, &forged_repair))
+        .await
+        .unwrap();
+
+    // Send a marker packet so we know the forged repair has been processed and rejected.
+    sink.send(marker()).await.unwrap();
+    assert_eq!(
+        next(&mut stream).await.tunnel_payload(),
+        marker().tunnel_payload()
+    );
+    assert_eq!(fec.stats().recovered, 0);
+
+    // Now send a legitimate repair covering sources 0 and 1; slot 1 must not stay poisoned.
+    let real_syms = [sym(&s0), sym(&s1_real)];
+    let real_repair = codec::encode_repair(2, real_syms.iter().map(Vec::as_slice));
+    sink.send(wire::wrap_repair(0, 2, 2, &real_repair))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut stream).await.tunnel_payload(),
+        s1_real.tunnel_payload()
+    );
+    assert_eq!(fec.stats().recovered, 1);
+}
+
+#[tokio::test]
+async fn netem_dual_stack_adaptive_fec_lab() {
+    if std::env::var("VELA_NETEM_FEC_LAB").as_deref() != Ok("1") {
+        return;
+    }
+    let role = std::env::var("VELA_NETEM_ROLE").unwrap_or_else(|_| "sender".into());
+    let local: SocketAddr = std::env::var("VELA_NETEM_LOCAL").unwrap().parse().unwrap();
+    let peer: SocketAddr = std::env::var("VELA_NETEM_PEER").unwrap().parse().unwrap();
+    let total_pkts: usize = std::env::var("VELA_NETEM_COUNT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+
+    let sock = tokio::net::UdpSocket::bind(local)
+        .await
+        .expect("bind netem udp");
+    let label = std::env::var("VELA_NETEM_LABEL").unwrap_or_else(|_| "case".into());
+
+    if role == "receiver" {
+        let mut decoder = codec::Decoder::new(MAX_SYMBOL_SIZE);
+        let mut tracker = super::LossTracker::default();
+        let mut received_orig = std::collections::BTreeSet::<u64>::new();
+        let mut delivered = std::collections::BTreeSet::<u64>::new();
+        let mut repairs_rx = 0usize;
+        let mut buf = [0u8; 2048];
+        let mut last_activity = tokio::time::Instant::now();
+        let mut started = false;
+        loop {
+            let wait = if started {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(5)
+            };
+            match timeout(wait, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => {
+                    started = true;
+                    last_activity = tokio::time::Instant::now();
+                    if n == 4 && &buf[..4] == b"DONE" {
+                        // Drain briefly for trailing repairs then exit
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let mut raw =
+                        bytes::BytesMut::with_capacity(crate::packet::UDP_TUNNEL_HEADER_SIZE + n);
+                    raw.resize(crate::packet::UDP_TUNNEL_HEADER_SIZE, 0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let pkt = ZCPacket::new_from_buf(raw, crate::packet::ZCPacketType::UDP);
+                    if let Some((id, payload)) = wire::parse_source(&pkt, MAX_SYMBOL_SIZE) {
+                        received_orig.insert(id);
+                        delivered.insert(id);
+                        decoder.source(id, payload, now);
+                        if let Some(fb) = tracker.record(id, now) {
+                            let fb_pkt = wire::wrap_feedback(fb);
+                            let _ = sock.send_to(fb_pkt.tunnel_payload(), from).await;
+                        }
+                    } else if let Some((first, count, repair, data)) =
+                        wire::parse_repair(&pkt, MAX_SYMBOL_SIZE)
+                    {
+                        repairs_rx += 1;
+                        decoder.repair(first, count, repair, data, now);
+                    }
+                    while let Some((id, _rec, _)) = decoder.take_recovered() {
+                        delivered.insert(id);
+                    }
+                }
+                _ => {
+                    if started && last_activity.elapsed() >= Duration::from_millis(220) {
+                        break;
+                    }
+                    if !started {
+                        break;
+                    }
+                }
+            }
+        }
+        let raw_loss = total_pkts.saturating_sub(received_orig.len());
+        let post_loss = total_pkts.saturating_sub(delivered.len());
+        let recovered = delivered.len().saturating_sub(received_orig.len());
+        println!(
+            "NETEM_FEC_RX label={label} total={total_pkts} orig_rx={} raw_loss_pct={:.2}% recovered={recovered} delivered={} post_loss_pct={:.2}% repairs_rx={repairs_rx}",
+            received_orig.len(),
+            raw_loss as f64 * 100.0 / total_pkts as f64,
+            delivered.len(),
+            post_loss as f64 * 100.0 / total_pkts as f64,
+        );
+    } else {
+        let mut tx = super::send::Tx::new(MAX_SYMBOL_SIZE);
+        let mut repairs_sent = 0usize;
+        let mut fb_rx = 0usize;
+        let mut fbuf = [0u8; 256];
+        for i in 0..total_pkts {
+            while let Ok(Ok((n, _))) =
+                timeout(Duration::from_micros(1), sock.recv_from(&mut fbuf)).await
+            {
+                let mut raw =
+                    bytes::BytesMut::with_capacity(crate::packet::UDP_TUNNEL_HEADER_SIZE + n);
+                raw.resize(crate::packet::UDP_TUNNEL_HEADER_SIZE, 0);
+                raw.extend_from_slice(&fbuf[..n]);
+                let pkt = ZCPacket::new_from_buf(raw, crate::packet::ZCPacketType::UDP);
+                if let Some(fb) = wire::parse_feedback(&pkt) {
+                    tx.update_feedback(fb, Instant::now());
+                    fb_rx += 1;
+                }
+            }
+            let now = Instant::now();
+            let src = source((i & 0xff) as u8, 1200);
+            let (id, frame) = tx.prepare(&src).expect("prepare fec source");
+            tx.accepted(id, src.tunnel_payload(), now);
+            let _ = sock.send_to(frame.tunnel_payload(), peer).await;
+            if tx.repairs_due(now) {
+                for rep in tx.take_repairs(now) {
+                    repairs_sent += 1;
+                    let _ = sock.send_to(rep.tunnel_payload(), peer).await;
+                }
+            }
+            // Pace at ~1.5 ms per packet so real 10ms RTT feedback loops converge cleanly
+            sleep(Duration::from_micros(1500)).await;
+        }
+        // Flush tail repairs
+        sleep(Duration::from_millis(25)).await;
+        let now = Instant::now();
+        if tx.repairs_due(now) {
+            for rep in tx.take_repairs(now) {
+                repairs_sent += 1;
+                let _ = sock.send_to(rep.tunnel_payload(), peer).await;
+            }
+        }
+        let _ = sock.send_to(b"DONE", peer).await;
+        println!(
+            "NETEM_FEC_TX label={label} total={total_pkts} repairs_sent={repairs_sent} overhead_pct={:.2}% fb_rx={fb_rx}",
+            repairs_sent as f64 * 100.0 / total_pkts as f64,
+        );
+    }
+}

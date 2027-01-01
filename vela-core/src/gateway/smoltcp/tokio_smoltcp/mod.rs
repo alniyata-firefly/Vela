@@ -40,6 +40,7 @@ pub(super) mod test_utils;
 pub struct NetConfig {
     pub interface_config: Config,
     pub ip_addr: IpCidr,
+    pub extra_ip_addrs: Vec<IpCidr>,
     pub gateway: Vec<IpAddress>,
     pub buffer_size: BufferSize,
 }
@@ -54,9 +55,15 @@ impl NetConfig {
         Self {
             interface_config,
             ip_addr,
+            extra_ip_addrs: Vec::new(),
             gateway,
             buffer_size: buffer_size.unwrap_or_default(),
         }
+    }
+
+    pub fn with_extra_ip_addrs(mut self, extra_ip_addrs: Vec<IpCidr>) -> Self {
+        self.extra_ip_addrs = extra_ip_addrs;
+        self
     }
 }
 
@@ -94,8 +101,12 @@ impl Net {
         let mut buffer_device = BufferDevice::new(device.capabilities().clone());
         let mut iface = Interface::new(config.interface_config, &mut buffer_device, Instant::now());
         let ip_addr = config.ip_addr;
+        let extra_ip_addrs = config.extra_ip_addrs;
         iface.update_ip_addrs(|ip_addrs| {
             ip_addrs.push(ip_addr).unwrap();
+            for extra in &extra_ip_addrs {
+                ip_addrs.push(*extra).unwrap();
+            }
         });
         for gateway in config.gateway {
             match gateway {
@@ -165,12 +176,16 @@ impl Net {
         let addr = self.set_address(addr);
         TcpListener::new(self.reactor.clone(), socket_addr_to_endpoint(addr)).await
     }
-    /// Opens a TCP connection to a remote host.
-    pub async fn tcp_connect(&self, addr: SocketAddr, local_port: u16) -> io::Result<TcpStream> {
+    /// Opens a TCP connection from an explicit local endpoint to a remote host.
+    pub async fn tcp_connect_from(
+        &self,
+        local_addr: SocketAddr,
+        remote_addr: SocketAddr,
+    ) -> io::Result<TcpStream> {
         TcpStream::connect(
             self.reactor.clone(),
-            (self.ip_addr.address(), local_port).into(),
-            socket_addr_to_endpoint(addr),
+            socket_addr_to_endpoint(local_addr),
+            socket_addr_to_endpoint(remote_addr),
         )
         .await
     }

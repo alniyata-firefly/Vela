@@ -227,11 +227,23 @@ mod linux_impl {
         }
     }
 
+    pub(super) fn extract_local_udp_port(
+        info: &vela_proto::api::instance::PeerConnInfo,
+    ) -> Option<u16> {
+        let tun = info.tunnel.as_ref()?;
+        if !tun.tunnel_type.eq_ignore_ascii_case("udp") {
+            return None;
+        }
+        let local = tun.local_addr.as_ref()?;
+        let url = url::Url::parse(&local.url).ok()?;
+        url.port().filter(|&p| p > 0)
+    }
+
     pub(super) fn collect_udp_listen_ports(
         global_ctx: &ArcGlobalCtx,
         extra_ports: &BTreeSet<u16>,
     ) -> Vec<u16> {
-        let mut ports = extra_ports.clone();
+        let mut ports = BTreeSet::new();
         for url in global_ctx
             .config
             .get_listener_uris()
@@ -245,13 +257,72 @@ mod linux_impl {
                 ports.insert(port);
             }
         }
-        ports.into_iter().take(ET_MAX_LISTEN_PORTS).collect()
+        let mut out: Vec<u16> = ports.iter().copied().collect();
+        for &port in extra_ports {
+            if out.len() >= ET_MAX_LISTEN_PORTS {
+                break;
+            }
+            if !ports.contains(&port) {
+                out.push(port);
+            }
+        }
+        out.truncate(ET_MAX_LISTEN_PORTS);
+        out
+    }
+
+    const IPV6_HDR_LEN: u32 = 40;
+    const IPV6_MIN_LINK_MTU: u32 = 1280;
+    const EGRESS_MTU_REFRESH_TICKS: u32 = 5;
+
+    pub(super) fn compute_max_v6_udp_len(
+        iface_mtus: impl IntoIterator<Item = u32>,
+        proc_v6_mtus: impl IntoIterator<Item = u32>,
+        route_v6_min_mtu: Option<u32>,
+    ) -> u16 {
+        iface_mtus
+            .into_iter()
+            .chain(proc_v6_mtus)
+            .chain(route_v6_min_mtu)
+            .filter(|&mtu| mtu >= IPV6_MIN_LINK_MTU)
+            .min()
+            .map(|mtu| mtu.saturating_sub(IPV6_HDR_LEN).min(u32::from(u16::MAX)) as u16)
+            .unwrap_or(0)
+    }
+
+    fn resolve_egress_v6_max_udp_len(net_ns: &NetNS, ifaces: &[TargetIface]) -> u16 {
+        net_ns.run(|| {
+            let mut iface_mtus = Vec::with_capacity(ifaces.len());
+            let mut proc_v6_mtus = Vec::with_capacity(ifaces.len());
+            let mut ifindices = Vec::with_capacity(ifaces.len());
+
+            for iface in ifaces {
+                ifindices.push(iface.ifindex);
+                if let Some(mtu) =
+                    std::fs::read_to_string(format!("/sys/class/net/{}/mtu", iface.name))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    iface_mtus.push(mtu);
+                }
+                if let Some(mtu) =
+                    std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{}/mtu", iface.name))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    proc_v6_mtus.push(mtu);
+                }
+            }
+
+            let route_v6_min_mtu = netlink::query_ipv6_route_min_mtu(&ifindices).ok().flatten();
+            compute_max_v6_udp_len(iface_mtus, proc_v6_mtus, route_v6_min_mtu)
+        })
     }
 
     fn build_bpf_config(
         global_ctx: &ArcGlobalCtx,
         my_peer_id: u32,
         udp_ports: &[u16],
+        max_v6_udp_len: u16,
     ) -> BpfRelayConfig {
         let flags = global_ctx.get_flags();
         let policy_allows_fastpath = !flags.disable_relay_data
@@ -273,7 +344,7 @@ mod linux_impl {
             num_ports: num_ports as u32,
             allow_kcp: u8::from(!flags.disable_relay_kcp),
             allow_quic: u8::from(!flags.disable_relay_quic),
-            _pad: [0; 2],
+            max_v6_udp_len,
         }
     }
 
@@ -501,6 +572,8 @@ mod linux_impl {
         let mut events = global_ctx.subscribe();
         let my_peer_id = packet_plane.my_peer_id();
         let mut dynamic_udp_ports: BTreeSet<u16> = BTreeSet::new();
+        let mut active_conn_udp_ports: std::collections::HashMap<String, u16> =
+            std::collections::HashMap::new();
 
         // Short yield so listener tasks register their UDP ports if configured dynamically.
         tokio::select! {
@@ -509,17 +582,37 @@ mod linux_impl {
         }
 
         while let Ok(ev) = events.try_recv() {
-            if let GlobalCtxEvent::ListenerAdded(url) = ev
-                && url.scheme().eq_ignore_ascii_case("udp")
-                && let Some(port) = url.port()
-                && port > 0
-            {
-                dynamic_udp_ports.insert(port);
+            match ev {
+                GlobalCtxEvent::ListenerAdded(url)
+                    if url.scheme().eq_ignore_ascii_case("udp")
+                        && url.port().is_some_and(|p| p > 0) =>
+                {
+                    dynamic_udp_ports.insert(url.port().unwrap());
+                }
+                GlobalCtxEvent::PeerConnAdded(info) => {
+                    if let Some(port) = extract_local_udp_port(&info) {
+                        active_conn_udp_ports.insert(info.conn_id.clone(), port);
+                    }
+                }
+                GlobalCtxEvent::PeerConnRemoved(info) => {
+                    active_conn_udp_ports.remove(&info.conn_id);
+                }
+                _ => {}
             }
         }
 
+        let merged_extra_ports =
+            |dyn_ports: &BTreeSet<u16>, conn_ports: &std::collections::HashMap<String, u16>| {
+                let mut merged = dyn_ports.clone();
+                merged.extend(conn_ports.values().copied());
+                merged
+            };
+
         let ifaces = resolve_target_interfaces(&global_ctx).await;
-        let mut udp_ports = collect_udp_listen_ports(&global_ctx, &dynamic_udp_ports);
+        let mut udp_ports = collect_udp_listen_ports(
+            &global_ctx,
+            &merged_extra_ports(&dynamic_udp_ports, &active_conn_udp_ports),
+        );
         // If configured with ephemeral port-0 UDP listeners, wait briefly for ListenerAdded.
         if !ifaces.is_empty() && udp_ports.is_empty() {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -557,11 +650,13 @@ mod linux_impl {
         }
 
         let mode = BpfRelayMode::parse(&global_ctx.get_flags().bpf_relay_mode);
-        let initial_cfg = build_bpf_config(&global_ctx, my_peer_id, &udp_ports);
         let net_ns = global_ctx.net_ns.clone();
+        let mut max_v6_udp_len = resolve_egress_v6_max_udp_len(&net_ns, &ifaces);
+        let initial_cfg = build_bpf_config(&global_ctx, my_peer_id, &udp_ports, max_v6_udp_len);
+        let net_ns_attach = net_ns.clone();
         let ifaces_clone = ifaces.clone();
         let (attached, tier, fallback_reason) = tokio::task::spawn_blocking(move || {
-            probe_and_attach(mode, &net_ns, &ifaces_clone, &initial_cfg)
+            probe_and_attach(mode, &net_ns_attach, &ifaces_clone, &initial_cfg)
         })
         .await
         .unwrap_or((
@@ -579,6 +674,7 @@ mod linux_impl {
                 udp_ports = ?udp_ports,
                 my_peer_id,
                 enabled = initial_cfg.enabled,
+                max_v6_udp_len = initial_cfg.max_v6_udp_len,
                 "BPF relay fast-path attached"
             );
             inner.lock().await.attached = Some(attached);
@@ -597,6 +693,7 @@ mod linux_impl {
         tick.tick().await;
 
         let mut last_cfg = initial_cfg;
+        let mut mtu_refresh_ticks = 0u32;
 
         loop {
             tokio::select! {
@@ -611,8 +708,37 @@ mod linux_impl {
                                 && port > 0
                                 && dynamic_udp_ports.insert(port)
                             {
-                                let ports = collect_udp_listen_ports(&global_ctx, &dynamic_udp_ports);
-                                let cfg = build_bpf_config(&global_ctx, my_peer_id, &ports);
+                                let ports = collect_udp_listen_ports(
+                                    &global_ctx,
+                                    &merged_extra_ports(&dynamic_udp_ports, &active_conn_udp_ports),
+                                );
+                                let cfg = build_bpf_config(
+                                    &global_ctx,
+                                    my_peer_id,
+                                    &ports,
+                                    max_v6_udp_len,
+                                );
+                                if cfg != last_cfg {
+                                    if let Some(att) = inner.lock().await.attached.as_ref() {
+                                        let _ = att.loaded.update_config(&cfg);
+                                        last_cfg = cfg;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(GlobalCtxEvent::PeerConnAdded(info)) => {
+                            if let Some(port) = extract_local_udp_port(&info) {
+                                active_conn_udp_ports.insert(info.conn_id.clone(), port);
+                                let ports = collect_udp_listen_ports(
+                                    &global_ctx,
+                                    &merged_extra_ports(&dynamic_udp_ports, &active_conn_udp_ports),
+                                );
+                                let cfg = build_bpf_config(
+                                    &global_ctx,
+                                    my_peer_id,
+                                    &ports,
+                                    max_v6_udp_len,
+                                );
                                 if cfg != last_cfg {
                                     if let Some(att) = inner.lock().await.attached.as_ref() {
                                         let _ = att.loaded.update_config(&cfg);
@@ -627,10 +753,31 @@ mod linux_impl {
                             }
                         }
                         Ok(GlobalCtxEvent::PeerConnRemoved(info)) => {
+                            let removed = active_conn_udp_ports.remove(&info.conn_id).is_some();
                             if let Some(att) = inner.lock().await.attached.as_ref() {
                                 let _ = att.loaded.delete_route(info.peer_id);
+                                if removed {
+                                    let ports = collect_udp_listen_ports(
+                                        &global_ctx,
+                                        &merged_extra_ports(
+                                            &dynamic_udp_ports,
+                                            &active_conn_udp_ports,
+                                        ),
+                                    );
+                                    let cfg = build_bpf_config(
+                                        &global_ctx,
+                                        my_peer_id,
+                                        &ports,
+                                        max_v6_udp_len,
+                                    );
+                                    if cfg != last_cfg {
+                                        let _ = att.loaded.update_config(&cfg);
+                                        last_cfg = cfg;
+                                    }
+                                }
                             }
                         }
+                        #[cfg(feature = "management")]
                         Ok(GlobalCtxEvent::ConfigPatched(_)) => {
                             let new_mode = BpfRelayMode::parse(&global_ctx.get_flags().bpf_relay_mode);
                             if new_mode == BpfRelayMode::Off {
@@ -640,8 +787,17 @@ mod linux_impl {
                                 }
                                 break;
                             }
-                            let ports = collect_udp_listen_ports(&global_ctx, &dynamic_udp_ports);
-                            let cfg = build_bpf_config(&global_ctx, my_peer_id, &ports);
+                            max_v6_udp_len = resolve_egress_v6_max_udp_len(&net_ns, &ifaces);
+                            let ports = collect_udp_listen_ports(
+                                &global_ctx,
+                                &merged_extra_ports(&dynamic_udp_ports, &active_conn_udp_ports),
+                            );
+                            let cfg = build_bpf_config(
+                                &global_ctx,
+                                my_peer_id,
+                                &ports,
+                                max_v6_udp_len,
+                            );
                             if cfg != last_cfg {
                                 if let Some(att) = inner.lock().await.attached.as_ref() {
                                     let _ = att.loaded.update_config(&cfg);
@@ -656,6 +812,35 @@ mod linux_impl {
                 }
                 _ = tick.tick() => {
                     let mut fallback_xdp_reason: Option<String> = None;
+
+                    mtu_refresh_ticks = mtu_refresh_ticks.wrapping_add(1);
+                    if mtu_refresh_ticks.is_multiple_of(EGRESS_MTU_REFRESH_TICKS) {
+                        let refreshed = resolve_egress_v6_max_udp_len(&net_ns, &ifaces);
+                        if refreshed != max_v6_udp_len {
+                            tracing::info!(
+                                old_max_v6_udp_len = max_v6_udp_len,
+                                new_max_v6_udp_len = refreshed,
+                                "BPF relay egress IPv6 MTU updated dynamically"
+                            );
+                            max_v6_udp_len = refreshed;
+                            let ports = collect_udp_listen_ports(
+                                &global_ctx,
+                                &merged_extra_ports(&dynamic_udp_ports, &active_conn_udp_ports),
+                            );
+                            let cfg = build_bpf_config(
+                                &global_ctx,
+                                my_peer_id,
+                                &ports,
+                                max_v6_udp_len,
+                            );
+                            if cfg != last_cfg
+                                && let Some(att) = inner.lock().await.attached.as_ref()
+                                && att.loaded.update_config(&cfg).is_ok()
+                            {
+                                last_cfg = cfg;
+                            }
+                        }
+                    }
 
                     {
                         let mut guard = inner.lock().await;
@@ -784,5 +969,25 @@ mod tests {
         let ctx = Arc::new(crate::common::global_ctx::GlobalCtx::new(cfg));
         let ports = super::linux_impl::collect_udp_listen_ports(&ctx, &BTreeSet::new());
         assert_eq!(ports, vec![22020]);
+    }
+
+    #[cfg(all(target_os = "linux", not(mobile), target_endian = "little"))]
+    #[test]
+    fn computes_dynamic_egress_v6_max_udp_len_without_hardcoding() {
+        use super::linux_impl::compute_max_v6_udp_len;
+
+        // Standard 1500 B Ethernet
+        assert_eq!(compute_max_v6_udp_len([1500], [1500], None), 1460);
+        // Cloud VPC IPv6 RA MTU 1464 B while sysfs interface stays 1500 B
+        assert_eq!(compute_max_v6_udp_len([1500], [1464], Some(1464)), 1424);
+        // Explicit narrower IPv6 default route RTAX_MTU overrides higher sysfs/proc values
+        assert_eq!(compute_max_v6_udp_len([1500], [1464], Some(1440)), 1400);
+        // PPPoE 1492 B
+        assert_eq!(compute_max_v6_udp_len([1492], [1492], None), 1452);
+        // Jumbo frame 9000 B is not artificially capped at 1460 B
+        assert_eq!(compute_max_v6_udp_len([9000], [9000], None), 8960);
+        // Invalid/below-RFC8200 values ignored; empty inputs safely yield 0 (fallback)
+        assert_eq!(compute_max_v6_udp_len([0, 576], [1000], Some(1279)), 0);
+        assert_eq!(compute_max_v6_udp_len([], [], None), 0);
     }
 }

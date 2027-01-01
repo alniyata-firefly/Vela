@@ -1,6 +1,8 @@
 import type * as Api from '../../../vela-web/frontend-lib/src/modules/api'
 import type { VpnTileAction } from '../../../tauri-plugin-vpnservice/guest-js/index'
 import * as Utils from '../../../vela-web/frontend-lib/src/modules/utils'
+import { getDeviceProxySyncState } from './backend'
+import { getLatestHostProxySnapshot, LOCAL_PROXY_INSTANCE_ID } from './local_proxy'
 
 export interface VpnTileActionResult {
   action: VpnTileAction
@@ -45,6 +47,34 @@ export async function executeVpnTileAction(
     : candidates[0]
 
   if (!instanceId) {
+    if (action === 'start' && !excluded.has(LOCAL_PROXY_INSTANCE_ID)) {
+      const hostProxy = (await getDeviceProxySyncState().catch(() => undefined))?.snapshot
+        ?? getLatestHostProxySnapshot()
+      const proxyTunEnabled =
+        Boolean(hostProxy?.effective_policy?.enabled || hostProxy?.mobile_hints?.enabled)
+        && hostProxy?.effective_policy?.tun_enabled !== false
+        && !candidateConfigs.get(LOCAL_PROXY_INSTANCE_ID)?.no_tun
+      if (proxyTunEnabled) {
+        if (runningIds.includes(LOCAL_PROXY_INSTANCE_ID)) {
+          await options.syncVpnService(LOCAL_PROXY_INSTANCE_ID)
+          return { action, instanceId: LOCAL_PROXY_INSTANCE_ID, changed: false }
+        }
+        if (disabledIds.includes(LOCAL_PROXY_INSTANCE_ID)) {
+          await api.update_network_instance_state(LOCAL_PROXY_INSTANCE_ID, false)
+          await options.syncVpnService(LOCAL_PROXY_INSTANCE_ID)
+          return { action, instanceId: LOCAL_PROXY_INSTANCE_ID, changed: true }
+        }
+        try {
+          await options.syncVpnService(LOCAL_PROXY_INSTANCE_ID)
+          return { action, instanceId: LOCAL_PROXY_INSTANCE_ID, changed: false }
+        } catch (error) {
+          if (error instanceof Error && error.message === 'vpn_no_network') {
+            return { action, instanceId: LOCAL_PROXY_INSTANCE_ID, changed: false, pending: true }
+          }
+          throw error
+        }
+      }
+    }
     return { action, changed: false }
   }
 

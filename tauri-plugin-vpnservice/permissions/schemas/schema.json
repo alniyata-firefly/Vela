@@ -307,6 +307,18 @@
           "markdownDescription": "Denies the consume_vpn_tile_action command without any pre-configured scope."
         },
         {
+          "description": "Enables the finalize_reconfigure_vpn command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-finalize-reconfigure-vpn",
+          "markdownDescription": "Enables the finalize_reconfigure_vpn command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the finalize_reconfigure_vpn command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-finalize-reconfigure-vpn",
+          "markdownDescription": "Denies the finalize_reconfigure_vpn command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_vpn_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-vpn-status",
@@ -343,6 +355,18 @@
           "markdownDescription": "Denies the prepare_vpn command without any pre-configured scope."
         },
         {
+          "description": "Enables the reconfigure_vpn command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reconfigure-vpn",
+          "markdownDescription": "Enables the reconfigure_vpn command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reconfigure_vpn command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reconfigure-vpn",
+          "markdownDescription": "Denies the reconfigure_vpn command without any pre-configured scope."
+        },
+        {
           "description": "Enables the registerListener command without any pre-configured scope.",
           "type": "string",
           "const": "allow-registerListener",
@@ -365,6 +389,18 @@
           "type": "string",
           "const": "deny-register-listener",
           "markdownDescription": "Denies the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the rollback_reconfigure_vpn command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-rollback-reconfigure-vpn",
+          "markdownDescription": "Enables the rollback_reconfigure_vpn command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the rollback_reconfigure_vpn command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-rollback-reconfigure-vpn",
+          "markdownDescription": "Denies the rollback_reconfigure_vpn command without any pre-configured scope."
         },
         {
           "description": "Enables the set_client_enabled command without any pre-configured scope.",

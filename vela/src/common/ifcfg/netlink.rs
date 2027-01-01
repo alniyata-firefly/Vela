@@ -14,10 +14,11 @@ use std::{
 use super::{
     Error, IfConfiguerTrait,
     netlink_wire::{
-        AddressMessage, MessageBuilder, MessageIter, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-        NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NeighborMessage,
-        NetlinkDecode, NetlinkEncode, RTM_DELADDR, RTM_DELNEIGH, RTM_DELROUTE, RTM_GETNEIGH,
-        RTM_GETROUTE, RTM_NEWADDR, RTM_NEWNEIGH, RTM_NEWROUTE, RouteMessage, RouteMessageBuilder,
+        AddressMessage, FibRuleMessage, FibRuleMessageBuilder, MessageBuilder, MessageIter,
+        NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE,
+        NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR, NeighborMessage, NetlinkDecode, NetlinkEncode,
+        RTM_DELADDR, RTM_DELNEIGH, RTM_DELROUTE, RTM_DELRULE, RTM_GETNEIGH, RTM_GETROUTE,
+        RTM_NEWADDR, RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE, RouteMessage, RouteMessageBuilder,
         RouteType, netlink_error_code,
     },
 };
@@ -367,6 +368,117 @@ impl NetlinkIfConfiger {
                 _ => None,
             })
             .collect())
+    }
+
+    pub(crate) const TRANSPARENT_PROXY_SUPPRESS_RULE_PRIO: u32 = 9000;
+    pub(crate) const TRANSPARENT_PROXY_FWMARK_RULE_PRIO: u32 = 9010;
+
+    fn add_default_route_in_table(ifindex: u32, family: u8, table_id: u32) -> Result<(), Error> {
+        let message = RouteMessageBuilder::new(family)
+            .oif(ifindex)
+            .table(table_id)
+            .static_protocol()
+            .universe_scope()
+            .route_type(RouteType::Unicast)
+            .build();
+        let request = message_request(
+            RTM_NEWROUTE,
+            NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_REQUEST,
+            &message,
+        )?;
+        send_netlink_req_and_wait_ack(request)
+    }
+
+    fn delete_default_route_in_table(family: u8, table_id: u32) {
+        let message = RouteMessageBuilder::new(family)
+            .table(table_id)
+            .static_protocol()
+            .universe_scope()
+            .route_type(RouteType::Unicast)
+            .build();
+        if let Ok(request) = message_request(RTM_DELROUTE, NLM_F_ACK | NLM_F_REQUEST, &message) {
+            let _ = send_netlink_req_and_wait_ack(request);
+        }
+    }
+
+    fn send_fib_rule(msg_type: u16, flags: u16, msg: &FibRuleMessage) -> Result<(), Error> {
+        let request = message_request(msg_type, flags, msg)?;
+        send_netlink_req_and_wait_ack(request)
+    }
+
+    /// Install dual-stack RTNETLINK policy routing for standalone Linux transparent proxy
+    /// without altering `RT_TABLE_MAIN`:
+    /// - Table `table_id`: `default dev <tun_name>` (IPv4 and/or IPv6)
+    /// - Priority 9000: `suppress_prefixlength 0 lookup main` (preserves LAN, local, Mesh & BGP)
+    /// - Priority 9010: `not fwmark <fwmark>/0xffffffff lookup <table_id>` (anti-loop for marked sockets)
+    pub(crate) fn install_transparent_proxy_policy_routing(
+        tun_name: &str,
+        enable_v4: bool,
+        enable_v6: bool,
+        table_id: u32,
+        fwmark: u32,
+    ) -> Result<(), Error> {
+        Self::remove_transparent_proxy_policy_routing(table_id, fwmark);
+        let ifindex = Self::get_interface_index(tun_name)?;
+
+        let families: Vec<u8> = [
+            enable_v4.then_some(libc::AF_INET as u8),
+            enable_v6.then_some(libc::AF_INET6 as u8),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        for family in families {
+            if let Err(err) = (|| -> Result<(), Error> {
+                Self::add_default_route_in_table(ifindex, family, table_id)?;
+                let suppress_rule = FibRuleMessageBuilder::new(family)
+                    .priority(Self::TRANSPARENT_PROXY_SUPPRESS_RULE_PRIO)
+                    .suppress_prefixlen(0)
+                    .table(libc::RT_TABLE_MAIN.into())
+                    .build();
+                Self::send_fib_rule(
+                    RTM_NEWRULE,
+                    NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
+                    &suppress_rule,
+                )?;
+                let fwmark_rule = FibRuleMessageBuilder::new(family)
+                    .priority(Self::TRANSPARENT_PROXY_FWMARK_RULE_PRIO)
+                    .fwmark(fwmark, 0xffff_ffff, true)
+                    .table(table_id)
+                    .build();
+                Self::send_fib_rule(
+                    RTM_NEWRULE,
+                    NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL | NLM_F_REQUEST,
+                    &fwmark_rule,
+                )?;
+                Ok(())
+            })() {
+                Self::remove_transparent_proxy_policy_routing(table_id, fwmark);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_transparent_proxy_policy_routing(table_id: u32, fwmark: u32) {
+        for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+            let fwmark_rule = FibRuleMessageBuilder::new(family)
+                .priority(Self::TRANSPARENT_PROXY_FWMARK_RULE_PRIO)
+                .fwmark(fwmark, 0xffff_ffff, true)
+                .table(table_id)
+                .build();
+            let _ = Self::send_fib_rule(RTM_DELRULE, NLM_F_ACK | NLM_F_REQUEST, &fwmark_rule);
+
+            let suppress_rule = FibRuleMessageBuilder::new(family)
+                .priority(Self::TRANSPARENT_PROXY_SUPPRESS_RULE_PRIO)
+                .suppress_prefixlen(0)
+                .table(libc::RT_TABLE_MAIN.into())
+                .build();
+            let _ = Self::send_fib_rule(RTM_DELRULE, NLM_F_ACK | NLM_F_REQUEST, &suppress_rule);
+
+            Self::delete_default_route_in_table(family, table_id);
+        }
     }
 
     fn ipv4_route_message(
@@ -976,5 +1088,88 @@ mod tests {
 
         let routes = NetlinkIfConfiger::list_ipv6_route_messages().unwrap();
         assert!(!has_route(&routes));
+    }
+
+    #[serial_test::serial]
+    #[ignore = "run inside an isolated network namespace (unshare -rn) so host routing is untouched"]
+    #[test]
+    fn transparent_proxy_policy_routing_dual_stack_anti_loop() {
+        const TABLE: u32 = 20260;
+        const FWMARK: u32 = 0x5645_4c41;
+
+        let wan = test_iface_name("wan");
+        let tun = test_iface_name("tun");
+        let _wan_link = ScopedDummyLink::new(&wan);
+        let _tun_link = ScopedDummyLink::new(&tun);
+
+        run_cmd(&format!("ip addr add 10.200.1.2/24 dev {wan}"));
+        run_cmd(&format!(
+            "ip -6 addr add 2001:db8:200::2/64 dev {wan} nodad"
+        ));
+        // Metric 0 static default routes on physical WAN (previously collided with NLM_F_EXCL).
+        run_cmd(&format!(
+            "ip -4 route add default via 10.200.1.1 dev {wan} metric 0"
+        ));
+        run_cmd(&format!(
+            "ip -6 route add default via 2001:db8:200::1 dev {wan} metric 0"
+        ));
+        run_cmd(&format!("ip addr add 172.19.0.1/30 dev {tun}"));
+        run_cmd(&format!(
+            "ip -6 addr add fd7e:5645:4c41::1/126 dev {tun} nodad"
+        ));
+
+        NetlinkIfConfiger::install_transparent_proxy_policy_routing(
+            &tun, true, true, TABLE, FWMARK,
+        )
+        .expect("install dual-stack policy routing should succeed even with metric-0 WAN default");
+
+        // 1. Unmarked internet traffic (IPv4 + IPv6) routes into transparent proxy TUN.
+        let v4_unmarked = run_cmd("ip -4 route get 1.1.1.1");
+        assert!(
+            v4_unmarked.contains(&format!("dev {tun}")),
+            "got: {v4_unmarked}"
+        );
+        let v6_unmarked = run_cmd("ip -6 route get 2606:4700:4700::1111");
+        assert!(
+            v6_unmarked.contains(&format!("dev {tun}")),
+            "got: {v6_unmarked}"
+        );
+
+        // 2. Marked outbound sockets (SO_MARK = 0x56454c41) bypass TUN -> physical WAN (anti-loop!).
+        let v4_marked = run_cmd("ip -4 route get 1.1.1.1 mark 0x56454c41");
+        assert!(
+            v4_marked.contains(&format!("dev {wan}")),
+            "got: {v4_marked}"
+        );
+        let v6_marked = run_cmd("ip -6 route get 2606:4700:4700::1111 mark 0x56454c41");
+        assert!(
+            v6_marked.contains(&format!("dev {wan}")),
+            "got: {v6_marked}"
+        );
+
+        // 3. Specific LAN/host routes stay in `main` via `suppress_prefixlength 0`.
+        let v4_lan = run_cmd("ip -4 route get 10.200.1.99");
+        assert!(v4_lan.contains(&format!("dev {wan}")), "got: {v4_lan}");
+        let v6_lan = run_cmd("ip -6 route get 2001:db8:200::99");
+        assert!(v6_lan.contains(&format!("dev {wan}")), "got: {v6_lan}");
+
+        // 4. Clean teardown restores routing and leaves zero rules/routes in table 20260.
+        NetlinkIfConfiger::remove_transparent_proxy_policy_routing(TABLE, FWMARK);
+        assert!(
+            run_cmd(&format!("ip -4 route show table {TABLE}"))
+                .trim()
+                .is_empty()
+        );
+        assert!(
+            run_cmd(&format!("ip -6 route show table {TABLE}"))
+                .trim()
+                .is_empty()
+        );
+        assert!(!run_cmd("ip -4 rule show").contains(&format!("lookup {TABLE}")));
+        assert!(!run_cmd("ip -6 rule show").contains(&format!("lookup {TABLE}")));
+        let v4_after = run_cmd("ip -4 route get 1.1.1.1");
+        assert!(v4_after.contains(&format!("dev {wan}")), "got: {v4_after}");
+        let v6_after = run_cmd("ip -6 route get 2606:4700:4700::1111");
+        assert!(v6_after.contains(&format!("dev {wan}")), "got: {v6_after}");
     }
 }

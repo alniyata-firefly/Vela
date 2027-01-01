@@ -148,6 +148,19 @@ impl SharedIfConfig {
                             if requested_catch_all != existing_catch_all {
                                 return false;
                             }
+                            // Allow narrow local-proxy TUN link prefixes (172.19.0.0/30, 172.19.0.2/32)
+                            // to coexist with strictly broader routes (e.g. 172.16.0.0/12, 172.19.0.0/24);
+                            // dispatcher resolves via longest-prefix match.
+                            let narrow_proxy_vs_broader_route =
+                                (is_local_proxy_ipv4_link_prefix(requested)
+                                    && *existing_is_route
+                                    && existing.network_length() < requested.network_length())
+                                    || (is_local_proxy_ipv4_link_prefix(*existing)
+                                        && requested_is_route
+                                        && requested.network_length() < existing.network_length());
+                            if narrow_proxy_vs_broader_route {
+                                return false;
+                            }
                             ipv4_cidrs_overlap(requested, *existing)
                         })
                 {
@@ -169,6 +182,19 @@ impl SharedIfConfig {
                             let existing_catch_all =
                                 *existing_is_route && existing.network_length() <= 1;
                             if requested_catch_all != existing_catch_all {
+                                return false;
+                            }
+                            // Allow narrow local-proxy IPv6 link prefix (fdfe:dcba:9876::/126)
+                            // to coexist with strictly broader routes (e.g. fc00::/7, fd00::/8);
+                            // dispatcher resolves via longest-prefix match.
+                            let narrow_proxy_vs_broader_route =
+                                (is_local_proxy_ipv6_link_prefix(requested)
+                                    && *existing_is_route
+                                    && existing.network_length() < requested.network_length())
+                                    || (is_local_proxy_ipv6_link_prefix(*existing)
+                                        && requested_is_route
+                                        && requested.network_length() < existing.network_length());
+                            if narrow_proxy_vs_broader_route {
                                 return false;
                             }
                             ipv6_cidrs_overlap(requested, *existing)
@@ -283,6 +309,15 @@ where
         added: new.difference(old).cloned().collect(),
         removed: old.difference(new).cloned().collect(),
     }
+}
+
+fn is_local_proxy_ipv4_link_prefix(cidr: Ipv4Cidr) -> bool {
+    cidr == Ipv4Cidr::new(Ipv4Addr::new(172, 19, 0, 0), 30).unwrap()
+        || cidr == Ipv4Cidr::new(Ipv4Addr::new(172, 19, 0, 2), 32).unwrap()
+}
+
+fn is_local_proxy_ipv6_link_prefix(cidr: Ipv6Cidr) -> bool {
+    cidr == Ipv6Cidr::new(Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 0), 126).unwrap()
 }
 
 fn ipv4_cidrs_overlap(left: Ipv4Cidr, right: Ipv4Cidr) -> bool {

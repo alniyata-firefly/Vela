@@ -86,4 +86,42 @@ describe('Tauri native command payload contract', () => {
     }
     finally { mock.configs = [{ config: { instance_id: 'fixture' }, source: 'web' }] }
   })
+
+  it('invokes device proxy sync, reconfigure_tun_fd, cache purge, and reality keypair commands with exact contract', async () => {
+    const backend = await import('./backend')
+    const snapshotObj = {
+      state_generation: '12',
+      remote_override_enabled: false,
+      has_local_baseline: true,
+      visible_native_endpoints: [],
+      effective_policy: { enabled: true, mode: 'smart_rule' },
+      mobile_hints: { enabled: true, desired_mtu: 9000 },
+      accepted_sync_seq: '8',
+      persisted_controller_revision_sha256: 'ctrl',
+      desired_effective_revision_sha256: 'desired',
+      applied_effective_revision_sha256: 'applied',
+      apply_state: 'applied',
+    }
+    const base64Bytes = Buffer.from(JSON.stringify(snapshotObj), 'utf8').toString('base64')
+    mock.invoke.mockResolvedValueOnce({ state_generation: '12', snapshot_json: base64Bytes } as never)
+    const syncState = await backend.getDeviceProxySyncState()
+    expect(mock.invoke).toHaveBeenLastCalledWith('get_device_proxy_sync_state')
+    expect(syncState.state_generation).toBe(12)
+    expect(syncState.snapshot.accepted_sync_seq).toBe(8)
+
+    await backend.reconfigureTunFd(55, 'inst-1', 'req-1')
+    expect(mock.invoke).toHaveBeenLastCalledWith('reconfigure_tun_fd', { fd: 55, instanceId: 'inst-1', requestId: 'req-1' })
+
+    await backend.notifyAndroidVpnProxyApplied('rev-1', 'err-1')
+    expect(mock.invoke).toHaveBeenLastCalledWith('notify_android_vpn_proxy_applied', {
+      effectiveRevisionSha256: 'rev-1',
+      error: 'err-1',
+    })
+
+    await backend.purgeMeshNetworkProxyCache('net-1')
+    expect(mock.invoke).toHaveBeenLastCalledWith('purge_mesh_network_proxy_cache', { networkId: 'net-1' })
+
+    await backend.generateRealityKeypair()
+    expect(mock.invoke).toHaveBeenLastCalledWith('generate_reality_keypair')
+  })
 })

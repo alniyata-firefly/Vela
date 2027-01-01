@@ -167,9 +167,20 @@ impl Db {
 
     pub async fn delete_device_with_optional_block(
         &self,
-        (user_id, machine_id): (UserIdInDb, Uuid),
+        device: (UserIdInDb, Uuid),
         block: bool,
     ) -> Result<bool, DbErr> {
+        let (deleted, _) = self
+            .delete_device_with_optional_block_and_affected(device, block)
+            .await?;
+        Ok(deleted)
+    }
+
+    pub async fn delete_device_with_optional_block_and_affected(
+        &self,
+        (user_id, machine_id): (UserIdInDb, Uuid),
+        block: bool,
+    ) -> Result<(bool, Vec<Uuid>), DbErr> {
         // Keep credential invalidation and registry removal in one commit.
         // Registration uses the shared read fence, so an old token cannot
         // recreate this device between these operations.
@@ -194,7 +205,7 @@ impl Db {
         .map_err(sqlx_db_error)?;
         let Some(hostname) = hostname else {
             transaction.commit().await.map_err(sqlx_db_error)?;
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
 
         sqlx::query("UPDATE device_access_tokens SET revoked_at=?,auth_generation=auth_generation+1 WHERE user_id=? AND machine_id=? AND revoked_at IS NULL")
@@ -221,18 +232,21 @@ impl Db {
             .map_err(sqlx_db_error)?;
         }
 
-        if let Err(error) = central_intent::remove_device_from_central_intents(
+        let affected_device_ids = match central_intent::remove_device_from_central_intents(
             &mut transaction,
             user_id,
             machine_id,
         )
         .await
         {
-            transaction.rollback().await.map_err(sqlx_db_error)?;
-            return Err(DbErr::Custom(format!(
-                "remove device from central network intents: {error}"
-            )));
-        }
+            Ok(affected) => affected,
+            Err(error) => {
+                transaction.rollback().await.map_err(sqlx_db_error)?;
+                return Err(DbErr::Custom(format!(
+                    "remove device from central network intents: {error}"
+                )));
+            }
+        };
 
         let result = sqlx::query(
             r#"
@@ -267,6 +281,8 @@ impl Db {
         .execute(&mut *transaction)
         .await
         .map_err(sqlx_db_error)?;
+        // Intentionally preserve `device_proxy_sync_states` so monotonic `sync_seq`
+        // watermarks and revoked endpoint tombstones survive if the device later re-enrolls.
         sqlx::query("DELETE FROM proxy_exits WHERE user_id = ? AND device_id = ?")
             .bind(user_id)
             .bind(&machine_id_value)
@@ -280,7 +296,7 @@ impl Db {
             .await
             .map_err(sqlx_db_error)?;
         transaction.commit().await.map_err(sqlx_db_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok((result.rows_affected() > 0, affected_device_ids))
     }
 }
 

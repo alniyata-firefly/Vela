@@ -540,6 +540,22 @@
   box-shadow: var(--shadow-thumb);
 }
 
+.proxy-mode-group.proxy-preset-group {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 16px;
+}
+
+.proxy-mode-group.proxy-preset-group .button {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 0 12px;
+  white-space: nowrap;
+}
+
 .proxy-group-pills {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1207,6 +1223,16 @@
   .proxy-mode-group .button {
     width: 100%;
     padding: 0 8px;
+  }
+  .proxy-mode-group.proxy-preset-group {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    border-radius: 16px;
+  }
+  .proxy-mode-group.proxy-preset-group .button {
+    width: auto;
+    padding: 0 12px;
   }
   .proxy-group-pills {
     display: grid;

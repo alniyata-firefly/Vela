@@ -616,6 +616,8 @@ impl NetworkApi {
                     runtime_control: None,
                     support_proxy_policy_sync: false,
                     support_proxy_compat: false,
+                    device_proxy_sync_schema_version: 0,
+                    exit_enforcements: Vec::new(),
                 }),
             };
             machines.push(ListMachineItem {

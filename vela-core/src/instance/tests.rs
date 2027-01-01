@@ -261,6 +261,8 @@ mod portable_runtime {
         socket::{SocketContext, udp::PreferredIpv6Source},
     };
 
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    use crate::config::gateway::PortForwardConfig;
     #[cfg(feature = "proxy-packet")]
     use crate::gateway::proxy::wrapped_transport::WrappedTransportKind;
 

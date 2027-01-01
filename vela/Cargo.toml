@@ -3,7 +3,7 @@ name = "vela"
 description = "A full meshed p2p VPN, connecting all your devices in one network with one command."
 homepage = "https://github.com/alniyata-firefly/Vela"
 repository = "https://github.com/alniyata-firefly/Vela"
-version = "3.0.3"
+version = "3.1.0"
 edition.workspace = true
 rust-version.workspace = true
 authors = ["kkrainbow"]
@@ -185,9 +185,10 @@ network-interface = "2.0.5"
 
 # for wireguard
 boringtun = { version = "0.7.1", optional = true }
-# Share the workspace HMAC/SHA2 digest generation for WireGuard key derivation.
+# Share the workspace HMAC/SHA2 digest generation for WireGuard key derivation and proxy scope hashing.
 hkdf = { version = "0.12.4", optional = true }
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
+x25519-dalek = { workspace = true, features = ["static_secrets"], optional = true }
 
 # for cli
 tabled = { version = "0.22", optional = true }
@@ -380,8 +381,8 @@ full = [
 ]
 dns-tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 proxy-compat = ["dep:vela-proxy-compat", "dns-tls"]
-cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
-wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "vela-proto/wireguard"]
+cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width"]
+wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "ring-crypto", "vela-proto/wireguard"]
 quic = ["wrapped-transport", "vela-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "vela-proto/quic"]
 kcp = ["wrapped-transport", "vela-core/proxy-packet", "dep:kcp-sys"]
 mimalloc = ["dep:mimalloc"]
@@ -400,7 +401,7 @@ websocket = [
     "dep:rustls",
     "vela-proto/websocket",
 ]
-reality = ["dep:vela-reality"]
+reality = ["dep:vela-reality", "dep:x25519-dalek"]
 smoltcp = ["vela-core/proxy-smoltcp-stack"]
 icmp-proxy = ["vela-core/proxy-packet"]
 socks5 = ["smoltcp"]

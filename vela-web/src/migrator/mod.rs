@@ -18,6 +18,9 @@ mod m20261017_000016_management_connection_events;
 mod m20261218_000017_gateway_listeners;
 mod m20261227_000018_member_role_and_proxy_policy;
 mod m20261227_000019_standalone_proxy_plane;
+mod m20261229_000020_device_proxy_configs;
+mod m20261231_000021_proxy_policy_templates;
+mod m20261231_000022_drop_controller_proxy_policy_tables;
 
 pub struct Migrator;
 
@@ -42,6 +45,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261218_000017_gateway_listeners::Migration),
             Box::new(m20261227_000018_member_role_and_proxy_policy::Migration),
             Box::new(m20261227_000019_standalone_proxy_plane::Migration),
+            Box::new(m20261229_000020_device_proxy_configs::Migration),
+            Box::new(m20261231_000021_proxy_policy_templates::Migration),
+            Box::new(m20261231_000022_drop_controller_proxy_policy_tables::Migration),
         ]
     }
 }

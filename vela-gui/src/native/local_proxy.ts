@@ -10,6 +10,146 @@ export type LocalRoutingMode = 'smart_rule' | 'global_proxy' | 'mesh_only'
 export type LocalDnsMode = 'real_ip' | 'fake_ip'
 export type LocalGroupKind = 'select' | 'url_test' | 'fallback' | 'load_balance'
 
+export type RuleAction =
+  | 'route'
+  | 'reject'
+  | 'reject_drop'
+  | 'hijack_dns'
+  | 'sniff'
+  | 'resolve'
+  | 'route_options'
+  | 'sub_rule'
+
+export interface RuleRouteOptions {
+  sniff_override_destination?: boolean | null
+  sniff_timeout_ms?: number | null
+  domain_strategy?: string | null
+  udp_disable_domain_unmapping?: boolean | null
+}
+
+export interface RuleMatch {
+  network?: string[]
+  sniff_protocol?: string[]
+  inbound?: string[]
+  inbound_user?: string[]
+  domain?: string[]
+  domain_suffix?: string[]
+  domain_keyword?: string[]
+  domain_regex?: string[]
+  ip_cidr?: string[]
+  src_ip_cidr?: string[]
+  ip_is_private?: boolean | null
+  src_ip_is_private?: boolean | null
+  dst_port?: string[]
+  src_port?: string[]
+  rule_set?: string[]
+  process_name?: string[]
+  process_path?: string[]
+  app_package?: string[]
+  uid?: number[]
+  dscp?: number[]
+  wifi_ssid?: string[]
+  network_type?: string[]
+  mesh_network?: string[]
+  member_group?: string[]
+  any?: RuleMatch[]
+  all?: RuleMatch[]
+  invert?: boolean
+  no_resolve?: boolean
+}
+
+export type RuleCondition =
+  | { type: 'domain'; values: string[] }
+  | { type: 'domain_suffix'; values: string[] }
+  | { type: 'domain_keyword'; values: string[] }
+  | { type: 'domain_regex'; pattern: string }
+  | { type: 'ip_cidr'; values: string[] }
+  | { type: 'dst_port'; ports: string[] }
+  | { type: 'protocol'; values: string[] }
+  | { type: 'rule_set'; tags: string[] }
+  | { type: 'process_name'; values: string[] }
+  | { type: 'app_package'; values: string[] }
+  | { type: 'match_all' }
+
+export interface RuleSpec extends RuleMatch {
+  id: string
+  name: string
+  enabled: boolean
+  condition?: RuleCondition | null
+  action?: RuleAction
+  target: string
+  sub_rule?: string | null
+  route_options?: RuleRouteOptions | null
+}
+
+export type RuleSetFormat =
+  | 'srs_binary'
+  | 'plain_domain'
+  | 'plain_ip_cidr'
+  | 'plain_classical'
+  | 'clash_yaml_domain'
+  | 'clash_yaml_ip_cidr'
+  | 'clash_yaml_classical'
+
+export interface RuleSetSpec {
+  tag: string
+  format: RuleSetFormat | string
+  url?: string | null
+  update_interval_secs: number
+  sha256?: string | null
+  download_detour?: string | null
+  max_bytes?: number | null
+  enabled?: boolean
+}
+
+export type SubscriptionRuleMode = 'nodes_only' | 'full_profile'
+
+export interface SubscriptionSourceSpec {
+  id: string
+  name: string
+  url: string
+  enabled: boolean
+  format: string
+  rule_mode: SubscriptionRuleMode
+  update_interval_secs: number
+  download_detour?: string | null
+  include_regex?: string | null
+  exclude_regex?: string | null
+  inject_native_exits_to_groups?: string[]
+  last_updated_unix_ms?: number | null
+  last_error?: string | null
+}
+
+export type ProxyPresetMode = 'bypass_cn' | 'gfw_list' | 'global' | 'mesh_only' | 'custom'
+
+export interface DnsRuleSpec {
+  id: string
+  domains: string[]
+  domain_suffixes: string[]
+  domain_keywords: string[]
+  domain_regexes?: string[]
+  rule_sets: string[]
+  query_types: string[]
+  invert?: boolean
+  action: 'route' | 'reject'
+  server?: string | null
+  expect_response_cidrs: string[]
+  expect_response_rule_sets: string[]
+}
+
+export interface DnsConfigSpec {
+  enabled: boolean
+  mode?: LocalDnsMode
+  hijack_port_53: boolean
+  reverse_mapping: boolean
+  store_fakeip: boolean
+  servers: Array<Record<string, unknown>>
+  rules: DnsRuleSpec[]
+  final_server: string
+  default_domain_resolver: string
+  fake_ip_filter?: string[]
+}
+
 export interface LocalTransportSpec {
   network: string
   tls: boolean
@@ -40,15 +180,104 @@ export interface LocalExternalOutbound {
   udp: boolean
 }
 
+export interface LocalNativeL3Outbound {
+  public_endpoints: string[]
+  reality_public_key: string
+  reality_short_id: string
+  reality_sni?: string
+  reality_listen_port?: number
+  parallel_lanes?: number
+  fingerprint?: string | null
+}
+
 export interface LocalProxyEndpoint {
   id: string
   name: string
   kind: 'external' | 'vela_native' | 'direct' | 'reject' | 'mesh'
   region: string
   tags: string[]
+  native_peer_ip?: string | null
+  native_member_id?: string | null
+  source_network_id?: string | null
+  source_network_name?: string | null
+  native_l3?: LocalNativeL3Outbound | null
   external?: LocalExternalOutbound | null
   weight?: number
   enabled: boolean
+}
+
+export type OutboundEndpointSpec = LocalProxyEndpoint
+
+export interface ProxyLocalInboundConfig {
+  mixed_enabled: boolean
+  mixed_port: number
+  allow_lan: boolean
+  auth_username: string
+  auth_password: string
+  system_http_proxy?: boolean
+}
+
+export interface ProxyPolicyBundle {
+  enabled: boolean
+  mode: LocalRoutingMode
+  preset_mode?: ProxyPresetMode | null
+  default_group: string
+  final_target?: string | null
+  endpoints: LocalProxyEndpoint[]
+  groups: Array<Record<string, unknown>>
+  rule_sets: RuleSetSpec[]
+  override_rules?: RuleSpec[]
+  rules: RuleSpec[]
+  sub_rules?: Record<string, RuleSpec[]>
+  subscriptions?: SubscriptionSourceSpec[]
+  dns: DnsConfigSpec
+  disallowed_applications: string[]
+  direct_bypass_cidrs: string[]
+  sniffer_enabled: boolean
+  tun_enabled: boolean
+  tun_mtu?: number | null
+  bypass_lan: boolean
+  local_inbound: ProxyLocalInboundConfig
+}
+
+export interface LocalProxyBaseline {
+  policy: ProxyPolicyBundle
+  selected_group_targets: Record<string, string>
+  mode_override?: LocalRoutingMode | null
+  source: string
+  updated_unix_ms: number
+}
+
+export interface MobileProxyHints {
+  enabled: boolean
+  desired_mtu: number
+  system_http_proxy_enabled: boolean
+  mixed_enabled: boolean
+  mixed_port: number
+  allow_lan: boolean
+  has_inbound_auth: boolean
+  bypass_lan: boolean
+  disallowed_applications: string[]
+}
+
+export type DeviceProxyApplyState = 'pending' | 'applied' | 'degraded' | 'failed'
+
+export interface DeviceProxyHostSnapshot {
+  state_generation: number
+  controller_scope?: string | null
+  remote_override_enabled: boolean
+  has_local_baseline: boolean
+  visible_native_endpoints: LocalProxyEndpoint[]
+  effective_policy: ProxyPolicyBundle
+  local_baseline?: LocalProxyBaseline | null
+  remote_policy?: ProxyPolicyBundle | null
+  mobile_hints: MobileProxyHints
+  accepted_sync_seq: number
+  persisted_controller_revision_sha256: string
+  desired_effective_revision_sha256: string
+  applied_effective_revision_sha256: string
+  apply_state: DeviceProxyApplyState
+  last_apply_error?: string | null
 }
 
 export interface LocalSubscriptionProfile {
@@ -76,9 +305,14 @@ export type LocalRuleMatchType =
   | 'domain_suffix'
   | 'domain'
   | 'domain_keyword'
+  | 'domain_regex'
   | 'ip_cidr'
+  | 'src_ip_cidr'
   | 'dst_port'
+  | 'network'
   | 'rule_set'
+  | 'process_name'
+  | 'app_package'
 
 export interface LocalProxyRule {
   id: string
@@ -87,6 +321,8 @@ export interface LocalProxyRule {
   matchType: LocalRuleMatchType
   value: string
   target: string
+  invert?: boolean
+  noResolve?: boolean
 }
 
 export type LocalDnsUpstreamStrategy = 'race' | 'fallback'
@@ -115,6 +351,7 @@ export interface LocalProxyNetworkConfig {
   enableIpv6: boolean
   enableUdp: boolean
   allowInsecure: boolean
+  tunEnabled: boolean
   tunMtu: number
   customBypassCidrs: string[]
 }
@@ -133,9 +370,12 @@ export interface LocalProxyConfig {
   schemaVersion?: number
   enabled: boolean
   mode: LocalRoutingMode
+  presetMode?: ProxyPresetMode
+  finalTarget?: string
   subscriptions: LocalSubscriptionProfile[]
   manualNodes: LocalProxyEndpoint[]
   groups: LocalPolicyGroup[]
+  overrideRules?: LocalProxyRule[]
   rules: LocalProxyRule[]
   presets: {
     cnDirect: boolean
@@ -150,6 +390,276 @@ export interface LocalProxyConfig {
   perAppEnabled: boolean
   disallowedApplications: string[]
   selectedTargets: Record<string, string>
+}
+
+export function defaultFakeIpFilter(): string[] {
+  return [
+    '*.lan',
+    '*.local',
+    '*.home.arpa',
+    'time.*',
+    'time.*.*',
+    'ntp.*',
+    'ntp.*.*',
+    'stun.*.*',
+    'stun.*.*.*',
+    'localhost.ptlogin2.qq.com',
+    'localhost.sec.qq.com',
+    'dns.msftncsi.com',
+    'www.msftncsi.com',
+    'www.msftconnecttest.com',
+  ]
+}
+
+export function defaultBuiltinRuleSets(): RuleSetSpec[] {
+  const maxBytes = 16 * 1024 * 1024
+  return [
+    {
+      tag: 'geosite-cn',
+      format: 'srs_binary',
+      url: 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs',
+      update_interval_secs: 86_400,
+      sha256: null,
+      download_detour: null,
+      max_bytes: maxBytes,
+      enabled: true,
+    },
+    {
+      tag: 'geoip-cn',
+      format: 'srs_binary',
+      url: 'https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs',
+      update_interval_secs: 86_400,
+      sha256: null,
+      download_detour: null,
+      max_bytes: maxBytes,
+      enabled: true,
+    },
+    {
+      tag: 'geosite-geolocation-!cn',
+      format: 'srs_binary',
+      url: 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs',
+      update_interval_secs: 86_400,
+      sha256: null,
+      download_detour: null,
+      max_bytes: maxBytes,
+      enabled: true,
+    },
+    {
+      tag: 'geosite-private',
+      format: 'srs_binary',
+      url: 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs',
+      update_interval_secs: 86_400,
+      sha256: null,
+      download_detour: null,
+      max_bytes: maxBytes,
+      enabled: true,
+    },
+    {
+      tag: 'ad-reject',
+      format: 'srs_binary',
+      url: 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs',
+      update_interval_secs: 86_400,
+      sha256: null,
+      download_detour: null,
+      max_bytes: maxBytes,
+      enabled: true,
+    },
+  ]
+}
+
+export function formatBytes(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  let value = bytes
+  let idx = 0
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024
+    idx++
+  }
+  return `${idx === 0 ? Math.round(value) : Number(value.toFixed(2))} ${units[idx]}`
+}
+
+export function formatDurationSecs(secs?: number | null): string {
+  if (secs == null || !Number.isFinite(secs) || secs < 0) return '—'
+  if (secs < 60) return `${Number(secs.toFixed(1))} s`
+  if (secs < 3600) return `${Number((secs / 60).toFixed(1))} min`
+  if (secs < 86400) return `${Number((secs / 3600).toFixed(1))} h`
+  return `${Number((secs / 86400).toFixed(1))} d`
+}
+
+export function describeRuleCondition(raw: RuleCondition | Record<string, unknown>): string {
+  const cond = raw as Record<string, unknown>
+  const type = String(cond.type ?? 'match_all')
+  if (type === 'match_all') return 'MATCH'
+  if (type === 'domain_regex') return `DOMAIN-REGEX: ${String(cond.pattern ?? '')}`
+  if (type === 'dst_port') {
+    const ports = Array.isArray(cond.ports) ? cond.ports.map(String) : []
+    return `DST-PORT: ${ports.join(', ')}`
+  }
+  if (type === 'rule_set') {
+    const tags = Array.isArray(cond.tags) ? cond.tags.map(String) : []
+    return `RULE-SET: ${tags.join(', ')}`
+  }
+  const values = Array.isArray(cond.values) ? cond.values.map(String) : []
+  return `${type.toUpperCase().replace(/_/g, '-')}: ${values.join(', ')}`
+}
+
+export function describeRuleMatch(match: Partial<RuleMatch>): string {
+  const parts: string[] = []
+  if (match.network?.length) parts.push(`NETWORK: ${match.network.join(', ')}`)
+  if (match.sniff_protocol?.length) parts.push(`SNIFF: ${match.sniff_protocol.join(', ')}`)
+  if (match.inbound?.length) parts.push(`INBOUND: ${match.inbound.join(', ')}`)
+  if (match.inbound_user?.length) parts.push(`INBOUND-USER: ${match.inbound_user.join(', ')}`)
+  if (match.domain?.length) parts.push(`DOMAIN: ${match.domain.join(', ')}`)
+  if (match.domain_suffix?.length) parts.push(`DOMAIN-SUFFIX: ${match.domain_suffix.join(', ')}`)
+  if (match.domain_keyword?.length) parts.push(`DOMAIN-KEYWORD: ${match.domain_keyword.join(', ')}`)
+  if (match.domain_regex?.length) parts.push(`DOMAIN-REGEX: ${match.domain_regex.join(', ')}`)
+  if (match.ip_cidr?.length) parts.push(`IP-CIDR: ${match.ip_cidr.join(', ')}`)
+  if (match.src_ip_cidr?.length) parts.push(`SRC-IP-CIDR: ${match.src_ip_cidr.join(', ')}`)
+  if (typeof match.ip_is_private === 'boolean') {
+    parts.push(match.ip_is_private ? 'IP-IS-PRIVATE' : 'IP-NOT-PRIVATE')
+  }
+  if (typeof match.src_ip_is_private === 'boolean') {
+    parts.push(match.src_ip_is_private ? 'SRC-IP-PRIVATE' : 'SRC-IP-NOT-PRIVATE')
+  }
+  if (match.dst_port?.length) parts.push(`DST-PORT: ${match.dst_port.join(', ')}`)
+  if (match.src_port?.length) parts.push(`SRC-PORT: ${match.src_port.join(', ')}`)
+  if (match.rule_set?.length) parts.push(`RULE-SET: ${match.rule_set.join(', ')}`)
+  if (match.process_name?.length) parts.push(`PROCESS: ${match.process_name.join(', ')}`)
+  if (match.process_path?.length) parts.push(`PROCESS-PATH: ${match.process_path.join(', ')}`)
+  if (match.app_package?.length) parts.push(`APP: ${match.app_package.join(', ')}`)
+  if (match.uid?.length) parts.push(`UID: ${match.uid.join(', ')}`)
+  if (match.dscp?.length) parts.push(`DSCP: ${match.dscp.join(', ')}`)
+  if (match.wifi_ssid?.length) parts.push(`WIFI-SSID: ${match.wifi_ssid.join(', ')}`)
+  if (match.network_type?.length) parts.push(`NET-TYPE: ${match.network_type.join(', ')}`)
+  if (match.mesh_network?.length) parts.push(`MESH: ${match.mesh_network.join(', ')}`)
+  if (match.member_group?.length) parts.push(`MEMBER-GROUP: ${match.member_group.join(', ')}`)
+  if (match.any?.length) {
+    parts.push(`ANY(${match.any.map(sub => describeRuleMatch(sub)).join(' | ')})`)
+  }
+  if (match.all?.length) {
+    parts.push(`ALL(${match.all.map(sub => describeRuleMatch(sub)).join(' & ')})`)
+  }
+
+  let expr = parts.length > 0 ? parts.join(' AND ') : 'MATCH'
+  if (match.invert) expr = `NOT(${expr})`
+  if (match.no_resolve) expr = `${expr} [no-resolve]`
+  return expr
+}
+
+function hasStructuredMatchFields(rule: Partial<RuleSpec>): boolean {
+  return Boolean(
+    rule.network?.length ||
+      rule.sniff_protocol?.length ||
+      rule.inbound?.length ||
+      rule.inbound_user?.length ||
+      rule.domain?.length ||
+      rule.domain_suffix?.length ||
+      rule.domain_keyword?.length ||
+      rule.domain_regex?.length ||
+      rule.ip_cidr?.length ||
+      rule.src_ip_cidr?.length ||
+      typeof rule.ip_is_private === 'boolean' ||
+      typeof rule.src_ip_is_private === 'boolean' ||
+      rule.dst_port?.length ||
+      rule.src_port?.length ||
+      rule.rule_set?.length ||
+      rule.process_name?.length ||
+      rule.process_path?.length ||
+      rule.app_package?.length ||
+      rule.uid?.length ||
+      rule.dscp?.length ||
+      rule.wifi_ssid?.length ||
+      rule.network_type?.length ||
+      rule.mesh_network?.length ||
+      rule.member_group?.length ||
+      rule.any?.length ||
+      rule.all?.length,
+  )
+}
+
+export function describeRuleSpec(raw: Partial<RuleSpec> | Record<string, unknown> | null | undefined): string {
+  if (!raw || typeof raw !== 'object') return 'MATCH'
+  const rule = raw as Partial<RuleSpec>
+  const hasStructured = hasStructuredMatchFields(rule)
+  let expr: string
+
+  if (hasStructured && rule.condition) {
+    const legacyExpr = describeRuleCondition(rule.condition)
+    const structuredExpr = describeRuleMatch({ ...rule, invert: false, no_resolve: false })
+    expr = `${legacyExpr} AND ${structuredExpr}`
+    if (rule.invert) expr = `NOT(${expr})`
+    if (rule.no_resolve) expr = `${expr} [no-resolve]`
+  } else if (hasStructured) {
+    expr = describeRuleMatch(rule)
+  } else if (rule.condition) {
+    expr = describeRuleCondition(rule.condition)
+    if (rule.invert) expr = `NOT(${expr})`
+    if (rule.no_resolve) expr = `${expr} [no-resolve]`
+  } else {
+    expr = describeRuleMatch(rule)
+  }
+
+  const action = rule.action ?? 'route'
+  if (action === 'sub_rule') {
+    return `${expr} -> SUB-RULE(${rule.sub_rule || '?'})`
+  }
+  if (action !== 'route') {
+    return `${expr} [${action.toUpperCase().replace(/_/g, '-')}]`
+  }
+  return expr
+}
+
+export function applyLocalProxyPreset(
+  config: LocalProxyConfig,
+  preset: ProxyPresetMode,
+): LocalProxyConfig {
+  const defaultGroup = config.groups[0]?.name || 'PROXY'
+  switch (preset) {
+    case 'bypass_cn':
+      return {
+        ...config,
+        mode: 'smart_rule',
+        presetMode: 'bypass_cn',
+        finalTarget: defaultGroup,
+        presets: {
+          ...config.presets,
+          cnDirect: true,
+          overseasProxy: true,
+        },
+      }
+    case 'gfw_list':
+      return {
+        ...config,
+        mode: 'smart_rule',
+        presetMode: 'gfw_list',
+        finalTarget: 'DIRECT',
+        presets: {
+          ...config.presets,
+          cnDirect: false,
+          overseasProxy: false,
+        },
+      }
+    case 'global':
+      return {
+        ...config,
+        mode: 'global_proxy',
+        presetMode: 'global',
+        finalTarget: defaultGroup,
+      }
+    case 'mesh_only':
+      return {
+        ...config,
+        mode: 'mesh_only',
+        presetMode: 'mesh_only',
+        finalTarget: 'DIRECT',
+      }
+    case 'custom':
+      return {
+        ...config,
+        presetMode: 'custom',
+      }
+  }
 }
 
 export const DEFAULT_EXCLUDE_REGEX = '免费|试用|过期|剩余|流量|官网|重置'
@@ -174,13 +684,15 @@ const LAN_BYPASS_CIDRS = [
   'ff00::/8',
 ]
 
-export const CURRENT_LOCAL_PROXY_SCHEMA_VERSION = 2
+export const CURRENT_LOCAL_PROXY_SCHEMA_VERSION = 3
 
 export function defaultLocalProxyConfig(): LocalProxyConfig {
   return {
     schemaVersion: CURRENT_LOCAL_PROXY_SCHEMA_VERSION,
     enabled: false,
     mode: 'smart_rule',
+    presetMode: 'bypass_cn',
+    finalTarget: 'PROXY',
     subscriptions: [],
     manualNodes: [],
     groups: [
@@ -199,6 +711,7 @@ export function defaultLocalProxyConfig(): LocalProxyConfig {
         regionPriority: ['HK', 'TW', 'JP'],
       },
     ],
+    overrideRules: [],
     rules: [],
     presets: {
       cnDirect: true,
@@ -227,6 +740,7 @@ export function defaultLocalProxyConfig(): LocalProxyConfig {
       enableIpv6: true,
       enableUdp: true,
       allowInsecure: false,
+      tunEnabled: true,
       tunMtu: 9000,
       customBypassCidrs: [],
     },
@@ -252,8 +766,19 @@ export function normalizeLocalProxyConfig(parsed?: Partial<LocalProxyConfig> | n
   const rawMtu = Number(parsed.network?.tunMtu)
   // One-time migration from legacy default MTU 1400 -> 9000 (pure-proxy TUN matches ClashMetaForAndroid;
   // dual-plane Mesh automatically caps to <= 1300 in mobile_vpn.ts).
-  const migratedMtu = prevVersion < CURRENT_LOCAL_PROXY_SCHEMA_VERSION && rawMtu === 1400 ? 9000 : rawMtu
+  const migratedMtu = prevVersion < 2 && rawMtu === 1400 ? 9000 : rawMtu
   const tunMtu = Number.isFinite(migratedMtu) ? Math.max(1280, Math.min(9000, Math.round(migratedMtu))) : base.network.tunMtu
+  // One-time v2 -> v3 migration: upgrade legacy default single-server fallback DNS (`223.5.5.5`)
+  // to low-latency race mode (`local` + `223.5.5.5` + `119.29.29.29`), leaving custom configs intact.
+  const rawDomesticDns = String(parsed.dns?.domesticServer ?? base.dns.domesticServer).trim()
+  const isLegacyDefaultFallbackDns =
+    prevVersion < 3 && parsed.dns?.upstreamStrategy === 'fallback' && rawDomesticDns === '223.5.5.5'
+  const migratedUpstreamStrategy: LocalDnsUpstreamStrategy = isLegacyDefaultFallbackDns
+    ? 'race'
+    : parsed.dns?.upstreamStrategy === 'fallback'
+      ? 'fallback'
+      : 'race'
+  const migratedDomesticDns = isLegacyDefaultFallbackDns ? base.dns.domesticServer : (parsed.dns?.domesticServer ?? base.dns.domesticServer)
   const rawInboundPort = Number(parsed.inbound?.port)
   const inboundPort = Number.isFinite(rawInboundPort)
     ? Math.max(1024, Math.min(65535, Math.round(rawInboundPort)))
@@ -266,7 +791,8 @@ export function normalizeLocalProxyConfig(parsed?: Partial<LocalProxyConfig> | n
     dns: {
       ...base.dns,
       ...(parsed.dns ?? {}),
-      upstreamStrategy: parsed.dns?.upstreamStrategy === 'fallback' ? 'fallback' : 'race',
+      domesticServer: migratedDomesticDns,
+      upstreamStrategy: migratedUpstreamStrategy,
       fakeipTtlSecs: Math.max(1, Math.min(300, Number(parsed.dns?.fakeipTtlSecs ?? base.dns.fakeipTtlSecs) || 5)),
     },
     probe: {
@@ -279,6 +805,7 @@ export function normalizeLocalProxyConfig(parsed?: Partial<LocalProxyConfig> | n
     network: {
       ...base.network,
       ...(parsed.network ?? {}),
+      tunEnabled: parsed.network?.tunEnabled ?? base.network.tunEnabled,
       tunMtu,
       customBypassCidrs: Array.isArray(parsed.network?.customBypassCidrs)
         ? parsed.network!.customBypassCidrs.map(s => String(s).trim()).filter(Boolean)
@@ -296,9 +823,32 @@ export function normalizeLocalProxyConfig(parsed?: Partial<LocalProxyConfig> | n
     subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
     manualNodes: Array.isArray(parsed.manualNodes) ? parsed.manualNodes : [],
     groups: Array.isArray(parsed.groups) && parsed.groups.length > 0 ? parsed.groups : base.groups,
+    overrideRules: Array.isArray(parsed.overrideRules) ? parsed.overrideRules : [],
     rules: Array.isArray(parsed.rules) ? parsed.rules : [],
+    presetMode: parsed.presetMode ?? base.presetMode,
+    finalTarget: parsed.finalTarget ?? base.finalTarget,
     disallowedApplications: Array.isArray(parsed.disallowedApplications) ? parsed.disallowedApplications : [],
     selectedTargets: parsed.selectedTargets && typeof parsed.selectedTargets === 'object' ? parsed.selectedTargets : {},
+  }
+}
+
+export function hasStoredLocalProxyConfig(): boolean {
+  try {
+    return localStorage.getItem(LOCAL_PROXY_STORAGE_KEY) !== null
+  } catch {
+    return false
+  }
+}
+
+export function readStoredLocalProxySchemaVersion(): number {
+  try {
+    const raw = localStorage.getItem(LOCAL_PROXY_STORAGE_KEY)
+    if (!raw) return CURRENT_LOCAL_PROXY_SCHEMA_VERSION
+    const parsed = JSON.parse(raw) as Partial<LocalProxyConfig> | null
+    const ver = Number(parsed?.schemaVersion ?? 1)
+    return Number.isFinite(ver) ? ver : 1
+  } catch {
+    return CURRENT_LOCAL_PROXY_SCHEMA_VERSION
   }
 }
 
@@ -317,6 +867,101 @@ export function saveLocalProxyConfig(config: LocalProxyConfig): void {
     localStorage.setItem(LOCAL_PROXY_STORAGE_KEY, JSON.stringify(config))
   } catch {
     // Ignore quota or storage unavailability errors.
+  }
+}
+
+let latestHostProxySnapshot: DeviceProxyHostSnapshot | null = null
+
+export function setLatestHostProxySnapshot(snapshot: DeviceProxyHostSnapshot | null): void {
+  latestHostProxySnapshot = snapshot
+}
+
+export function getLatestHostProxySnapshot(): DeviceProxyHostSnapshot | null {
+  return latestHostProxySnapshot
+}
+
+function clampTunMtu(raw: number | null | undefined): number {
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num <= 0) return 9000
+  return Math.max(1280, Math.min(9000, Math.round(num)))
+}
+
+export function computeMobileProxyHintsLocal(
+  policy: ProxyPolicyBundle,
+  hasMeshInstance: boolean,
+): MobileProxyHints {
+  const configuredMtu = clampTunMtu(policy.tun_mtu)
+  const desiredMtu = hasMeshInstance ? Math.min(configuredMtu, 1300) : configuredMtu
+  const inbound = policy.local_inbound ?? {
+    mixed_enabled: false,
+    mixed_port: 7890,
+    allow_lan: false,
+    auth_username: '',
+    auth_password: '',
+  }
+  const hasInboundAuth = Boolean(inbound.auth_username || inbound.auth_password)
+  const systemHttpProxyEnabled = Boolean(policy.enabled && inbound.system_http_proxy === true && !hasInboundAuth)
+  const mixedEnabled = Boolean(inbound.mixed_enabled || systemHttpProxyEnabled)
+  const allowLan = inbound.mixed_enabled ? Boolean(inbound.allow_lan) : false
+  const mixedPort = inbound.mixed_port > 0 ? inbound.mixed_port : 7890
+
+  return {
+    enabled: Boolean(policy.enabled),
+    desired_mtu: desiredMtu,
+    system_http_proxy_enabled: systemHttpProxyEnabled,
+    mixed_enabled: mixedEnabled,
+    mixed_port: mixedPort,
+    allow_lan: allowLan,
+    has_inbound_auth: hasInboundAuth,
+    bypass_lan: policy.bypass_lan ?? true,
+    disallowed_applications: Array.isArray(policy.disallowed_applications)
+      ? [...policy.disallowed_applications]
+      : [],
+  }
+}
+
+export function getEffectiveMobileProxyHintsFromHost(hasMeshInstance: boolean): {
+  hints: MobileProxyHints
+  configuredMtu: number
+  desiredRevision: string
+  fromHost: boolean
+} {
+  if (latestHostProxySnapshot) {
+    const hostHints = latestHostProxySnapshot.mobile_hints
+    const configuredMtu = clampTunMtu(
+      latestHostProxySnapshot.effective_policy?.tun_mtu ?? hostHints?.desired_mtu ?? 9000,
+    )
+    const desiredMtu = hasMeshInstance ? Math.min(configuredMtu, 1300) : configuredMtu
+    const fallbackHints = computeMobileProxyHintsLocal(
+      latestHostProxySnapshot.effective_policy,
+      hasMeshInstance,
+    )
+    const mergedHints: MobileProxyHints = hostHints
+      ? {
+          ...fallbackHints,
+          ...hostHints,
+          desired_mtu: desiredMtu,
+          disallowed_applications: Array.isArray(hostHints.disallowed_applications)
+            ? [...hostHints.disallowed_applications]
+            : fallbackHints.disallowed_applications,
+        }
+      : fallbackHints
+    return {
+      hints: mergedHints,
+      configuredMtu,
+      desiredRevision: latestHostProxySnapshot.desired_effective_revision_sha256 || '',
+      fromHost: true,
+    }
+  }
+
+  const fallbackConfig = loadLocalProxyConfig()
+  const fallbackBundle = compileLocalProxyBundle(fallbackConfig)
+  const configuredMtu = clampTunMtu(fallbackBundle.tun_mtu)
+  return {
+    hints: computeMobileProxyHintsLocal(fallbackBundle, hasMeshInstance),
+    configuredMtu,
+    desiredRevision: '',
+    fromHost: false,
   }
 }
 
@@ -401,6 +1046,14 @@ export function inferRegion(name: string): string {
   return ''
 }
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
 function parseDnsUpstreamSpec(tag: string, raw: string, detour?: string) {
   const value = raw.trim()
   if (value.startsWith('https://')) {
@@ -409,7 +1062,7 @@ function parseDnsUpstreamSpec(tag: string, raw: string, detour?: string) {
       return {
         type: 'https',
         tag,
-        server: u.hostname,
+        server: u.hostname.replace(/^\[|\]$/g, ''),
         server_port: u.port ? Number(u.port) : 443,
         path: u.pathname || '/dns-query',
         ...(detour ? { detour } : {}),
@@ -425,7 +1078,7 @@ function parseDnsUpstreamSpec(tag: string, raw: string, detour?: string) {
       return {
         type: 'tls',
         tag,
-        server: u.hostname,
+        server: u.hostname.replace(/^\[|\]$/g, ''),
         server_port: u.port ? Number(u.port) : 853,
         ...(detour ? { detour } : {}),
         domain_resolver: 'direct-dns',
@@ -438,6 +1091,17 @@ function parseDnsUpstreamSpec(tag: string, raw: string, detour?: string) {
     return { type: 'local', tag }
   }
   const hostPort = value.replace(/^udp:\/\//i, '')
+  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(hostPort)
+  if (bracketed) {
+    const port = bracketed[2] ? Number(bracketed[2]) : 53
+    return {
+      type: 'udp',
+      tag,
+      server: bracketed[1],
+      server_port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 53,
+      ...(detour ? { detour } : {}),
+    }
+  }
   const lastColon = hostPort.lastIndexOf(':')
   const hasPort = lastColon > 0 && !hostPort.endsWith(']') && hostPort.indexOf(':') === lastColon
   const server = hasPort ? hostPort.slice(0, lastColon) : hostPort.replace(/^\[|\]$/g, '')
@@ -487,14 +1151,27 @@ function buildDnsUpstreamSpecs(
   fallback: string,
   strategy: LocalDnsUpstreamStrategy,
   detour?: string,
+  includeLocalInPlaintextDirect = false,
 ): Array<Record<string, unknown>> {
   const list = parseDnsUpstreamList(raw, fallback)
-  if (list.length === 1) {
-    return [parseDnsUpstreamSpec(tag, list[0], detour)]
+  const hasExplicitLocal = list.some(e => {
+    const low = e.toLowerCase()
+    return low === 'local' || low === 'system'
+  })
+  const hasEncrypted = list.some(e => {
+    const low = e.toLowerCase()
+    return low.startsWith('https://') || low.startsWith('tls://')
+  })
+  const effectiveList =
+    includeLocalInPlaintextDirect && !detour && !hasExplicitLocal && !hasEncrypted
+      ? ['local', ...list]
+      : list
+  if (effectiveList.length === 1) {
+    return [parseDnsUpstreamSpec(tag, effectiveList[0], detour)]
   }
-  const memberTags = list.map((_, idx) => `${tag}-${idx}`)
+  const memberTags = effectiveList.map((_, idx) => `${tag}-${idx}`)
   return [
-    ...list.map((entry, idx) => parseDnsUpstreamSpec(memberTags[idx], entry, detour)),
+    ...effectiveList.map((entry, idx) => parseDnsUpstreamSpec(memberTags[idx], entry, detour)),
     {
       type: 'group',
       tag,
@@ -507,12 +1184,14 @@ function buildDnsUpstreamSpecs(
 export interface CompileLocalProxyBundleOptions {
   /** Ensure loopback mixed HTTP/SOCKS5 inbound is listening on Android so VpnService.setHttpProxy can connect. */
   enableAndroidSystemHttpProxy?: boolean
+  /** Override TUN capture flag when compiling a policy bundle. */
+  tunEnabled?: boolean
 }
 
 export function compileLocalProxyBundle(
   config: LocalProxyConfig,
   options?: CompileLocalProxyBundleOptions,
-): Record<string, unknown> {
+): ProxyPolicyBundle {
   const normalized = normalizeLocalProxyConfig(config)
   const endpoints = collectEnabledEndpoints(normalized).map(ep => {
     if (!ep.external) return ep
@@ -552,116 +1231,203 @@ export function compileLocalProxyBundle(
     }
   })
 
-  const compiledRules: Array<Record<string, unknown>> = []
+  const compiledOverrideRules: RuleSpec[] = []
+  const compiledRules: RuleSpec[] = []
+  const requiredRuleSetTags = new Set<string>()
   const directDnsDomains = new Set<string>()
   const directDnsSuffixes = new Set<string>(['lan', 'local', 'home.arpa', 'cn'])
   const directDnsKeywords = new Set<string>()
   const directDnsRuleSets = new Set<string>(['geosite-cn'])
 
-  const pushRule = (rule: LocalProxyRule) => {
-    if (!rule.enabled || !rule.value.trim()) return
+  const compileLocalRule = (rule: LocalProxyRule): RuleSpec | null => {
+    if (!rule.enabled || !rule.value.trim()) return null
     const values = rule.value
       .split(',')
       .map(s => s.trim())
       .filter(Boolean)
-    if (!values.length) return
+    if (!values.length) return null
     const target = rule.target || 'PROXY'
-    const condition =
-      rule.matchType === 'domain'
-        ? { type: 'domain', values }
-        : rule.matchType === 'domain_keyword'
-          ? { type: 'domain_keyword', values }
-          : rule.matchType === 'ip_cidr'
-            ? { type: 'ip_cidr', values }
-            : rule.matchType === 'dst_port'
-              ? { type: 'dst_port', ports: values }
-              : rule.matchType === 'rule_set'
-                ? { type: 'rule_set', tags: values }
-                : { type: 'domain_suffix', values }
-    compiledRules.push({
+    const spec: RuleSpec = {
       id: rule.id,
       name: rule.name || rule.value,
       enabled: true,
-      condition,
       target,
-    })
+      ...(rule.invert ? { invert: true } : {}),
+      ...(rule.noResolve ? { no_resolve: true } : {}),
+    }
+    switch (rule.matchType) {
+      case 'domain':
+        spec.domain = values
+        break
+      case 'domain_keyword':
+        spec.domain_keyword = values
+        break
+      case 'domain_regex':
+        spec.domain_regex = [rule.value.trim()]
+        break
+      case 'ip_cidr':
+        spec.ip_cidr = values
+        break
+      case 'src_ip_cidr':
+        spec.src_ip_cidr = values
+        break
+      case 'dst_port':
+        spec.dst_port = values
+        break
+      case 'network':
+        spec.network = values.map(v => v.toLowerCase())
+        break
+      case 'rule_set':
+        spec.rule_set = values
+        values.forEach(tag => requiredRuleSetTags.add(tag))
+        break
+      case 'process_name':
+        spec.process_name = values
+        break
+      case 'app_package':
+        spec.app_package = values
+        break
+      case 'domain_suffix':
+      default:
+        spec.domain_suffix = values
+        break
+    }
     // Single source of truth: automatically mirror all DIRECT domain rules into dns.rules
     // so direct traffic never leaks through remote proxy DoH and receives domestic CDN IPs.
-    if (target.toUpperCase() === 'DIRECT') {
+    if (target.toUpperCase() === 'DIRECT' && !rule.invert) {
       if (rule.matchType === 'domain') values.forEach(v => directDnsDomains.add(v))
       else if (rule.matchType === 'domain_suffix') values.forEach(v => directDnsSuffixes.add(v))
       else if (rule.matchType === 'domain_keyword') values.forEach(v => directDnsKeywords.add(v))
       else if (rule.matchType === 'rule_set') values.forEach(v => directDnsRuleSets.add(v))
     }
+    return spec
   }
 
+  for (const rule of normalized.overrideRules ?? []) {
+    const compiled = compileLocalRule(rule)
+    if (compiled) compiledOverrideRules.push(compiled)
+  }
   for (const rule of normalized.rules) {
-    pushRule(rule)
+    const compiled = compileLocalRule(rule)
+    if (compiled) compiledRules.push(compiled)
   }
   for (const sub of normalized.subscriptions) {
     if (!sub.enabled || !Array.isArray(sub.rules)) continue
     for (const rule of sub.rules) {
-      pushRule(rule)
+      const compiled = compileLocalRule(rule)
+      if (compiled) compiledRules.push(compiled)
     }
   }
 
+  const defaultGroupName = compiledGroups[0]?.name ?? 'PROXY'
+  const effectivePreset = normalized.presetMode ?? 'bypass_cn'
+
   if (normalized.presets.adReject) {
+    requiredRuleSetTags.add('ad-reject')
     compiledRules.push({
       id: 'preset-ad-reject',
       name: '广告拦截',
       enabled: true,
-      condition: { type: 'rule_set', tags: ['ad-reject'] },
+      rule_set: ['ad-reject'],
+      action: 'reject',
       target: 'REJECT',
     })
   }
-  if (normalized.presets.cnDirect) {
-    const cnPresetSuffixes = [
-      'cn',
-      'qq.com',
-      'weixin.qq.com',
-      'wechat.com',
-      'bilibili.com',
-      'bilivideo.com',
-      'hdslb.com',
-      'taobao.com',
-      'tmall.com',
-      'alicdn.com',
-      'jd.com',
-      'baidu.com',
-      'bdstatic.com',
-      'aliyun.com',
-      '163.com',
-      '126.net',
-      'zhihu.com',
-      'douyin.com',
-      'bytedance.com',
-      'ipip.net',
-      'mi.com',
-      'xiaomi.com',
-      'vivo.com',
-      'huawei.com',
-    ]
-    cnPresetSuffixes.forEach(s => directDnsSuffixes.add(s))
+  if (effectivePreset === 'gfw_list') {
+    requiredRuleSetTags.add('geosite-geolocation-!cn')
     compiledRules.push({
-      id: 'preset-cn-direct',
-      name: '国内直连',
+      id: 'preset-private-ip',
+      name: '私网直连',
       enabled: true,
-      condition: {
-        type: 'domain_suffix',
-        values: cnPresetSuffixes,
-      },
+      ip_is_private: true,
       target: 'DIRECT',
     })
-  }
-  if (normalized.presets.overseasProxy) {
     compiledRules.push({
-      id: 'preset-overseas-proxy',
-      name: '海外代理',
+      id: 'preset-proxy-overseas',
+      name: '命中列表代理',
       enabled: true,
-      condition: { type: 'match_all' },
-      target: compiledGroups[0]?.name ?? 'PROXY',
+      rule_set: ['geosite-geolocation-!cn'],
+      target: defaultGroupName,
     })
+  } else {
+    if (normalized.presets.cnDirect) {
+      requiredRuleSetTags.add('geosite-private')
+      requiredRuleSetTags.add('geosite-cn')
+      requiredRuleSetTags.add('geoip-cn')
+      directDnsRuleSets.add('geosite-private')
+      directDnsRuleSets.add('geosite-cn')
+      const cnPresetSuffixes = [
+        'cn',
+        'qq.com',
+        'weixin.qq.com',
+        'wechat.com',
+        'bilibili.com',
+        'bilivideo.com',
+        'hdslb.com',
+        'taobao.com',
+        'tmall.com',
+        'alicdn.com',
+        'jd.com',
+        'baidu.com',
+        'bdstatic.com',
+        'aliyun.com',
+        '163.com',
+        '126.net',
+        'zhihu.com',
+        'douyin.com',
+        'bytedance.com',
+        'ipip.net',
+        'mi.com',
+        'xiaomi.com',
+        'vivo.com',
+        'huawei.com',
+      ]
+      cnPresetSuffixes.forEach(s => directDnsSuffixes.add(s))
+      compiledRules.push(
+        {
+          id: 'preset-private-direct',
+          name: '私网域名直连',
+          enabled: true,
+          rule_set: ['geosite-private'],
+          target: 'DIRECT',
+        },
+        {
+          id: 'preset-cn-geosite-direct',
+          name: '国内域名直连',
+          enabled: true,
+          rule_set: ['geosite-cn'],
+          target: 'DIRECT',
+        },
+        {
+          id: 'preset-cn-direct',
+          name: '国内直连',
+          enabled: true,
+          domain_suffix: cnPresetSuffixes,
+          target: 'DIRECT',
+        },
+        {
+          id: 'preset-cn-geoip-direct',
+          name: '国内 IP 直连',
+          enabled: true,
+          rule_set: ['geoip-cn'],
+          no_resolve: true,
+          target: 'DIRECT',
+        },
+      )
+    }
+    if (normalized.presets.overseasProxy) {
+      compiledRules.push({
+        id: 'preset-overseas-proxy',
+        name: '海外代理',
+        enabled: true,
+        condition: { type: 'match_all' },
+        target: defaultGroupName,
+      })
+    }
   }
+
+  const builtinRuleSets = defaultBuiltinRuleSets()
+  const compiledRuleSets = builtinRuleSets.filter(rs => requiredRuleSetTags.has(rs.tag))
 
   const dnsServers = [
     { type: 'magic_dns', tag: 'magic-dns', accept_search_domain: true },
@@ -670,13 +1436,15 @@ export function compileLocalProxyBundle(
       normalized.dns.domesticServer,
       '223.5.5.5',
       normalized.dns.upstreamStrategy,
+      undefined,
+      true,
     ),
     ...buildDnsUpstreamSpecs(
       'remote-dns',
       normalized.dns.remoteServer,
       'https://dns.google/dns-query',
       normalized.dns.upstreamStrategy,
-      compiledGroups[0]?.name ?? 'PROXY',
+      defaultGroupName,
     ),
     {
       type: 'fake_ip',
@@ -688,7 +1456,7 @@ export function compileLocalProxyBundle(
     { type: 'reject', tag: 'reject' },
   ]
 
-  const dnsRules: Array<Record<string, unknown>> = [
+  const dnsRules: DnsRuleSpec[] = [
     {
       id: 'local-direct-cn',
       domains: Array.from(directDnsDomains),
@@ -742,15 +1510,25 @@ export function compileLocalProxyBundle(
   const autoLoopbackSystemProxy = Boolean(
     options?.enableAndroidSystemHttpProxy && normalized.inbound.systemHttpProxy && !hasInboundAuth,
   )
+  const effectiveFinalTarget =
+    normalized.finalTarget?.trim() ||
+    (effectivePreset === 'gfw_list' || normalized.mode === 'mesh_only'
+      ? 'DIRECT'
+      : defaultGroupName)
 
   return {
     enabled: normalized.enabled,
     mode: normalized.mode,
-    default_group: compiledGroups[0]?.name ?? 'PROXY',
+    preset_mode: effectivePreset,
+    default_group: defaultGroupName,
+    final_target: effectiveFinalTarget,
     endpoints,
     groups: compiledGroups,
-    rule_sets: [],
+    rule_sets: compiledRuleSets,
+    override_rules: compiledOverrideRules,
     rules: compiledRules,
+    sub_rules: {},
+    subscriptions: [],
     dns: {
       enabled: true,
       mode: normalized.dns.mode,
@@ -761,20 +1539,38 @@ export function compileLocalProxyBundle(
       rules: dnsRules,
       final_server: 'remote-dns',
       default_domain_resolver: 'direct-dns',
+      fake_ip_filter: defaultFakeIpFilter(),
     },
     disallowed_applications: normalized.perAppEnabled
       ? normalized.disallowedApplications.map(s => s.trim()).filter(Boolean)
       : [],
     direct_bypass_cidrs: bypassCidrs,
     sniffer_enabled: normalized.dns.snifferEnabled,
+    tun_enabled: options?.tunEnabled ?? normalized.network.tunEnabled,
     tun_mtu: normalized.network.tunMtu,
+    bypass_lan: normalized.bypassLan,
     local_inbound: {
       mixed_enabled: normalized.inbound.enabled || autoLoopbackSystemProxy,
       mixed_port: normalized.inbound.port,
       allow_lan: normalized.inbound.enabled ? normalized.inbound.allowLan : false,
       auth_username: normalized.inbound.username,
       auth_password: normalized.inbound.password,
+      system_http_proxy: normalized.inbound.systemHttpProxy,
     },
+  }
+}
+
+export function buildLocalProxyBaseline(
+  config: LocalProxyConfig,
+  options?: CompileLocalProxyBundleOptions,
+): LocalProxyBaseline {
+  const normalized = normalizeLocalProxyConfig(config)
+  return {
+    policy: compileLocalProxyBundle(normalized, options),
+    selected_group_targets: { ...normalized.selectedTargets },
+    mode_override: normalized.mode,
+    source: 'gui',
+    updated_unix_ms: Date.now(),
   }
 }
 
@@ -842,7 +1638,7 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
   }
 
   const scheme = url.protocol.replace(/:$/, '').toLowerCase()
-  const name = url.hash ? decodeURIComponent(url.hash.slice(1)) : `${url.hostname}:${url.port || 443}`
+  const name = url.hash ? safeDecodeUriComponent(url.hash.slice(1)) : `${url.hostname}:${url.port || 443}`
   const q = url.searchParams
   const idSuffix = Math.random().toString(36).slice(2, 7)
 
@@ -872,7 +1668,7 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
         },
         protocol: {
           protocol: 'vless',
-          uuid: decodeURIComponent(url.username),
+          uuid: safeDecodeUriComponent(url.username),
           flow: q.get('flow') || null,
         },
       },
@@ -901,7 +1697,7 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
         },
         protocol: {
           protocol: 'trojan',
-          password: decodeURIComponent(url.username),
+          password: safeDecodeUriComponent(url.username),
         },
       },
     }
@@ -911,10 +1707,10 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
     let method = ''
     let password = ''
     if (url.password) {
-      method = decodeURIComponent(url.username)
-      password = decodeURIComponent(url.password)
+      method = safeDecodeUriComponent(url.username)
+      password = safeDecodeUriComponent(url.password)
     } else {
-      const decoded = decodeBase64Utf8(decodeURIComponent(url.username))
+      const decoded = decodeBase64Utf8(safeDecodeUriComponent(url.username))
       if (!decoded || !decoded.includes(':')) return null
       const idx = decoded.indexOf(':')
       method = decoded.slice(0, idx)
@@ -959,7 +1755,7 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
         },
         protocol: {
           protocol: 'hysteria2',
-          password: decodeURIComponent(url.username),
+          password: safeDecodeUriComponent(url.username),
           obfs: q.get('obfs'),
           obfs_password: q.get('obfs-password'),
         },
@@ -988,8 +1784,8 @@ export function parseSingleShareUri(rawUri: string): LocalProxyEndpoint | null {
         },
         protocol: {
           protocol: 'tuic',
-          uuid: decodeURIComponent(url.username),
-          password: decodeURIComponent(url.password),
+          uuid: safeDecodeUriComponent(url.username),
+          password: safeDecodeUriComponent(url.password),
           congestion_control: q.get('congestion_control'),
         },
       },
@@ -1120,7 +1916,7 @@ function parseClashYamlLocal(raw: string): LocalProxyEndpoint[] {
       inProxies = true
       continue
     }
-    if (inProxies && /^\S/.test(line) && !/^\s*#/.test(line)) {
+    if (inProxies && /^\S/.test(line) && !/^\s*#/.test(line) && !/^-(?:\s|$)/.test(line)) {
       flush()
       inProxies = false
       continue

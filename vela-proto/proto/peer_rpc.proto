@@ -19,6 +19,25 @@ message TrustedCredentialPubkeyProof {
   bytes credential_hmac = 2;
 }
 
+message NativeProxyExitAd {
+  repeated string public_endpoints = 1;
+  string reality_public_key = 2;
+  string reality_short_id = 3;
+  string reality_sni = 4;
+  uint32 reality_listen_port = 5;
+  uint32 parallel_lanes = 6;
+  string region = 7;
+  string display_name = 8;
+  string service_id = 9;
+  uint64 ad_generation = 10;
+}
+
+message NativeProxyExitWithdrawal {
+  string service_id = 1;
+  uint64 withdrawn_generation = 2;
+  uint64 withdrawn_unix_ms = 3;
+}
+
 message RoutePeerInfo {
   // means next hop in route table.
   uint32 peer_id = 1;
@@ -51,6 +70,8 @@ message RoutePeerInfo {
   optional common.Ipv6Inet ipv6_public_addr_prefix = 22;
   optional common.Ipv6Inet ipv6_public_addr_lease = 24;
   optional uint32 effective_mtu = 25;
+  optional NativeProxyExitAd native_proxy_exit = 26;
+  repeated NativeProxyExitWithdrawal withdrawn_native_exits = 27;
 }
 
 message PeerIdVersion {

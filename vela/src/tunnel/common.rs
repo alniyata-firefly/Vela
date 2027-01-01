@@ -275,12 +275,15 @@ pub(crate) fn bind_socket_device(
         }
     }
 
-    #[cfg(any(
-        target_os = "android",
-        target_os = "fuchsia",
-        target_os = "linux",
-        target_env = "ohos"
-    ))]
+    #[cfg(target_os = "android")]
+    if let Some(dev_name) = bind_dev {
+        if !bind_addr.ip().is_loopback() {
+            tracing::trace!(dev_name = ?dev_name, "bind android underlying network");
+            crate::socket::android_net::bind_socket_to_android_device(socket2_socket, &dev_name)?;
+        }
+    }
+
+    #[cfg(any(target_os = "fuchsia", target_os = "linux", target_env = "ohos"))]
     if let Some(dev_name) = bind_dev {
         tracing::trace!(dev_name = ?dev_name, "bind device");
         socket2_socket.bind_device(Some(dev_name.as_bytes()))?;
@@ -304,6 +307,21 @@ pub fn apply_socket_mark(
     if let Some(mark) = socket_mark {
         tracing::trace!(socket_mark = mark, "set SO_MARK on socket");
         socket.set_mark(mark)?;
+    } else {
+        #[cfg(target_os = "linux")]
+        if let Some(bypass_mark) =
+            crate::instance::runtime_host::tc_nat::active_linux_proxy_bypass_mark()
+        {
+            if let Err(err) = socket.set_mark(bypass_mark) {
+                if err.raw_os_error() != Some(nix::libc::EPERM) {
+                    tracing::debug!(
+                        fwmark = format_args!("{bypass_mark:#x}"),
+                        ?err,
+                        "best-effort transparent-proxy bypass SO_MARK failed on mesh tunnel socket"
+                    );
+                }
+            }
+        }
     }
     #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
     {

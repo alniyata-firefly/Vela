@@ -7,10 +7,10 @@ use crate::{
 
 use super::wire;
 
-pub(super) const WINDOW: usize = 20;
-pub(super) const RECEIVE_WINDOW: usize = 128;
-pub(super) const EQUATION_LIMIT: usize = 64;
-pub(super) const RECOVERY_LIFETIME: Duration = Duration::from_millis(200);
+pub(crate) const WINDOW: usize = 20;
+pub(crate) const RECEIVE_WINDOW: usize = 128;
+pub(crate) const EQUATION_LIMIT: usize = 64;
+pub(crate) const RECOVERY_LIFETIME: Duration = Duration::from_millis(200);
 
 /// 为修复帧中的每个源位置独立推导非零 GF(256) 系数；运算顺序与常量属于线缆格式。
 pub(super) fn coefficient(repair: u32, index: usize) -> u8 {
@@ -83,32 +83,133 @@ impl Row {
 
     fn normalize(&mut self, pivot: usize) {
         let factor = div(1, self.coefficients[pivot]);
-        for value in &mut self.coefficients {
-            *value = mul(*value, factor);
+        if factor == 1 {
+            return;
         }
-        for value in &mut self.data {
-            *value = mul(*value, factor);
-        }
+        mul_slice_in_place(factor, &mut self.coefficients);
+        mul_slice_in_place(factor, &mut self.data);
+    }
+}
+
+/// In-place GF(2^8) scalar multiplication via 4-bit split lookup tables derived directly from
+/// `reed_solomon_erasure::galois_8::mul`, ensuring bit-exact polynomial compatibility with SIMD
+/// acceleration on both x86_64 (SSSE3 `pshufb`) and aarch64 (NEON `vqtbl1q_u8`, incl. Android/iOS).
+pub(super) fn mul_slice_in_place(factor: u8, slice: &mut [u8]) {
+    if factor == 1 || slice.is_empty() {
+        return;
+    }
+    if factor == 0 {
+        slice.fill(0);
+        return;
+    }
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    for i in 0..16usize {
+        lo[i] = mul(factor, i as u8);
+        hi[i] = mul(factor, (i as u8) << 4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: `ssse3` feature presence verified at runtime above.
+        unsafe { mul_slice_ssse3(&lo, &hi, slice) };
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON (`asimd`) is mandatory on all aarch64 targets.
+        unsafe { mul_slice_neon(&lo, &hi, slice) };
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    for b in slice.iter_mut() {
+        *b = lo[(*b & 0x0f) as usize] ^ hi[(*b >> 4) as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn mul_slice_ssse3(lo: &[u8; 16], hi: &[u8; 16], slice: &mut [u8]) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let v_lo = unsafe { _mm_loadu_si128(lo.as_ptr().cast()) };
+    let v_hi = unsafe { _mm_loadu_si128(hi.as_ptr().cast()) };
+    let mask = _mm_set1_epi8(0x0f);
+    let mut chunks = slice.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        let ptr = chunk.as_mut_ptr().cast();
+        let data = unsafe { _mm_loadu_si128(ptr) };
+        let l_idx = _mm_and_si128(data, mask);
+        let h_idx = _mm_and_si128(_mm_srli_epi16(data, 4), mask);
+        let out = _mm_xor_si128(_mm_shuffle_epi8(v_lo, l_idx), _mm_shuffle_epi8(v_hi, h_idx));
+        unsafe { _mm_storeu_si128(ptr, out) };
+    }
+    for b in chunks.into_remainder() {
+        *b = lo[(*b & 0x0f) as usize] ^ hi[(*b >> 4) as usize];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn mul_slice_neon(lo: &[u8; 16], hi: &[u8; 16], slice: &mut [u8]) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let v_lo = unsafe { vld1q_u8(lo.as_ptr()) };
+    let v_hi = unsafe { vld1q_u8(hi.as_ptr()) };
+    let mask = unsafe { vdupq_n_u8(0x0f) };
+    let mut chunks = slice.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        let ptr = chunk.as_mut_ptr();
+        let data = unsafe { vld1q_u8(ptr) };
+        let l_idx = unsafe { vandq_u8(data, mask) };
+        let h_idx = unsafe { vshrq_n_u8(data, 4) };
+        let out = unsafe { veorq_u8(vqtbl1q_u8(v_lo, l_idx), vqtbl1q_u8(v_hi, h_idx)) };
+        unsafe { vst1q_u8(ptr, out) };
+    }
+    for b in chunks.into_remainder() {
+        *b = lo[(*b & 0x0f) as usize] ^ hi[(*b >> 4) as usize];
     }
 }
 
 /// 固定元数据与惰性载荷的增量简化行阶梯（RREF）高斯消元解码器。
 /// 列号对应接收窗口槽位；只要仍有方程引用旧未知源，该槽位就不会被复用。
-pub(super) struct Decoder {
+pub(crate) struct Decoder {
     max_symbol_len: usize,
+    min_payload_len: usize,
+    validate_payload: fn(&[u8]) -> bool,
     slots: Box<[Slot]>,
     rows: Vec<Row>,
     highest: Option<u64>,
+    authenticated_highest: Option<u64>,
     pending_recovered: bool,
 }
 
 impl Decoder {
     pub fn new(max_symbol_len: usize) -> Self {
+        Self::with_validator(
+            max_symbol_len,
+            PEER_MANAGER_HEADER_SIZE,
+            wire::eligible_peer,
+        )
+    }
+
+    pub(crate) fn with_validator(
+        max_symbol_len: usize,
+        min_payload_len: usize,
+        validate_payload: fn(&[u8]) -> bool,
+    ) -> Self {
         Self {
             max_symbol_len: max_symbol_len.min(u16::MAX as usize + 2),
+            min_payload_len,
+            validate_payload,
             slots: (0..RECEIVE_WINDOW).map(|_| Slot::default()).collect(),
             rows: Vec::with_capacity(EQUATION_LIMIT),
             highest: None,
+            authenticated_highest: None,
             pending_recovered: false,
         }
     }
@@ -180,28 +281,51 @@ impl Decoder {
         (!self.slots[index].expired).then_some(index)
     }
 
-    fn invalid_equations(&mut self) {
+    pub(crate) fn invalid_equations(&mut self) {
         self.rows.clear();
         // 遇到坏方程后原始源包仍可信，但由方程推算出的恢复包可能已被污染，需全部清除。
         for slot in &mut self.slots {
             if slot.symbol.as_ref().is_some_and(|symbol| !symbol.original) {
                 slot.symbol = None;
             }
+            if slot.symbol.is_none() && !slot.expired {
+                *slot = Slot::default();
+            }
         }
+        self.highest = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.id)
+            .chain(self.authenticated_highest)
+            .max();
         self.pending_recovered = false;
     }
 
     pub fn source(&mut self, id: u64, peer: &[u8], now: Instant) {
         self.expire(now);
-        if peer.len() > u16::MAX as usize
+        if peer.len() < self.min_payload_len
+            || peer.len() > u16::MAX as usize
             || peer.len() + 2 > self.max_symbol_len
-            || !wire::eligible_peer(peer)
+            || !(self.validate_payload)(peer)
         {
             return;
         }
         let Some(slot) = self.slot(id, now) else {
+            if self
+                .highest
+                .is_none_or(|highest| id >= highest.saturating_sub((RECEIVE_WINDOW - 1) as u64))
+            {
+                self.authenticated_highest = Some(
+                    self.authenticated_highest
+                        .map_or(id, |highest| highest.max(id)),
+                );
+            }
             return;
         };
+        self.authenticated_highest = Some(
+            self.authenticated_highest
+                .map_or(id, |highest| highest.max(id)),
+        );
         if let Some(symbol) = &mut self.slots[slot].symbol {
             if symbol.data[2..] == *peer {
                 symbol.original = true;
@@ -216,6 +340,8 @@ impl Decoder {
                 self.slots[slot].expired = true;
                 return;
             }
+            self.slots[slot].id = Some(id);
+            self.slots[slot].first = Some(now);
         }
         let mut data = Vec::with_capacity(peer.len() + 2);
         data.extend_from_slice(&(peer.len() as u16).to_le_bytes());
@@ -234,7 +360,7 @@ impl Decoder {
         self.expire(now);
         if count == 0
             || count > WINDOW
-            || data.len() < PEER_MANAGER_HEADER_SIZE + 2
+            || data.len() < self.min_payload_len + 2
             || data.len() > self.max_symbol_len
         {
             return;
@@ -243,9 +369,11 @@ impl Decoder {
             return;
         };
         // 修复帧在恢复载荷通过 AEAD 校验前就会进入解码器，拒绝试图大幅跳窗并驱逐活跃源符号的未认证帧。
-        if let Some(highest) = self.highest
-            && last > highest.saturating_add((RECEIVE_WINDOW * 2) as u64)
-        {
+        let max_allowed = match self.authenticated_highest {
+            Some(highest) => highest.saturating_add(WINDOW as u64),
+            None => (RECEIVE_WINDOW - 1) as u64,
+        };
+        if last > max_allowed {
             return;
         }
         if !self.advance(last)
@@ -358,7 +486,8 @@ impl Decoder {
                 continue;
             }
             let mut row = self.rows.remove(index);
-            let len = peer_length(&row.data).ok_or(())?;
+            let len =
+                payload_length(&row.data, self.min_payload_len, self.validate_payload).ok_or(())?;
             row.data.truncate(len + 2);
             self.slots[pivot].first = Some(row.first.min(self.slots[pivot].first.unwrap()));
             self.slots[pivot].symbol = Some(Symbol {
@@ -415,14 +544,18 @@ impl Decoder {
     }
 }
 
-fn peer_length(symbol: &[u8]) -> Option<usize> {
-    if symbol.len() < PEER_MANAGER_HEADER_SIZE + 2 {
+fn payload_length(
+    symbol: &[u8],
+    min_payload_len: usize,
+    validate_payload: fn(&[u8]) -> bool,
+) -> Option<usize> {
+    if symbol.len() < min_payload_len + 2 {
         return None;
     }
     let len = u16::from_le_bytes(symbol[..2].try_into().unwrap()) as usize;
-    if len < PEER_MANAGER_HEADER_SIZE
+    if len < min_payload_len
         || len + 2 > symbol.len()
-        || !wire::eligible_peer(&symbol[2..2 + len])
+        || !validate_payload(&symbol[2..2 + len])
         || symbol[2 + len..].iter().any(|&value| value != 0)
     {
         return None;

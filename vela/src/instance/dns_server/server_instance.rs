@@ -59,6 +59,28 @@ use vela_core::gateway::magic_dns::{
 };
 use vela_core::instance::CorePacketPlane;
 
+#[derive(Default)]
+struct ProcessBridgeState {
+    closed: bool,
+    zones: Vec<String>,
+    guard: Option<super::process_bridge::MagicDnsBridgeGuard>,
+}
+
+struct ProcessBridgeOwner {
+    state: Arc<Mutex<ProcessBridgeState>>,
+}
+
+impl Drop for ProcessBridgeOwner {
+    fn drop(&mut self) {
+        let old_guard = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.guard.take()
+        };
+        drop(old_guard);
+    }
+}
+
 pub(super) struct MagicDnsServerInstanceData {
     pub(super) dns_server: Server,
     tun_dev: Option<String>,
@@ -77,6 +99,8 @@ pub(super) struct MagicDnsServerInstanceData {
     system_dns_state: Mutex<SystemDnsState>,
     closing: std::sync::atomic::AtomicBool,
     system_config: Option<Arc<dyn SystemConfig>>,
+    process_bridge: Arc<Mutex<ProcessBridgeState>>,
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +169,52 @@ impl MagicDnsServerInstanceData {
         #[cfg(not(target_os = "linux"))]
         let _ = original;
         Ok(())
+    }
+
+    fn collect_bridge_zones(&self, snapshot: &MagicDnsRecordSnapshot) -> Vec<String> {
+        let mut zones = BTreeSet::new();
+        for raw in [
+            super::DEFAULT_ET_DNS_ZONE.to_owned(),
+            "in-addr.arpa".to_owned(),
+            "ip6.arpa".to_owned(),
+            self.default_zone.to_string(),
+        ]
+        .into_iter()
+        .chain(snapshot.zones.keys().map(ToString::to_string))
+        .chain(snapshot.configured_origins().map(ToString::to_string))
+        {
+            let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                zones.insert(norm);
+            }
+        }
+        zones.into_iter().collect()
+    }
+
+    fn register_process_bridge(self: &Arc<Self>) -> ProcessBridgeOwner {
+        let _ = self.self_weak.set(Arc::downgrade(self));
+        let snapshot = self.route_store.snapshot();
+        self.sync_process_bridge(&snapshot);
+        ProcessBridgeOwner {
+            state: self.process_bridge.clone(),
+        }
+    }
+
+    fn sync_process_bridge(&self, snapshot: &MagicDnsRecordSnapshot) {
+        let Some(resolver) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let next_zones = self.collect_bridge_zones(snapshot);
+        let old_guard = {
+            let mut state = self.process_bridge.lock().unwrap();
+            if state.closed || (state.guard.is_some() && state.zones == next_zones) {
+                return;
+            }
+            let new_guard = super::process_bridge::register(next_zones.clone(), resolver);
+            state.zones = next_zones;
+            state.guard.replace(new_guard)
+        };
+        drop(old_guard);
     }
 
     fn system_domains(&self, snapshot: &MagicDnsRecordSnapshot) -> Vec<String> {
@@ -313,6 +383,7 @@ impl MagicDnsServerInstanceData {
             self.system_dns_guards.lock().unwrap().clear();
         }
         self.route_store.commit(snapshot);
+        self.sync_process_bridge(&self.route_store.snapshot());
         system_result
     }
 
@@ -601,7 +672,7 @@ pub struct MagicDnsServerInstance {
     _rpc_server: StandAloneServer<RuntimeRpcListener>,
     pub(super) data: Arc<MagicDnsServerInstanceData>,
     packet_filter: MagicDnsResolverRegistration,
-    _bridge_guard: super::process_bridge::MagicDnsBridgeGuard,
+    _bridge_owner: ProcessBridgeOwner,
     tun_inet: Ipv4Inet,
 }
 
@@ -784,6 +855,8 @@ impl MagicDnsServerInstance {
             system_dns_state: Mutex::new(SystemDnsState::Pending),
             closing: std::sync::atomic::AtomicBool::new(false),
             system_config,
+            process_bridge: Arc::new(Mutex::new(ProcessBridgeState::default())),
+            self_weak: std::sync::OnceLock::new(),
         });
 
         let tcp_listener = runtime_rpc_listener(MAGIC_DNS_INSTANCE_SOCKET_ADDR.parse()?);
@@ -849,20 +922,7 @@ impl MagicDnsServerInstance {
             packet_filter.close().await;
             return Err(error);
         }
-        let mut bridge_zones = vec![
-            super::DEFAULT_ET_DNS_ZONE.to_owned(),
-            "in-addr.arpa".to_owned(),
-            "ip6.arpa".to_owned(),
-        ];
-        let default_zone_str = data.default_zone.to_string();
-        if !default_zone_str.is_empty()
-            && !bridge_zones
-                .iter()
-                .any(|z| z.eq_ignore_ascii_case(&default_zone_str))
-        {
-            bridge_zones.push(default_zone_str);
-        }
-        let bridge_guard = super::process_bridge::register(bridge_zones, data.clone());
+        let bridge_owner = data.register_process_bridge();
         rpc_server
             .registry()
             .register(MagicDnsServerRpcServer::new_arc(data.clone()), "");
@@ -870,7 +930,7 @@ impl MagicDnsServerInstance {
             _rpc_server: rpc_server,
             data,
             packet_filter,
-            _bridge_guard: bridge_guard,
+            _bridge_owner: bridge_owner,
             tun_inet,
         })
     }
@@ -1136,6 +1196,8 @@ mod tests {
             forwarder_resolv_conf: Mutex::new(None),
             closing: std::sync::atomic::AtomicBool::new(false),
             system_config: None,
+            process_bridge: Arc::new(Mutex::new(ProcessBridgeState::default())),
+            self_weak: std::sync::OnceLock::new(),
         };
         data.init_zones().await.unwrap();
         data
@@ -3353,5 +3415,41 @@ mod tests {
             a(&data, "svc.accepted.test.").await,
             vec![Ipv4Addr::new(10, 0, 0, 2)]
         );
+    }
+
+    #[tokio::test]
+    async fn process_bridge_includes_configured_custom_zones_and_tracks_updates() {
+        use vela_routing::MagicDnsUpstream as _;
+
+        let initial_cfg = config(&[(
+            "corp.internal",
+            &[record("api", DnsRecordType::A, "10.88.0.1", None)],
+        )]);
+        let data = Arc::new(data_with(Some(&initial_cfg)).await);
+        let bridge_owner = data.register_process_bridge();
+        let upstream = crate::instance::dns_server::process_bridge::ProcessMagicDnsUpstream;
+
+        assert!(upstream.owns_domain("api.corp.internal"));
+        assert!(upstream.owns_domain("host.et.net"));
+        assert!(!upstream.owns_domain("db.lab.local"));
+
+        data.update_dns_record(
+            controller(54101),
+            contribution(
+                4,
+                config(&[(
+                    "lab.local",
+                    &[record("db", DnsRecordType::A, "10.88.0.2", None)],
+                )]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(upstream.owns_domain("db.lab.local"));
+        assert!(upstream.owns_domain("api.corp.internal"));
+
+        drop(bridge_owner);
+        assert!(!upstream.owns_domain("db.lab.local"));
+        assert!(!upstream.owns_domain("api.corp.internal"));
     }
 }

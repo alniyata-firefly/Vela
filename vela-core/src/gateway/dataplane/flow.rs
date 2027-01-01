@@ -28,9 +28,13 @@ pub(crate) struct FlowKey {
 
 impl FlowKey {
     pub(super) fn udp_bind(local_addr: SocketAddr) -> Self {
+        let dst = match local_addr {
+            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+        };
         Self {
             src: local_addr,
-            dst: SocketAddr::from(([0, 0, 0, 0], 0)),
+            dst,
             kind: FlowKind::Udp,
         }
     }

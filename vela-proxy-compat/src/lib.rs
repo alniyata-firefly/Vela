@@ -9,16 +9,19 @@
 pub mod blake3_mini;
 pub mod mixed_inbound;
 pub mod outbound;
+pub mod quic_outbound;
 #[cfg(feature = "stack")]
 pub mod stack;
 pub mod subscription;
 pub mod transport;
+pub mod vmess;
 
-pub use mixed_inbound::MixedInboundServer;
+pub use mixed_inbound::{MeshStreamDialer, MixedInboundServer};
 pub use outbound::{CompatEndpointProber, ExternalOutboundDialer, TargetAddr};
 #[cfg(feature = "stack")]
 pub use stack::{CompatNetStack, CompatStackConfig};
 pub use subscription::{
-    ParsedSubscriptionRule, SubscriptionParseOptions, SubscriptionParseResult, parse_subscription,
+    ParsedSubscriptionRule, SubscriptionParseOptions, SubscriptionParseResult,
+    apply_subscription_to_bundle, parse_rules_text, parse_subscription,
 };
-pub use transport::{TransportDialer, TransportStream};
+pub use transport::{BoxedTransport, TransportDialer, TransportStream};

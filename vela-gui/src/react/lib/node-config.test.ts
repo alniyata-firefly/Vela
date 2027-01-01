@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { applyNodePatch, validateNodeParameters, prepareNodeParametersForBackend, parseUint64Input } from './node-config';
+import {
+  applyNativeProxyExitToConfig,
+  parseNativeProxyExitFromConfig,
+  validateNativeProxyExitDraft,
+} from './native-exit';
+import {
+  applyNodePatch,
+  isValidCidr,
+  isValidIp,
+  parseUint64Input,
+  prepareNodeParametersForBackend,
+  validateNodeParameters,
+} from './node-config';
 import { NetworkTypes } from './shared';
 import { normalizeUplinkForTarget, supportsUplinkSelectionForTarget } from './uplink-capabilities';
 
@@ -45,6 +57,50 @@ describe('client configuration boundaries', () => {
     expect(prepareNodeParametersForBackend({ port_forwards: [valid] }).port_forwards).toEqual([{ ...valid, bind_ip: '[::]', dst_ip: '[2001:db8::2]' }]);
     expect(validateNodeParameters({ port_forwards: [{ ...valid, dst_port: 65536 }] }).some(issue => issue.path === 'port_forwards.0.dst_port')).toBe(true);
   });
+
+  it('rejects leading zeros in IPv4 octets and CIDR prefixes and enforces matching brackets in port_forwards', () => {
+    expect(isValidIp('0.0.0.0')).toBe(true);
+    expect(isValidIp('10.0.0.1')).toBe(true);
+    expect(isValidIp('2001:db8::1')).toBe(true);
+    expect(isValidIp('01.2.3.4')).toBe(false);
+    expect(isValidIp('10.00.0.1')).toBe(false);
+    expect(isValidIp('::ffff:01.2.3.4')).toBe(false);
+
+    expect(isValidCidr('0.0.0.0/0')).toBe(true);
+    expect(isValidCidr('10.0.0.0/8')).toBe(true);
+    expect(isValidCidr('2001:db8::/64')).toBe(true);
+    expect(isValidCidr('01.2.3.0/24')).toBe(false);
+    expect(isValidCidr('10.0.0.0/08')).toBe(false);
+    expect(isValidCidr('10.0.0.0/00')).toBe(false);
+    expect(isValidCidr('2001:db8::/064')).toBe(false);
+
+    expect(
+      validateNodeParameters({
+        enable_manual_routes: true,
+        routes: ['10.0.0.0/08'],
+      }).some(issue => issue.path === 'routes'),
+    ).toBe(true);
+
+    expect(
+      validateNodeParameters({
+        port_forwards: [{ proto: 'tcp', bind_ip: '[::1]', bind_port: 8080, dst_ip: '[2001:db8::2]', dst_port: 80 }],
+      }),
+    ).toEqual([]);
+
+    for (const badIp of ['[::1', '::1]', '[1.2.3.4]', '[[::1]]', '01.2.3.4']) {
+      expect(
+        validateNodeParameters({
+          port_forwards: [{ proto: 'tcp', bind_ip: badIp, bind_port: 8080, dst_ip: '127.0.0.1', dst_port: 80 }],
+        }).some(issue => issue.path === 'port_forwards.0.bind_ip'),
+      ).toBe(true);
+    }
+
+    expect(
+      validateNodeParameters({
+        vpn_portal_config: { wireguard_listen: '[1.2.3.4]:11010', clients: [] },
+      }).some(issue => issue.path === 'vpn_portal_config.wireguard_listen'),
+    ).toBe(true);
+  });
 });
 
 
@@ -87,5 +143,55 @@ describe('compression configuration', () => {
     for (const data_compress_algo of [0, 5, 'Zstd', true]) expect(validateNodeParameters({ data_compress_algo })[0].key).toBe('errors.compression');
     expect(applyNodePatch({ data_compress_algo: 2, mtu: 1280 }, { data_compress_algo: 1 })).toEqual({ data_compress_algo: 1, mtu: 1280 });
     expect(applyNodePatch({ data_compress_algo: 2, mtu: 1280 }, { data_compress_algo: undefined })).toEqual({ mtu: 1280 });
+  });
+});
+
+describe('self-managed native proxy exit listener compilation', () => {
+  it('compiles and round-trips reality mode=l3 listener and member_role=proxy_exit', () => {
+    const config = NetworkTypes.DEFAULT_NETWORK_CONFIG();
+    const draft = {
+      enabled: true,
+      listenPort: 8443,
+      sni: 'www.microsoft.com',
+      privateKey: 'privkey-base64',
+      publicKey: 'pubkey-base64',
+      shortId: 'a1b2c3d4',
+      serviceId: 'hk-exit-01',
+      region: 'HK',
+      parallelLanes: 4,
+      publicEndpoints: ['203.0.113.10:8443', '[2001:db8::1]:8443'],
+    };
+    expect(validateNativeProxyExitDraft(draft)).toBeUndefined();
+
+    const patched = { ...config, ...applyNativeProxyExitToConfig(config, draft) };
+    expect(patched.member_role).toBe('proxy_exit');
+    expect(validateNodeParameters(patched as unknown as Record<string, unknown>)).toEqual([]);
+
+    const l3 = patched.listener_urls.find(u => u.startsWith('reality://0.0.0.0:8443?'));
+    expect(l3).toBeDefined();
+    expect(l3).toContain('dest=www.microsoft.com:443');
+    expect(l3).toContain('private_key=privkey-base64');
+    expect(l3).toContain('short_id=a1b2c3d4');
+    expect(l3).toContain('mode=l3');
+    expect(l3).toContain('service_id=hk-exit-01');
+    expect(l3).toContain('region=HK');
+    expect(l3).toContain('parallel_lanes=4');
+    expect(l3).toContain('endpoints=203.0.113.10:8443,[2001:db8::1]:8443');
+
+    const parsed = parseNativeProxyExitFromConfig(patched);
+    expect(parsed.enabled).toBe(true);
+    expect(parsed.listenPort).toBe(8443);
+    expect(parsed.sni).toBe('www.microsoft.com');
+    expect(parsed.privateKey).toBe('privkey-base64');
+    expect(parsed.shortId).toBe('a1b2c3d4');
+    expect(parsed.serviceId).toBe('hk-exit-01');
+    expect(parsed.region).toBe('HK');
+    expect(parsed.parallelLanes).toBe(4);
+    expect(parsed.publicEndpoints).toEqual(['203.0.113.10:8443', '[2001:db8::1]:8443']);
+
+    // Turning off removes reality mode=l3 listener while preserving mesh listeners.
+    const disabled = applyNativeProxyExitToConfig(patched, { ...draft, enabled: false });
+    expect(disabled.member_role).toBe('mesh');
+    expect(disabled.listener_urls).toEqual(config.listener_urls);
   });
 });

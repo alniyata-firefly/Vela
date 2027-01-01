@@ -230,23 +230,44 @@ impl UdpHolePunchObserverRegistry {
         Ok(())
     }
 
+    /// The receive task publishes shutdown before clearing `observers`; an entry
+    /// inserted after that clear would never be removed, so re-check once the
+    /// entry is visible and withdraw it if the layer already stopped.
+    fn withdraw_if_stopped(
+        &self,
+        transaction_id: u32,
+        sender: &Arc<watch::Sender<Option<SocketAddr>>>,
+    ) -> io::Result<()> {
+        if let Err(err) = self.ensure_running() {
+            self.observers.remove_if(&transaction_id, |_, entry| {
+                Arc::ptr_eq(&entry.source, sender)
+            });
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Keep the first source even if the UDP packet arrives before the sending RPC.
     pub fn prepare(&self, transaction_id: u32, timeout: Duration) -> io::Result<()> {
         self.ensure_running()?;
-        match self.observers.entry(transaction_id) {
+        let sender = match self.observers.entry(transaction_id) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 let (sender, _) = watch::channel(None);
+                let sender = Arc::new(sender);
                 entry.insert(UdpHolePunchObserverEntry {
-                    source: Arc::new(sender),
+                    source: sender.clone(),
                     expires_at: Some(Instant::now() + timeout),
                 });
-                Ok(())
+                sender
             }
-            dashmap::mapref::entry::Entry::Occupied(_) => Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "UDP hole-punch transaction already observed",
-            )),
-        }
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "UDP hole-punch transaction already observed",
+                ));
+            }
+        };
+        self.withdraw_if_stopped(transaction_id, &sender)
     }
 
     pub fn expire_prepared(&self) {
@@ -285,11 +306,13 @@ impl UdpHolePunchObserverRegistry {
                 sender
             }
         };
+        self.withdraw_if_stopped(transaction_id, &sender)?;
         Ok(UdpHolePunchObserver {
             transaction_id,
             observers: self.observers.clone(),
             sender: Arc::downgrade(&sender),
             source: sender.subscribe(),
+            shutdown: self.shutdown.clone(),
         })
     }
 }
@@ -302,6 +325,7 @@ pub struct UdpHolePunchObserver {
     pub(super) observers: Arc<UdpHolePunchObserverMap>,
     pub(super) sender: Weak<watch::Sender<Option<SocketAddr>>>,
     pub(super) source: watch::Receiver<Option<SocketAddr>>,
+    pub(super) shutdown: watch::Receiver<bool>,
 }
 
 impl UdpHolePunchObserver {
@@ -314,12 +338,30 @@ impl UdpHolePunchObserver {
             if let Some(addr) = self.source_addr() {
                 return Ok(addr);
             }
-            self.source.changed().await.map_err(|_| {
-                io::Error::new(
+            if *self.shutdown.borrow() {
+                return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "UDP hole-punch observer closed",
-                )
-            })?;
+                ));
+            }
+            tokio::select! {
+                changed = self.source.changed() => {
+                    changed.map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "UDP hole-punch observer closed",
+                        )
+                    })?;
+                }
+                stopped = self.shutdown.changed() => {
+                    if stopped.is_err() && self.source_addr().is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "UDP hole-punch observer closed",
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -527,10 +569,10 @@ impl UdpSessionClose {
             #[cfg(test)]
             UdpSessionCloseTarget::SignalOnly => {}
             UdpSessionCloseTarget::EasyTier { key, sessions } => {
-                close_udp_session(sessions, *key);
+                close_udp_session_if_same(sessions, *key, &self.close);
             }
             UdpSessionCloseTarget::Classified { key, sessions } => {
-                close_classified_udp_session(sessions, *key);
+                close_classified_udp_session_if_same(sessions, *key, &self.close);
             }
         }
         let _ = self.close.send(true);
@@ -774,17 +816,26 @@ pub(super) fn udp_session_registry_entry(rings: &UdpSessionRingParts) -> UdpSess
     }
 }
 
-pub(super) fn close_udp_session(sessions: &UdpSessionRegistry, key: UdpSessionKey) {
-    if let Some((_, entry)) = sessions.remove(&key) {
+/// Removes `key` only while it still maps to the session owning `close`, so a
+/// stale session cannot evict a live replacement registered under the same key.
+pub(super) fn close_udp_session_if_same(
+    sessions: &UdpSessionRegistry,
+    key: UdpSessionKey,
+    close: &watch::Sender<bool>,
+) {
+    if let Some((_, entry)) = sessions.remove_if(&key, |_, entry| entry.close.same_channel(close)) {
         let _ = entry.close.send(true);
     }
 }
 
-pub(super) fn close_classified_udp_session(
+pub(super) fn close_classified_udp_session_if_same(
     classified_sessions: &ClassifiedUdpSessionRegistry,
     key: ClassifiedUdpSessionKey,
+    close: &watch::Sender<bool>,
 ) {
-    if let Some((_, entry)) = classified_sessions.remove(&key) {
+    if let Some((_, entry)) =
+        classified_sessions.remove_if(&key, |_, entry| entry.close.same_channel(close))
+    {
         let _ = entry.close.send(true);
     }
 }
@@ -903,18 +954,113 @@ async fn forward_udp_session_to_socket<S>(
 ) where
     S: VirtualUdpSocket,
 {
+    const UDP_SEND_BATCH_SIZE: usize = 32;
+    let mut pending_batch: Vec<bytes::Bytes> = Vec::with_capacity(UDP_SEND_BATCH_SIZE);
+    let mut deferred_item: Option<UdpSessionOutbound> = None;
+
     loop {
-        let Some(outbound) = outgoing.next().await else {
-            break;
+        let outbound = match deferred_item.take() {
+            Some(item) => item,
+            None => match outgoing.next().await {
+                Some(Ok(item)) => item,
+                Some(Err(err)) => {
+                    tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
+                    close.close();
+                    break;
+                }
+                None => break,
+            },
         };
-        let outbound = match outbound {
-            Ok(outbound) => outbound,
-            Err(err) => {
-                tracing::debug!(?err, ?peer_addr, "udp session outgoing ring closed");
-                close.close();
-                break;
+
+        // Fast batch path for fire-and-forget tunnel packets (`UDP_SEGMENT` GSO / `sendmmsg`).
+        if let UdpSessionOutbound::TunnelPacket(packet) = outbound {
+            pending_batch.clear();
+            match codec.encode_tunnel_packet(packet) {
+                Ok(datagram) => pending_batch.push(datagram),
+                Err(err) => {
+                    tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
+                    close.close();
+                    break;
+                }
             }
-        };
+            while pending_batch.len() < UDP_SEND_BATCH_SIZE {
+                let mut next_fut = outgoing.next();
+                match futures::FutureExt::now_or_never(&mut next_fut) {
+                    Some(Some(Ok(UdpSessionOutbound::TunnelPacket(pkt)))) => {
+                        match codec.encode_tunnel_packet(pkt) {
+                            Ok(datagram) => pending_batch.push(datagram),
+                            Err(err) => {
+                                tracing::debug!(
+                                    ?err,
+                                    ?peer_addr,
+                                    ?codec,
+                                    "udp tunnel packet encode error"
+                                );
+                                close.close();
+                                return;
+                            }
+                        }
+                    }
+                    Some(Some(Ok(other))) => {
+                        deferred_item = Some(other);
+                        break;
+                    }
+                    Some(Some(Err(_))) | Some(None) => break,
+                    None => break,
+                }
+            }
+            if pending_batch.len() > 1 {
+                match socket.send_batch_to(&pending_batch, peer_addr).await {
+                    Ok(_) => continue,
+                    Err(err) if is_udp_message_too_long(&err) => {
+                        // Fall back to sending each datagram individually so only oversized frames drop.
+                        for dgram in pending_batch.drain(..) {
+                            match socket.send_to(&dgram, peer_addr).await {
+                                Ok(_) => {}
+                                Err(e) if is_udp_message_too_long(&e) => {
+                                    tracing::trace!(
+                                        ?e,
+                                        ?peer_addr,
+                                        datagram_len = dgram.len(),
+                                        "udp session dropped oversized datagram without closing session"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::debug!(?e, ?peer_addr, "udp session send error");
+                                    close.close();
+                                    return;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!(?err, ?peer_addr, "udp session batch send error");
+                        close.close();
+                        break;
+                    }
+                }
+            }
+            let datagram = pending_batch.pop().unwrap();
+            match socket.send_to(&datagram, peer_addr).await {
+                Ok(_) => continue,
+                Err(err) if is_udp_message_too_long(&err) => {
+                    tracing::trace!(
+                        ?err,
+                        ?peer_addr,
+                        datagram_len = datagram.len(),
+                        "udp session dropped oversized datagram without closing session"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::debug!(?err, ?peer_addr, "udp session send error");
+                    close.close();
+                    break;
+                }
+            }
+        }
+
         let (datagram, completion) = match outbound {
             UdpSessionOutbound::Datagram {
                 payload,
@@ -937,17 +1083,7 @@ async fn forward_udp_session_to_socket<S>(
                 };
                 (datagram, Some((completion, payload_len)))
             }
-            UdpSessionOutbound::TunnelPacket(packet) => {
-                let datagram = match codec.encode_tunnel_packet(packet) {
-                    Ok(datagram) => datagram,
-                    Err(err) => {
-                        tracing::debug!(?err, ?peer_addr, ?codec, "udp tunnel packet encode error");
-                        close.close();
-                        break;
-                    }
-                };
-                (datagram, None)
-            }
+            UdpSessionOutbound::TunnelPacket(_) => unreachable!(),
         };
         match socket.send_to(&datagram, peer_addr).await {
             Ok(_) => {
@@ -1054,6 +1190,64 @@ mod tests {
         cleanup.await;
         assert!(sessions.contains_key(&key));
         assert!(!*replacement.close_rx.borrow());
+    }
+
+    #[test]
+    fn stale_udp_session_close_and_drop_preserve_live_replacement_aba() {
+        let peer_addr: SocketAddr = "127.0.0.1:12005".parse().unwrap();
+
+        // EasyTierMux key ABA: old session close + cleanup drop must not evict replacement.
+        let sessions = Arc::new(DashMap::new());
+        let key = UdpSessionKey::new(peer_addr, 42);
+        let stale = create_udp_session_rings();
+        let stale_close = UdpSessionClose::easy_tier(key, stale.close_tx.clone(), sessions.clone());
+        let stale_cleanup = UdpSessionCleanup {
+            session_close: Some(stale_close.clone()),
+            shutdown: None,
+            tasks: Vec::new(),
+            layer_guard: Arc::new(StdMutex::new(None)),
+        };
+        sessions.insert(key, udp_session_registry_entry(&stale));
+
+        let replacement = create_udp_session_rings();
+        sessions.insert(key, udp_session_registry_entry(&replacement));
+
+        stale_close.close();
+        drop(stale_cleanup);
+
+        let live = sessions
+            .get(&key)
+            .expect("replacement EasyTier session must remain registered");
+        assert!(live.close.same_channel(&replacement.close_tx));
+        assert!(!*replacement.close_rx.borrow());
+        assert!(*stale.close_rx.borrow());
+
+        // Classified (e.g. QUIC) key ABA: deterministic (protocol, remote_addr) key.
+        let classified = Arc::new(DashMap::new());
+        let ckey = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, peer_addr);
+        let stale_c = create_udp_session_rings();
+        let stale_c_close =
+            UdpSessionClose::classified(ckey, stale_c.close_tx.clone(), classified.clone());
+        let stale_c_cleanup = UdpSessionCleanup {
+            session_close: Some(stale_c_close.clone()),
+            shutdown: None,
+            tasks: Vec::new(),
+            layer_guard: Arc::new(StdMutex::new(None)),
+        };
+        classified.insert(ckey, udp_session_registry_entry(&stale_c));
+
+        let replacement_c = create_udp_session_rings();
+        classified.insert(ckey, udp_session_registry_entry(&replacement_c));
+
+        stale_c_close.close();
+        drop(stale_c_cleanup);
+
+        let live_c = classified
+            .get(&ckey)
+            .expect("replacement classified session must remain registered");
+        assert!(live_c.close.same_channel(&replacement_c.close_tx));
+        assert!(!*replacement_c.close_rx.borrow());
+        assert!(*stale_c.close_rx.borrow());
     }
 
     struct MtuLimitedVirtualUdpSocket {

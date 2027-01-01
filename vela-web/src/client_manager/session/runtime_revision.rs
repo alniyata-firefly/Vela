@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Context as _;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, broadcast};
 use vela::proto::{
     api::manage::{
         DeleteNetworkInstanceRequest, DeleteNetworkInstanceResponse,
         ListNetworkInstanceMetaRequest, ListNetworkInstanceRequest, NetworkConfig, NetworkMeta,
-        RunNetworkInstanceRequest,
+        RunNetworkInstanceRequest, SyncDeviceProxyStateRequest,
     },
     rpc_types::controller::BaseController,
     web::HeartbeatRequest,
@@ -14,13 +15,14 @@ use vela::proto::{
 use vela_core::management::remote_client::{ListNetworkProps, Storage as _};
 
 use super::{
-    ManagedConfigReconcileHint, SessionConfigClient, SessionData, SessionPeerClient,
-    SessionRpcClient, SessionRpcService,
+    ManagedConfigReconcileHint, PushedDeviceProxySync, SessionConfigClient, SessionData,
+    SessionPeerClient, SessionProxyPolicyClient, SessionRpcClient, SessionRpcService,
+    proxy_sync_delivery_is_current, proxy_sync_delivery_state_matches,
 };
 use crate::client_manager::{
     managed_config::{self, PersistedConfigSource},
     runtime_reconcile,
-    storage::{StorageInner, WeakRefStorage},
+    storage::{Storage, StorageInner, WeakRefStorage},
 };
 
 async fn recv_latest_heartbeat(
@@ -1573,6 +1575,189 @@ fn record_applied_config_revision(
     changed.then(|| SessionRpcService::mark_webhook_validation_state_changed_locked(data))
 }
 
+/// Independent coalescing background catch-up worker for per-device v2 proxy synchronization.
+///
+/// Runs ONLY in non-external-Webhook DB mode on sessions reporting
+/// `device_proxy_sync_schema_version >= 2`, completely decoupled from mesh config reconciliation
+/// so slow proxy RPCs never block mesh convergence. Every dispatch and cache update verifies
+/// `proxy_sync_delivery_is_current` (wrapping `connected_delivery_is_current`) so account
+/// switches or session rebinds never leak pushes across sessions.
+pub(super) async fn reconcile_device_proxy_state_on_notify(
+    session_data: std::sync::Weak<RwLock<SessionData>>,
+    proxy_sync_notify: Arc<Notify>,
+    storage: WeakRefStorage,
+    proxy_client: SessionProxyPolicyClient,
+) {
+    loop {
+        proxy_sync_notify.notified().await;
+        let Some(session_arc) = session_data.upgrade() else {
+            return;
+        };
+        let Ok(storage_ref) = Storage::try_from(storage.clone()) else {
+            return;
+        };
+
+        let snapshot = {
+            let data = session_arc.read().await;
+            if data.webhook_config.has_external_endpoint() {
+                return;
+            }
+            if !data.auth_state.is_authorized()
+                || data.device_proxy_sync_schema_version
+                    < vela_routing::DEVICE_PROXY_SYNC_SCHEMA_VERSION
+            {
+                continue;
+            }
+            let Some(storage_token) = data.storage_token.clone() else {
+                continue;
+            };
+            (
+                storage_token,
+                data.binding_version,
+                data.session_epoch,
+                data.controller_scope.clone(),
+                data.last_pushed_proxy_sync.clone(),
+            )
+        };
+        let (storage_token, binding_version, session_epoch, controller_scope, last_pushed) =
+            snapshot;
+
+        if !proxy_sync_delivery_is_current(
+            &session_data,
+            &storage_token,
+            binding_version,
+            session_epoch,
+        )
+        .await
+        {
+            continue;
+        }
+
+        let live_url_lookup = |exit_id: uuid::Uuid| {
+            storage_ref.get_client_url_by_machine_id(storage_token.user_id, &exit_id)
+        };
+        let (payload, _sync_state) =
+            match crate::central_network::service::build_device_proxy_sync_payload_from_db(
+                storage_ref.db(),
+                &live_url_lookup,
+                storage_token.user_id,
+                storage_token.machine_id,
+                controller_scope,
+                binding_version.unwrap_or(0),
+            )
+            .await
+            {
+                Ok(built) => built,
+                Err(error) => {
+                    tracing::warn!(
+                        user_id = storage_token.user_id,
+                        machine_id = %storage_token.machine_id,
+                        %error,
+                        "failed to build device proxy sync payload for catch-up"
+                    );
+                    continue;
+                }
+            };
+
+        let expected = PushedDeviceProxySync {
+            user_id: storage_token.user_id,
+            machine_id: storage_token.machine_id,
+            binding_version,
+            sync_seq: payload.sync_seq,
+            controller_revision_sha256: payload.controller_revision_sha256.clone(),
+        };
+        if last_pushed.as_ref() == Some(&expected) {
+            continue;
+        }
+
+        let Ok(payload_json) = serde_json::to_vec(&payload) else {
+            continue;
+        };
+        if !proxy_sync_delivery_is_current(
+            &session_data,
+            &storage_token,
+            binding_version,
+            session_epoch,
+        )
+        .await
+        {
+            continue;
+        }
+
+        let req = SyncDeviceProxyStateRequest {
+            schema_version: payload.schema_version,
+            sync_seq: payload.sync_seq,
+            controller_revision_sha256: payload.controller_revision_sha256.clone(),
+            payload_json,
+            check_only: false,
+            rule_sets: Vec::new(),
+        };
+        let ctrl = BaseController {
+            timeout_ms: 8_000,
+            ..Default::default()
+        };
+        let resp = match proxy_client.sync_device_proxy_state(ctrl, req).await {
+            Ok(resp) => resp,
+            Err(error) => {
+                tracing::debug!(
+                    user_id = storage_token.user_id,
+                    machine_id = %storage_token.machine_id,
+                    sync_seq = payload.sync_seq,
+                    ?error,
+                    "background device proxy sync RPC failed; will retry on next wake"
+                );
+                continue;
+            }
+        };
+
+        if !proxy_sync_delivery_is_current(
+            &session_data,
+            &storage_token,
+            binding_version,
+            session_epoch,
+        )
+        .await
+        {
+            continue;
+        }
+
+        if resp.accepted {
+            if let Err(error) = storage_ref
+                .db()
+                .record_device_proxy_sync_ack(
+                    storage_token.user_id,
+                    &storage_token.machine_id.to_string(),
+                    resp.accepted_sync_seq,
+                    &payload.controller_revision_sha256,
+                    &resp.persisted_controller_revision_sha256,
+                    &resp.applied_effective_revision_sha256,
+                    &resp.apply_state,
+                    resp.last_apply_error.as_deref(),
+                )
+                .await
+            {
+                tracing::warn!(
+                    user_id = storage_token.user_id,
+                    machine_id = %storage_token.machine_id,
+                    %error,
+                    "failed to persist device proxy sync ACK"
+                );
+            }
+            if resp.persisted_controller_revision_sha256 == payload.controller_revision_sha256 {
+                let mut data = session_arc.write().await;
+                if proxy_sync_delivery_state_matches(
+                    &data,
+                    &storage_token,
+                    binding_version,
+                    session_epoch,
+                ) {
+                    data.last_pushed_proxy_sync = Some(expected);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use vela::proto::api::manage::{NetworkingMethod, PortForwardConfig};
@@ -2666,5 +2851,163 @@ mod tests {
             PersistedConfigSource::Web,
             &round_with_revision_state(None, false),
         ));
+    }
+
+    #[tokio::test]
+    async fn proxy_catchup_worker_blocks_superseded_or_legacy_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vela::proto::{
+            api::manage::{
+                GetDeviceProxySyncStateRequest, GetDeviceProxySyncStateResponse, ProxyPolicyRpc,
+                ProxyPolicyRpcClientFactory, ProxyPolicyRpcServer, QueryProxyRuntimeRequest,
+                QueryProxyRuntimeResponse, SaveLocalProxyBaselineRequest,
+                SaveLocalProxyBaselineResponse, SelectProxyGroupTargetRequest,
+                SelectProxyGroupTargetResponse, SyncDeviceProxyStateRequest,
+                SyncDeviceProxyStateResponse, SyncProxyPolicyRequest, SyncProxyPolicyResponse,
+                TriggerProxyProbeRequest, TriggerProxyProbeResponse,
+            },
+            rpc::bidirect::BidirectRpcManager,
+            rpc_types::error::Result as RpcResult,
+        };
+        use vela_core::tunnel::ring::create_ring_tunnel_pair;
+
+        use crate::client_manager::{
+            session::SessionAuthState,
+            storage::{Storage, StorageToken},
+        };
+
+        #[derive(Clone)]
+        struct CountingProxyRpc(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl ProxyPolicyRpc for CountingProxyRpc {
+            type Controller = BaseController;
+            async fn sync_proxy_policy(
+                &self,
+                _: BaseController,
+                _: SyncProxyPolicyRequest,
+            ) -> RpcResult<SyncProxyPolicyResponse> {
+                Ok(SyncProxyPolicyResponse::default())
+            }
+            async fn query_proxy_runtime(
+                &self,
+                _: BaseController,
+                _: QueryProxyRuntimeRequest,
+            ) -> RpcResult<QueryProxyRuntimeResponse> {
+                Ok(QueryProxyRuntimeResponse::default())
+            }
+            async fn select_proxy_group_target(
+                &self,
+                _: BaseController,
+                _: SelectProxyGroupTargetRequest,
+            ) -> RpcResult<SelectProxyGroupTargetResponse> {
+                Ok(SelectProxyGroupTargetResponse::default())
+            }
+            async fn trigger_proxy_probe(
+                &self,
+                _: BaseController,
+                _: TriggerProxyProbeRequest,
+            ) -> RpcResult<TriggerProxyProbeResponse> {
+                Ok(TriggerProxyProbeResponse::default())
+            }
+            async fn sync_device_proxy_state(
+                &self,
+                _: BaseController,
+                req: SyncDeviceProxyStateRequest,
+            ) -> RpcResult<SyncDeviceProxyStateResponse> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(SyncDeviceProxyStateResponse {
+                    accepted: true,
+                    accepted_sync_seq: req.sync_seq,
+                    persisted_controller_revision_sha256: req.controller_revision_sha256,
+                    apply_state: "applied".to_owned(),
+                    ..Default::default()
+                })
+            }
+            async fn get_device_proxy_sync_state(
+                &self,
+                _: BaseController,
+                _: GetDeviceProxySyncStateRequest,
+            ) -> RpcResult<GetDeviceProxySyncStateResponse> {
+                Ok(GetDeviceProxySyncStateResponse::default())
+            }
+            async fn save_local_proxy_baseline(
+                &self,
+                _: BaseController,
+                _: SaveLocalProxyBaselineRequest,
+            ) -> RpcResult<SaveLocalProxyBaselineResponse> {
+                Ok(SaveLocalProxyBaselineResponse::default())
+            }
+        }
+
+        let db = crate::db::Db::memory_db().await;
+        let user_id = db.auto_create_user("catchup-owner").await.unwrap().id;
+        let machine_id = uuid::Uuid::new_v4();
+        let storage = Storage::new(db.clone());
+        let old_token = StorageToken {
+            token: "catchup-owner".to_owned(),
+            client_url: "tcp://127.0.0.1:41001".parse().unwrap(),
+            machine_id,
+            user_id,
+        };
+        let replacement_token = StorageToken {
+            token: "catchup-owner".to_owned(),
+            client_url: "tcp://127.0.0.1:41002".parse().unwrap(),
+            machine_id,
+            user_id,
+        };
+        // Register session epoch 1, then supersede it with epoch 2.
+        storage.update_session_client(old_token.clone(), 1, true, 1);
+        storage.update_session_client(replacement_token, 2, true, 2);
+
+        let mut data = SessionData::new(
+            storage.weak_ref(),
+            old_token.client_url.clone(),
+            None,
+            Arc::new(crate::FeatureFlags::default()),
+            Arc::new(crate::webhook::WebhookConfig::new(
+                None, None, None, None, None,
+            )),
+        );
+        data.storage_token = Some(old_token);
+        data.auth_state = SessionAuthState::Authorized;
+        data.binding_version = Some(1);
+        data.session_epoch = 1;
+        data.device_proxy_sync_schema_version = 2;
+        let notify = data.proxy_sync_notify.clone();
+        let session_data = Arc::new(RwLock::new(data));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (t1, t2) = create_ring_tunnel_pair();
+        let server_rpc = BidirectRpcManager::new();
+        server_rpc.rpc_server().registry().register(
+            ProxyPolicyRpcServer::new(CountingProxyRpc(calls.clone())),
+            "",
+        );
+        server_rpc.run_with_tunnel(t2);
+        let client_rpc = BidirectRpcManager::new();
+        client_rpc.run_with_tunnel(t1);
+        let proxy_client = client_rpc
+            .rpc_client()
+            .scoped_client::<ProxyPolicyRpcClientFactory<BaseController>>(1, 1, String::new());
+
+        let worker = tokio::spawn(reconcile_device_proxy_state_on_notify(
+            Arc::downgrade(&session_data),
+            notify.clone(),
+            storage.weak_ref(),
+            proxy_client,
+        ));
+
+        notify.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // Superseded epoch 1 must NEVER dispatch SyncDeviceProxyState or write an ACK!
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            db.load_device_proxy_sync_state(user_id, &machine_id.to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        worker.abort();
     }
 }

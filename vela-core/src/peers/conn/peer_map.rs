@@ -51,6 +51,11 @@ impl PeerMap {
         self.packet_send.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn packet_send_for_test(&self) -> PacketRecvChan {
+        self.packet_send.clone()
+    }
+
     pub(crate) fn new(
         packet_send: PacketRecvChan,
         context: ArcPeerContext,
@@ -78,10 +83,14 @@ impl PeerMap {
             .is_some_and(|peer| peer.supports_tunnel_gso())
     }
 
-    pub(crate) fn peer_supports_cleartext_on_tls(&self, peer_id: PeerId) -> bool {
+    pub(crate) fn peer_conn_supports_cleartext_on_tls(
+        &self,
+        peer_id: PeerId,
+        conn_id: PeerConnId,
+    ) -> bool {
         self.peer_map
             .get(&peer_id)
-            .is_some_and(|peer| peer.supports_cleartext_on_tls())
+            .is_some_and(|peer| peer.conn_supports_cleartext_on_tls(conn_id))
     }
 
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
@@ -380,6 +389,30 @@ impl PeerMap {
             }
         }
         None
+    }
+
+    /// 查询与对端直连的当前活跃连接自身实测的有效内层 PMTU（隔离窄 MTU P2P 链路）。
+    pub(crate) fn get_peer_active_conn_effective_pmtu(&self, peer_id: PeerId) -> Option<u16> {
+        self.peer_map
+            .get(&peer_id)
+            .and_then(|peer| peer.active_conn_effective_pmtu())
+    }
+
+    /// 无锁判断与指定下一跳对端的默认连接是否为 UDP 传输。
+    pub(crate) fn is_peer_default_conn_udp(&self, peer_id: PeerId) -> bool {
+        self.peer_map
+            .get(&peer_id)
+            .is_some_and(|peer| peer.default_conn_is_udp())
+    }
+
+    /// 查询对端节点是否支持端到端 FEC（`PeerFeatureFlag.e2e_fec`）。
+    pub(crate) async fn peer_supports_e2e_fec(&self, peer_id: PeerId) -> bool {
+        for route in self.routes.read().await.iter() {
+            if route.peer_supports_e2e_fec(peer_id).await {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn get_peer_identity_type(&self, peer_id: PeerId) -> Option<PeerIdentityType> {

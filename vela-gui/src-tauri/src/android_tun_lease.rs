@@ -23,10 +23,23 @@ impl AndroidTunLease {
 
     pub(super) fn bind_member<T: Any + Send + Sync>(&self, instance: &Arc<T>) {
         let instance: Arc<dyn Any + Send + Sync> = instance.clone();
-        self.members
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(Arc::downgrade(&instance));
+        let mut members = self.members.lock().unwrap_or_else(|p| p.into_inner());
+        if !members
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|existing| Arc::ptr_eq(&existing, &instance))
+        {
+            members.push(Arc::downgrade(&instance));
+        }
+    }
+
+    pub(super) fn retain_members<T: Any + Send + Sync>(&self, keep: &[Arc<T>]) {
+        let mut members = self.members.lock().unwrap_or_else(|p| p.into_inner());
+        members.retain(|weak| {
+            weak.upgrade()
+                .and_then(|arc| arc.downcast::<T>().ok())
+                .is_some_and(|existing| keep.iter().any(|k| Arc::ptr_eq(k, &existing)))
+        });
     }
     pub(super) fn bound_members<T: Any + Send + Sync>(&self) -> Vec<Arc<T>> {
         self.members
@@ -124,6 +137,30 @@ impl AndroidTunLeases {
         Some(lease.clone())
     }
 
+    /// Invalidates the current lease if its request id matches (used when a
+    /// native revocation snapshot carries `pending_request_id` after an
+    /// in-place reconfigure promoted the lease before `finalizeReconfigure`).
+    pub(super) fn cancel_matching_request_id(
+        &self,
+        request_id: &str,
+    ) -> Option<Arc<AndroidTunLease>> {
+        let current = self.lock_current();
+        let lease = current.as_ref()?;
+        if lease.request_id != request_id {
+            return None;
+        }
+        lease.cancel();
+        Some(lease.clone())
+    }
+
+    /// Invalidates whatever lease is currently active (e.g. OS-wide `system_revoked`).
+    pub(super) fn cancel_current(&self) -> Option<Arc<AndroidTunLease>> {
+        let current = self.lock_current();
+        let lease = current.as_ref()?;
+        lease.cancel();
+        Some(lease.clone())
+    }
+
     /// Identity only: a cancelled current lease must still be eligible for cleanup.
     pub(super) fn is_current(&self, lease: &Arc<AndroidTunLease>) -> bool {
         self.lock_current()
@@ -144,6 +181,54 @@ impl AndroidTunLeases {
         lease.cancel();
         current.take();
         true
+    }
+
+    /// Promotes the current lease identity in-place during Android make-before-break
+    /// `reconfigure_tun_fd`, carrying over all live bound members WITHOUT cancelling
+    /// or detaching the previous lease.
+    pub(super) fn replace_in_place<T: Any + Send + Sync>(
+        &self,
+        expected_previous: Option<&Arc<AndroidTunLease>>,
+        instance_id: Uuid,
+        request_id: String,
+        primary: &Arc<T>,
+        members: &[Arc<T>],
+    ) -> Result<Arc<AndroidTunLease>, ()> {
+        let mut current = self.lock_current();
+        if let Some(prev) = expected_previous {
+            let still_current = current
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, prev) && !cur.is_cancelled());
+            if !still_current {
+                return Err(());
+            }
+        }
+        let (cancelled, _) = watch::channel(false);
+        let next = Arc::new(AndroidTunLease {
+            instance_id,
+            request_id,
+            cancelled,
+            instance: OnceLock::new(),
+            members: Mutex::new(Vec::new()),
+        });
+        let _ = next.bind_instance(primary);
+        let mut seen: Vec<Arc<T>> = Vec::new();
+        if let Some(old) = current.as_ref() {
+            for existing in old.bound_members::<T>() {
+                if !seen.iter().any(|s| Arc::ptr_eq(s, &existing)) {
+                    next.bind_member(&existing);
+                    seen.push(existing);
+                }
+            }
+        }
+        for member in members {
+            if !seen.iter().any(|s| Arc::ptr_eq(s, member)) {
+                next.bind_member(member);
+                seen.push(member.clone());
+            }
+        }
+        *current = Some(next.clone());
+        Ok(next)
     }
 }
 
@@ -333,5 +418,105 @@ mod tests {
         let replacement = Arc::new(String::from("secondary"));
         assert!(!Arc::ptr_eq(&members[0], &replacement));
         assert!(lease.bound_instance::<String>().is_none());
+    }
+
+    #[test]
+    fn replace_in_place_preserves_members_without_cancelling_previous_lease() {
+        let leases = AndroidTunLeases::new();
+        let initial = leases.begin(instance(1), "req-initial".into());
+        let proxy = Arc::new(String::from("proxy"));
+        let mesh = Arc::new(String::from("mesh"));
+        assert!(initial.bind_instance(&proxy));
+        initial.bind_member(&proxy);
+
+        let promoted = leases
+            .replace_in_place(
+                Some(&initial),
+                instance(1),
+                "req-reconf".into(),
+                &proxy,
+                &[proxy.clone(), mesh.clone()],
+            )
+            .expect("in-place promote should succeed");
+
+        assert!(!initial.is_cancelled());
+        assert!(!promoted.is_cancelled());
+        assert!(leases.is_current(&promoted));
+        assert_eq!(promoted.request_id, "req-reconf");
+        assert!(promoted.matches_instance(&proxy));
+        let bound = promoted.bound_members::<String>();
+        assert_eq!(bound.len(), 2);
+        assert!(bound.iter().any(|m| Arc::ptr_eq(m, &proxy)));
+        assert!(bound.iter().any(|m| Arc::ptr_eq(m, &mesh)));
+    }
+
+    #[test]
+    fn replace_in_place_rejects_when_previous_lease_was_cancelled() {
+        let leases = AndroidTunLeases::new();
+        let initial = leases.begin(instance(1), "req-initial".into());
+        let proxy = Arc::new(String::from("proxy"));
+        assert!(initial.bind_instance(&proxy));
+        leases
+            .cancel_matching(instance(1), "req-initial")
+            .expect("cancel should match");
+
+        let res = leases.replace_in_place(
+            Some(&initial),
+            instance(1),
+            "req-reconf".into(),
+            &proxy,
+            std::slice::from_ref(&proxy),
+        );
+        assert!(res.is_err());
+        assert!(leases.is_current(&initial));
+    }
+
+    #[test]
+    fn bind_member_deduplicates_and_retain_members_restores_previous_set() {
+        let leases = AndroidTunLeases::new();
+        let lease = leases.begin(instance(1), "req-1".into());
+        let proxy = Arc::new(String::from("proxy"));
+        let mesh = Arc::new(String::from("mesh"));
+        lease.bind_member(&proxy);
+        lease.bind_member(&proxy);
+        lease.bind_member(&mesh);
+        assert_eq!(lease.bound_members::<String>().len(), 2);
+
+        lease.retain_members(std::slice::from_ref(&proxy));
+        let remaining = lease.bound_members::<String>();
+        assert_eq!(remaining.len(), 1);
+        assert!(Arc::ptr_eq(&remaining[0], &proxy));
+    }
+
+    #[test]
+    fn cancel_matching_request_id_and_cancel_current_cover_reconfigure_revocation_window() {
+        let leases = AndroidTunLeases::new();
+        let initial = leases.begin(instance(1), "req-old".into());
+        let proxy = Arc::new(String::from("proxy"));
+        assert!(initial.bind_instance(&proxy));
+
+        let promoted = leases
+            .replace_in_place(
+                Some(&initial),
+                instance(2),
+                "req-pending".into(),
+                &proxy,
+                std::slice::from_ref(&proxy),
+            )
+            .expect("promote should succeed");
+
+        assert!(leases.cancel_matching(instance(1), "req-old").is_none());
+        let cancelled = leases
+            .cancel_matching_request_id("req-pending")
+            .expect("pending request id should match promoted lease");
+        assert!(Arc::ptr_eq(&cancelled, &promoted));
+        assert!(promoted.is_cancelled());
+
+        let next = leases.begin(instance(3), "req-next".into());
+        let revoked = leases
+            .cancel_current()
+            .expect("current lease should cancel");
+        assert!(Arc::ptr_eq(&revoked, &next));
+        assert!(next.is_cancelled());
     }
 }

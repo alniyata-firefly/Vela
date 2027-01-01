@@ -64,7 +64,7 @@ const TCP_FLAG_URG: u8 = 0x20;
 const TCP_FLAG_ECE: u8 = 0x40;
 const TCP_FLAG_CWR: u8 = 0x80;
 
-const MAX_GSO_READ_BUF: usize = VIRTIO_NET_HDR_LEN + 65536;
+const MAX_GSO_READ_BUF: usize = VIRTIO_NET_HDR_LEN + 65536 + 64;
 const READ_SLAB_BYTES: usize = 256 * 1024;
 const MAX_GRO_PACKET_BYTES: usize = 65535;
 const ZERO_VNET_HDR: [u8; VIRTIO_NET_HDR_LEN] = [0u8; VIRTIO_NET_HDR_LEN];
@@ -512,6 +512,11 @@ impl Stream for VnetTunStream {
                     guard.clear_ready();
                     continue;
                 }
+                if err.kind() == io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::ENOBUFS)
+                {
+                    continue;
+                }
                 tracing::error!(?err, "vnet tun read error");
                 return Poll::Ready(None);
             }
@@ -613,6 +618,15 @@ impl Sink<SinkItem> for VnetTunSink {
                         guard.clear_ready();
                         continue;
                     }
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                        this.pending_gro = false;
+                        let mut segs = VecDeque::new();
+                        split_vnet_packet(&this.gro_buf, &mut segs);
+                        while let Some(seg) = segs.pop_back() {
+                            this.queue.push_front(seg);
+                        }
+                        continue;
+                    }
                     Err(e) => return Poll::Ready(Err(TunnelError::IOError(e))),
                 }
             }
@@ -666,6 +680,14 @@ impl Sink<SinkItem> for VnetTunSink {
                         guard.clear_ready();
                         continue;
                     }
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                        let mut segs = VecDeque::new();
+                        split_vnet_packet(&this.gro_buf, &mut segs);
+                        while let Some(seg) = segs.pop_back() {
+                            this.queue.push_front(seg);
+                        }
+                        continue;
+                    }
                     Err(e) => return Poll::Ready(Err(TunnelError::IOError(e))),
                 }
             }
@@ -681,6 +703,13 @@ impl Sink<SinkItem> for VnetTunSink {
                     this.queue.push_front(first);
                     guard.clear_ready();
                     continue;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    tracing::debug!(
+                        ?e,
+                        len = payload.len(),
+                        "dropping invalid plain packet on vnet tun write"
+                    );
                 }
                 Err(e) => return Poll::Ready(Err(TunnelError::IOError(e))),
             }

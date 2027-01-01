@@ -63,6 +63,7 @@ VENDORED_INPUTS = {
     "vela/bpf/vela_xdp_relay.bpfel.o",
     "vela/bpf/vela_tc_relay.bpfel.o",
     "vela/bpf/vela_tc_nat.bpfel.o",
+    "vela/bpf/vela_dataplane.bpfel.o",
     *{f"vela/third_party/{arch}/{name}.dll" for arch in ("arm64", "i686", "x86_64")
       for name in ("Packet", "wintun")},
 }

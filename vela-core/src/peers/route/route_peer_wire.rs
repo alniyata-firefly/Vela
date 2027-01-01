@@ -20,8 +20,13 @@ const SYNC_ROUTE_PEER_INFOS_TAG: u32 = 4;
 const ROUTE_PEER_INFOS_ITEM_TAG: u32 = 1;
 const ROUTE_PEER_INFO_PROXY_CIDRS_TAG: u32 = 5;
 const ROUTE_PEER_INFO_FEATURE_FLAG_TAG: u32 = 11;
+const ROUTE_PEER_INFO_NOISE_STATIC_PUBKEY_TAG: u32 = 18;
 const ROUTE_PEER_INFO_CREDENTIAL_PROOF_TAG: u32 = 19;
+const ROUTE_PEER_INFO_IPV6_PUBLIC_ADDR_PREFIX_TAG: u32 = 22;
+const ROUTE_PEER_INFO_NATIVE_PROXY_EXIT_TAG: u32 = 26;
+const ROUTE_PEER_INFO_WITHDRAWN_NATIVE_EXITS_TAG: u32 = 27;
 const FEATURE_FLAG_IS_CREDENTIAL_PEER_TAG: u32 = 8;
+const FEATURE_FLAG_IPV6_PUBLIC_ADDR_PROVIDER_TAG: u32 = 11;
 const CREDENTIAL_PROOF_CREDENTIAL_TAG: u32 = 1;
 
 pub(crate) type RawRoutePeerInfo = Bytes;
@@ -188,6 +193,7 @@ pub(crate) fn encode_sync_route_request(
 pub(crate) fn patch_credential_route_peer_info(
     raw: &RawRoutePeerInfo,
     proxy_cidrs: &[String],
+    noise_static_pubkey: &[u8],
 ) -> Result<RawRoutePeerInfo> {
     let mut proxy_cidr_fields = Vec::new();
     for cidr in proxy_cidrs {
@@ -203,9 +209,41 @@ pub(crate) fn patch_credential_route_peer_info(
         WireType::LengthDelimited,
         &proxy_cidr_fields,
     )?;
+    let mut noise_pubkey_field = Vec::new();
+    if !noise_static_pubkey.is_empty() {
+        append_length_delimited_field(
+            &mut noise_pubkey_field,
+            ROUTE_PEER_INFO_NOISE_STATIC_PUBKEY_TAG,
+            noise_static_pubkey,
+        );
+    }
+    let route_info = replace_fields(
+        &route_info,
+        ROUTE_PEER_INFO_NOISE_STATIC_PUBKEY_TAG,
+        WireType::LengthDelimited,
+        &noise_pubkey_field,
+    )?;
+    let route_info = replace_fields(
+        &route_info,
+        ROUTE_PEER_INFO_IPV6_PUBLIC_ADDR_PREFIX_TAG,
+        WireType::LengthDelimited,
+        &[],
+    )?;
+    let route_info = replace_fields(
+        &route_info,
+        ROUTE_PEER_INFO_NATIVE_PROXY_EXIT_TAG,
+        WireType::LengthDelimited,
+        &[],
+    )?;
+    let route_info = replace_fields(
+        &route_info,
+        ROUTE_PEER_INFO_WITHDRAWN_NATIVE_EXITS_TAG,
+        WireType::LengthDelimited,
+        &[],
+    )?;
 
     // Singular message fields merge when they occur more than once. Concatenating
-    // their payloads preserves that protobuf behavior before changing tag 8.
+    // their payloads preserves that protobuf behavior before patching credential flags.
     let feature_flag =
         merged_length_delimited_field(&route_info, ROUTE_PEER_INFO_FEATURE_FLAG_TAG)?;
     let mut credential_flag = Vec::new();
@@ -215,6 +253,12 @@ pub(crate) fn patch_credential_route_peer_info(
         FEATURE_FLAG_IS_CREDENTIAL_PEER_TAG,
         WireType::Varint,
         &credential_flag,
+    )?;
+    let feature_flag = replace_fields(
+        &feature_flag,
+        FEATURE_FLAG_IPV6_PUBLIC_ADDR_PROVIDER_TAG,
+        WireType::Varint,
+        &[],
     )?;
     let mut feature_flag_field = Vec::new();
     append_length_delimited_field(
@@ -259,7 +303,10 @@ mod tests {
     use super::*;
     use crate::proto::{
         common::PeerFeatureFlag,
-        peer_rpc::{RoutePeerInfos, TrustedCredentialPubkey, TrustedCredentialPubkeyProof},
+        peer_rpc::{
+            NativeProxyExitAd, NativeProxyExitWithdrawal, RoutePeerInfos, TrustedCredentialPubkey,
+            TrustedCredentialPubkeyProof,
+        },
     };
 
     fn encoded_varint_field(tag: u32, value: u64) -> Vec<u8> {
@@ -309,9 +356,12 @@ mod tests {
 
         let top_level_unknown = encoded_fields(&raw, TOP_LEVEL_UNKNOWN_TAG);
         let nested_unknown = encoded_fields(&feature_flag, FEATURE_UNKNOWN_TAG);
-        let patched =
-            patch_credential_route_peer_info(&Bytes::from(raw), &["10.1.0.0/16".to_owned()])
-                .unwrap();
+        let patched = patch_credential_route_peer_info(
+            &Bytes::from(raw),
+            &["10.1.0.0/16".to_owned()],
+            &[9u8; 32],
+        )
+        .unwrap();
 
         assert_eq!(
             encoded_fields(&patched, TOP_LEVEL_UNKNOWN_TAG),
@@ -395,5 +445,116 @@ mod tests {
             credential_hmac: hmac,
         };
         assert!(proof.verify_credential_hmac_with_bytes(&extracted, secret));
+    }
+
+    #[test]
+    fn patch_credential_route_peer_info_strips_native_exit_ad_and_withdrawals() {
+        const TOP_LEVEL_UNKNOWN_TAG: u32 = 105;
+
+        let info = RoutePeerInfo {
+            peer_id: 17,
+            proxy_cidrs: vec!["10.0.0.0/8".to_owned()],
+            native_proxy_exit: Some(NativeProxyExitAd {
+                public_endpoints: vec!["203.0.113.10:443".to_owned()],
+                reality_public_key: "pubkey".to_owned(),
+                reality_short_id: "shortid".to_owned(),
+                reality_sni: "example.com".to_owned(),
+                reality_listen_port: 443,
+                parallel_lanes: 4,
+                region: "HK".to_owned(),
+                display_name: "forged-exit".to_owned(),
+                service_id: "svc-forged".to_owned(),
+                ad_generation: 99,
+            }),
+            withdrawn_native_exits: vec![
+                NativeProxyExitWithdrawal {
+                    service_id: "svc-victim-1".to_owned(),
+                    withdrawn_generation: 50,
+                    withdrawn_unix_ms: 1_700_000_000_000,
+                },
+                NativeProxyExitWithdrawal {
+                    service_id: "svc-victim-2".to_owned(),
+                    withdrawn_generation: 51,
+                    withdrawn_unix_ms: 1_700_000_000_001,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut raw = info.encode_to_vec();
+        raw.extend(encoded_varint_field(TOP_LEVEL_UNKNOWN_TAG, 777));
+        let raw = Bytes::from(raw);
+
+        assert!(!encoded_fields(&raw, ROUTE_PEER_INFO_NATIVE_PROXY_EXIT_TAG).is_empty());
+        assert_eq!(
+            encoded_fields(&raw, ROUTE_PEER_INFO_WITHDRAWN_NATIVE_EXITS_TAG).len(),
+            2
+        );
+
+        let patched =
+            patch_credential_route_peer_info(&raw, &["10.10.0.0/16".to_owned()], &[7u8; 32])
+                .unwrap();
+
+        assert!(encoded_fields(&patched, ROUTE_PEER_INFO_NATIVE_PROXY_EXIT_TAG).is_empty());
+        assert!(encoded_fields(&patched, ROUTE_PEER_INFO_WITHDRAWN_NATIVE_EXITS_TAG).is_empty());
+        assert_eq!(
+            encoded_fields(&patched, TOP_LEVEL_UNKNOWN_TAG),
+            encoded_fields(&raw, TOP_LEVEL_UNKNOWN_TAG)
+        );
+
+        let decoded = RoutePeerInfo::decode(patched).unwrap();
+        assert_eq!(decoded.peer_id, 17);
+        assert_eq!(decoded.proxy_cidrs, ["10.10.0.0/16"]);
+        assert_eq!(decoded.noise_static_pubkey, vec![7u8; 32]);
+        assert!(decoded.feature_flag.unwrap().is_credential_peer);
+        assert!(decoded.native_proxy_exit.is_none());
+        assert!(decoded.withdrawn_native_exits.is_empty());
+    }
+
+    #[test]
+    fn patch_credential_route_peer_info_overwrites_forged_pubkey_and_strips_ipv6_provider() {
+        const TOP_LEVEL_UNKNOWN_TAG: u32 = 109;
+        let forged_pubkey = vec![0xAA; 32];
+        let authenticated_pubkey = vec![0x55; 32];
+        let prefix: cidr::Ipv6Inet = "2001:db8:1::/64".parse().unwrap();
+
+        let info = RoutePeerInfo {
+            peer_id: 23,
+            noise_static_pubkey: forged_pubkey,
+            ipv6_public_addr_prefix: Some(prefix.into()),
+            feature_flag: Some(PeerFeatureFlag {
+                avoid_relay_data: true,
+                ipv6_public_addr_provider: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut raw = info.encode_to_vec();
+        // 追加重复的 tag 18，验证重复伪造字段也会一并被替换为已认证公钥。
+        raw.extend(encoded_length_delimited_field(
+            ROUTE_PEER_INFO_NOISE_STATIC_PUBKEY_TAG,
+            &[0xBB; 32],
+        ));
+        raw.extend(encoded_varint_field(TOP_LEVEL_UNKNOWN_TAG, 1234));
+        let raw = Bytes::from(raw);
+
+        let patched = patch_credential_route_peer_info(&raw, &[], &authenticated_pubkey).unwrap();
+
+        assert_eq!(
+            encoded_fields(&patched, ROUTE_PEER_INFO_NOISE_STATIC_PUBKEY_TAG).len(),
+            1
+        );
+        assert!(encoded_fields(&patched, ROUTE_PEER_INFO_IPV6_PUBLIC_ADDR_PREFIX_TAG).is_empty());
+        assert_eq!(
+            encoded_fields(&patched, TOP_LEVEL_UNKNOWN_TAG),
+            encoded_fields(&raw, TOP_LEVEL_UNKNOWN_TAG)
+        );
+
+        let decoded = RoutePeerInfo::decode(patched).unwrap();
+        assert_eq!(decoded.noise_static_pubkey, authenticated_pubkey);
+        assert!(decoded.ipv6_public_addr_prefix.is_none());
+        let flags = decoded.feature_flag.unwrap();
+        assert!(flags.is_credential_peer);
+        assert!(flags.avoid_relay_data);
+        assert!(!flags.ipv6_public_addr_provider);
     }
 }

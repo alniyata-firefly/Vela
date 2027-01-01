@@ -55,14 +55,16 @@ pub use process_rpc::{
     ProcessManagementRpc, UnsupportedConfigFileStorage,
 };
 pub use proxy_policy_rpc::{
-    ProxyPolicyHandler, ProxyPolicyManagementRpc, get_proxy_policy_handler,
-    register_proxy_policy_handler, unregister_proxy_policy_handler,
+    DeviceProxyManagerHook, LOCAL_PROXY_INSTANCE_ID, ProxyPolicyHandler, ProxyPolicyManagementRpc,
+    get_device_proxy_manager, get_proxy_policy_handler, is_local_proxy_instance_id,
+    register_device_proxy_manager, register_proxy_policy_handler, unregister_proxy_policy_handler,
 };
 #[cfg(target_os = "wasi")]
 pub(crate) use web_client::WebClientBackend;
 pub use web_client::{
-    ConfigServerEndpoint, ConfigServerEndpoints, WebClient, WebClientConfig,
-    WebClientConnectionState,
+    ConfigServerEndpoint, ConfigServerEndpoints, ExitEnforcementProvider, WebClient,
+    WebClientConfig, WebClientConnectionState, notify_exit_enforcement_changed,
+    set_exit_enforcement_provider,
 };
 
 #[cfg(feature = "management")]

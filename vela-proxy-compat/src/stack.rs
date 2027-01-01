@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use dashmap::DashSet;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, State as TcpState};
@@ -18,8 +19,13 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
-use vela_routing::{DnsRouter, OutboundEndpointSpec, OutboundKind, PolicyRouter};
+use vela_routing::sniffer::{sniff_http_host, sniff_tls_client_hello};
+use vela_routing::{
+    ConnectionMeta, DnsRouter, FastPolicyDecision, FlowKey, OutboundEndpointSpec, OutboundKind,
+    PolicyRouter,
+};
 
+use crate::mixed_inbound::MeshStreamDialer;
 use crate::outbound::{ExternalOutboundDialer, TargetAddr};
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -64,9 +70,13 @@ impl Default for CompatStackConfig {
     }
 }
 
+#[derive(Clone)]
 pub enum CompatOutboundTarget {
     Direct,
     External(Arc<OutboundEndpointSpec>),
+    Native(Arc<OutboundEndpointSpec>),
+    Mesh,
+    LocalDns,
 }
 
 struct InboundPacketJob {
@@ -74,9 +84,17 @@ struct InboundPacketJob {
     target: CompatOutboundTarget,
 }
 
+/// Maximum time to wait for client-first TLS ClientHello / HTTP Host payload when sniffing a
+/// domain-less TCP flow (`reverse_mapping` miss / cached OS DNS) before falling back to the
+/// SYN-time routing decision (keeps server-speaks-first protocols like SSH/SMTP working cleanly).
+const SNIFF_INITIAL_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(100);
+/// Upper bound for buffering a fragmented TLS ClientHello record during initial SNI sniff.
+const SNIFF_MAX_BUFFER_BYTES: usize = 8 * 1024;
+
 pub struct CompatNetStack {
     tx_in: mpsc::Sender<InboundPacketJob>,
     mtu: Arc<AtomicUsize>,
+    active_tuples: Arc<DashSet<TcpTuple>>,
 }
 
 impl CompatNetStack {
@@ -97,18 +115,38 @@ impl CompatNetStack {
         router: Option<Arc<PolicyRouter>>,
         tx_return_to_tun: mpsc::Sender<BytesMut>,
     ) -> Self {
+        Self::spawn_with_dialer(cfg, dns, router, None, tx_return_to_tun)
+    }
+
+    /// Spawn the on-demand `smoltcp` worker loop with optional `PolicyRouter` and in-process
+    /// `MeshStreamDialer` (`dial_native` for Native v2 Inline-L4 and `dial_mesh` for Mesh targets).
+    pub fn spawn_with_dialer(
+        cfg: CompatStackConfig,
+        dns: Arc<DnsRouter>,
+        router: Option<Arc<PolicyRouter>>,
+        mesh_dialer: Option<Arc<dyn MeshStreamDialer>>,
+        tx_return_to_tun: mpsc::Sender<BytesMut>,
+    ) -> Self {
         let (tx_in, rx_in) = mpsc::channel(4096);
         let mtu = Arc::new(AtomicUsize::new(cfg.mtu.clamp(1280, 9000)));
+        let active_tuples = Arc::new(DashSet::new());
         let loop_mtu = Arc::clone(&mtu);
+        let loop_active = Arc::clone(&active_tuples);
         tokio::spawn(run_stack_loop(
             cfg,
             loop_mtu,
+            loop_active,
             dns,
             router,
+            mesh_dialer,
             rx_in,
             tx_return_to_tun,
         ));
-        Self { tx_in, mtu }
+        Self {
+            tx_in,
+            mtu,
+            active_tuples,
+        }
     }
 
     /// Dynamically update the stack MTU to match the active TUN interface MTU.
@@ -116,14 +154,37 @@ impl CompatNetStack {
         self.mtu.store(mtu.clamp(1280, 9000), Ordering::Relaxed);
     }
 
+    /// Return `true` when this `CompatNetStack` already owns an active TCP relay for the 4-tuple.
+    #[inline]
+    pub fn has_tcp_relay(&self, src: IpAddr, dst: IpAddr, src_port: u16, dst_port: u16) -> bool {
+        self.active_tuples.contains(&TcpTuple {
+            src,
+            dst,
+            src_port,
+            dst_port,
+        })
+    }
+
     pub fn try_feed_packet(&self, packet: Vec<u8>, target: CompatOutboundTarget) -> bool {
         self.try_feed_bytes(Bytes::from(packet), target)
     }
 
     pub fn try_feed_bytes(&self, packet: Bytes, target: CompatOutboundTarget) -> bool {
-        self.tx_in
+        let inserted_syn = parse_tcp_syn(&packet)
+            .and_then(|(t, is_syn)| is_syn.then_some(t))
+            .filter(|t| self.active_tuples.insert(*t));
+        if self
+            .tx_in
             .try_send(InboundPacketJob { packet, target })
             .is_ok()
+        {
+            true
+        } else {
+            if let Some(t) = inserted_syn {
+                self.active_tuples.remove(&t);
+            }
+            false
+        }
     }
 }
 
@@ -321,19 +382,23 @@ impl ReadyRelayQueue {
 
 struct ActiveTcpRelay {
     handle: SocketHandle,
-    to_remote: mpsc::Sender<Bytes>,
+    to_remote: Option<mpsc::Sender<Bytes>>,
     from_remote: mpsc::Receiver<Bytes>,
     pending_write: Bytes,
     downlink_bytes: u64,
     remote_closed_at: Option<Instant>,
     ready_queued: Arc<AtomicBool>,
+    abort_on_disconnect: Arc<AtomicBool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stack_loop(
     cfg: CompatStackConfig,
     mtu: Arc<AtomicUsize>,
+    active_tuples: Arc<DashSet<TcpTuple>>,
     dns: Arc<DnsRouter>,
     router: Option<Arc<PolicyRouter>>,
+    mesh_dialer: Option<Arc<dyn MeshStreamDialer>>,
     mut rx_in: mpsc::Receiver<InboundPacketJob>,
     tx_return: mpsc::Sender<BytesMut>,
 ) {
@@ -381,33 +446,53 @@ async fn run_stack_loop(
                     let (to_remote_tx, to_remote_rx) = mpsc::channel::<Bytes>(128);
                     let (from_remote_tx, from_remote_rx) = mpsc::channel::<Bytes>(128);
                     let ready_queued = Arc::new(AtomicBool::new(false));
-                    let target_addr = match dns.lookup_domain_by_ip(tuple.dst) {
-                        Some(domain) => TargetAddr::Domain(domain, tuple.dst_port),
-                        None => TargetAddr::Ip(tuple.dst, tuple.dst_port),
-                    };
+                    let abort_on_disconnect = Arc::new(AtomicBool::new(false));
+                    let (target_addr, real_dst_ip) =
+                        if matches!(job.target, CompatOutboundTarget::LocalDns) {
+                            (TargetAddr::Ip(tuple.dst, tuple.dst_port), None)
+                        } else {
+                            let is_fakeip = dns
+                                .fakeip_pool()
+                                .is_some_and(|pool| pool.contains(tuple.dst));
+                            let addr = match dns.lookup_domain_by_ip(tuple.dst) {
+                                Some(domain) => TargetAddr::Domain(domain, tuple.dst_port),
+                                None => TargetAddr::Ip(tuple.dst, tuple.dst_port),
+                            };
+                            (addr, (!is_fakeip).then_some(tuple.dst))
+                        };
                     spawn_outbound_relay(
                         tuple,
                         job.target,
                         target_addr,
+                        real_dst_ip,
+                        Arc::clone(&dns),
                         router.clone(),
+                        mesh_dialer.clone(),
                         to_remote_rx,
                         from_remote_tx,
                         Arc::clone(&ready_queue),
                         Arc::clone(&ready_queued),
+                        Arc::clone(&abort_on_disconnect),
                     );
+                    active_tuples.insert(tuple);
                     relays.insert(
                         tuple,
                         ActiveTcpRelay {
                             handle,
-                            to_remote: to_remote_tx,
+                            to_remote: Some(to_remote_tx),
                             from_remote: from_remote_rx,
                             pending_write: Bytes::new(),
                             downlink_bytes: 0,
                             remote_closed_at: None,
                             ready_queued,
+                            abort_on_disconnect,
                         },
                     );
+                } else {
+                    active_tuples.remove(&tuple);
                 }
+            } else if is_syn && !relays.contains_key(&tuple) {
+                active_tuples.remove(&tuple);
             }
             dirty_set.insert(tuple);
         }
@@ -550,24 +635,45 @@ async fn run_stack_loop(
             relay.ready_queued.store(false, Ordering::Release);
             let sock = sockets.get_mut::<tcp::Socket>(relay.handle);
             // Uplink: apply natural TCP window backpressure instead of aborting on channel full.
-            if sock.can_recv() {
-                match relay.to_remote.try_reserve() {
-                    Ok(permit) => {
-                        uplink_scratch.clear();
-                        let _ = sock.recv(|chunk| {
-                            uplink_scratch.extend_from_slice(chunk);
-                            (chunk.len(), ())
-                        });
-                        if !uplink_scratch.is_empty() {
-                            permit.send(uplink_scratch.split().freeze());
-                            need_egress_poll = true;
+            if relay.to_remote.is_some() {
+                let mut remote_closed = false;
+                if sock.can_recv() {
+                    if let Some(to_remote) = relay.to_remote.as_ref() {
+                        match to_remote.try_reserve() {
+                            Ok(permit) => {
+                                uplink_scratch.clear();
+                                let _ = sock.recv(|chunk| {
+                                    uplink_scratch.extend_from_slice(chunk);
+                                    (chunk.len(), ())
+                                });
+                                if !uplink_scratch.is_empty() {
+                                    permit.send(uplink_scratch.split().freeze());
+                                    need_egress_poll = true;
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(())) => {
+                                remote_closed = true;
+                                sock.close();
+                                need_egress_poll = true;
+                            }
+                            Err(mpsc::error::TrySendError::Full(())) => {}
                         }
                     }
-                    Err(mpsc::error::TrySendError::Closed(())) => {
-                        sock.close();
-                        need_egress_poll = true;
-                    }
-                    Err(mpsc::error::TrySendError::Full(())) => {}
+                }
+                // Propagate client half-close (FIN received) upstream once all buffered RX
+                // bytes have been forwarded so remote servers waiting on EOF can respond.
+                if remote_closed
+                    || (matches!(
+                        sock.state(),
+                        TcpState::CloseWait
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                            | TcpState::TimeWait
+                            | TcpState::Closed
+                    ) && !sock.can_recv()
+                        && sock.recv_queue() == 0)
+                {
+                    relay.to_remote = None;
                 }
             }
             let quantum_limit = if multi_flow {
@@ -613,7 +719,13 @@ async fn run_stack_loop(
                             if relay.remote_closed_at.is_none() {
                                 relay.remote_closed_at = Some(Instant::now());
                             }
-                            sock.close();
+                            if relay.downlink_bytes == 0
+                                && relay.abort_on_disconnect.load(Ordering::Acquire)
+                            {
+                                sock.abort();
+                            } else {
+                                sock.close();
+                            }
                             need_egress_poll = true;
                             break;
                         }
@@ -648,6 +760,7 @@ async fn run_stack_loop(
         }
         for tuple in dead.drain(..) {
             dirty_set.remove(&tuple);
+            active_tuples.remove(&tuple);
             if let Some(relay) = relays.remove(&tuple) {
                 sockets.remove(relay.handle);
             }
@@ -660,17 +773,45 @@ async fn run_stack_loop(
             tx_was_backpressured = true;
         }
     }
+    active_tuples.clear();
 }
 
+fn sniff_tcp_payload(buf: &[u8]) -> Option<(String, &'static str)> {
+    if let Some(sni) = sniff_tls_client_hello(buf) {
+        return Some((sni, "tls"));
+    }
+    if let Some(host) = sniff_http_host(buf) {
+        return Some((host, "http"));
+    }
+    None
+}
+
+fn needs_more_tls_record_bytes(buf: &[u8]) -> bool {
+    if buf.len() >= SNIFF_MAX_BUFFER_BYTES || buf.len() < 5 {
+        return false;
+    }
+    if buf[0] != 0x16 || buf[1] != 0x03 {
+        return false;
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let total_needed = 5usize.saturating_add(rec_len);
+    total_needed <= SNIFF_MAX_BUFFER_BYTES && buf.len() < total_needed
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_outbound_relay(
     tuple: TcpTuple,
-    outbound: CompatOutboundTarget,
-    target: TargetAddr,
+    mut outbound: CompatOutboundTarget,
+    mut target: TargetAddr,
+    real_dst_ip: Option<IpAddr>,
+    dns: Arc<DnsRouter>,
     router: Option<Arc<PolicyRouter>>,
+    mesh_dialer: Option<Arc<dyn MeshStreamDialer>>,
     mut to_remote: mpsc::Receiver<Bytes>,
     from_remote: mpsc::Sender<Bytes>,
     ready_queue: Arc<ReadyRelayQueue>,
     ready_queued: Arc<AtomicBool>,
+    abort_on_disconnect: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let signal_ready = || {
@@ -678,6 +819,108 @@ fn spawn_outbound_relay(
                 ready_queue.push(tuple);
             }
         };
+
+        if matches!(outbound, CompatOutboundTarget::LocalDns) {
+            run_local_dns_tcp_relay(dns, to_remote, from_remote, &signal_ready).await;
+            signal_ready();
+            return;
+        }
+
+        // Deferred first-payload SNI / HTTP-Host sniff when the SYN arrived without a known
+        // domain (e.g., Android `netd` DNS cache hit before `DnsRouter` saw the query).
+        // Prevents locking a domain-matched DIRECT or REJECT flow onto the SYN fallback proxy.
+        let mut initial_payload = BytesMut::new();
+        let mut client_eof = false;
+        let should_sniff = matches!(target, TargetAddr::Ip(_, _))
+            && !matches!(outbound, CompatOutboundTarget::Mesh)
+            && router.as_ref().is_some_and(|r| r.sniffer_enabled());
+        if should_sniff {
+            let deadline = tokio::time::Instant::now() + SNIFF_INITIAL_PAYLOAD_TIMEOUT;
+            let mut sniffed: Option<(String, &'static str)> = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, to_remote.recv()).await {
+                    Ok(Some(chunk)) => {
+                        initial_payload.extend_from_slice(&chunk);
+                        if let Some(hit) = sniff_tcp_payload(&initial_payload) {
+                            sniffed = Some(hit);
+                            break;
+                        }
+                        if !needs_more_tls_record_bytes(&initial_payload) {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        client_eof = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if client_eof && initial_payload.is_empty() {
+                drop(from_remote);
+                signal_ready();
+                return;
+            }
+
+            if let (Some((domain, proto_name)), Some(r)) = (sniffed, router.as_ref()) {
+                let flow = FlowKey {
+                    proto: 6,
+                    src_ip: tuple.src,
+                    dst_ip: tuple.dst,
+                    src_port: tuple.src_port,
+                    dst_port: tuple.dst_port,
+                };
+                let meta = ConnectionMeta {
+                    proto: 6,
+                    src_ip: Some(tuple.src),
+                    dst_ip: Some(tuple.dst),
+                    src_port: tuple.src_port,
+                    dst_port: tuple.dst_port,
+                    domain: Some(domain.clone()),
+                    inbound: Some("tun".to_owned()),
+                    sniff_protocol: Some(proto_name.to_owned()),
+                    ..Default::default()
+                };
+                match r.route_fast(&meta, Some(flow)) {
+                    FastPolicyDecision::Direct => {
+                        outbound = CompatOutboundTarget::Direct;
+                    }
+                    FastPolicyDecision::Mesh => {
+                        outbound = CompatOutboundTarget::Mesh;
+                    }
+                    FastPolicyDecision::Reject => {
+                        abort_on_disconnect.store(true, Ordering::Release);
+                        drop(from_remote);
+                        signal_ready();
+                        return;
+                    }
+                    FastPolicyDecision::Endpoint(ep) => match ep.kind {
+                        OutboundKind::Direct => outbound = CompatOutboundTarget::Direct,
+                        OutboundKind::Mesh => outbound = CompatOutboundTarget::Mesh,
+                        OutboundKind::Reject => {
+                            abort_on_disconnect.store(true, Ordering::Release);
+                            drop(from_remote);
+                            signal_ready();
+                            return;
+                        }
+                        OutboundKind::External if ep.external.is_some() => {
+                            outbound = CompatOutboundTarget::External(ep);
+                        }
+                        OutboundKind::VelaNative if mesh_dialer.is_some() => {
+                            outbound = CompatOutboundTarget::Native(ep);
+                        }
+                        _ => {}
+                    },
+                }
+                target = TargetAddr::Domain(domain, tuple.dst_port);
+            }
+        }
+
         let conn_guard = router.as_ref().map(|r| {
             let (outbound_id, outbound_kind, rule) = match &outbound {
                 CompatOutboundTarget::Direct => (
@@ -690,6 +933,15 @@ fn spawn_outbound_relay(
                     OutboundKind::External,
                     format!("TUN:{}", ep.name),
                 ),
+                CompatOutboundTarget::Native(ep) => (
+                    ep.id.clone(),
+                    OutboundKind::VelaNative,
+                    format!("TUN:{}", ep.name),
+                ),
+                CompatOutboundTarget::Mesh => {
+                    ("MESH".to_owned(), OutboundKind::Mesh, "TUN:MESH".to_owned())
+                }
+                CompatOutboundTarget::LocalDns => unreachable!(),
             };
             let dst_host = match &target {
                 TargetAddr::Domain(d, _) => d.clone(),
@@ -708,60 +960,188 @@ fn spawn_outbound_relay(
         });
 
         let stream = match &outbound {
-            CompatOutboundTarget::Direct => ExternalOutboundDialer::dial_direct(&target).await,
+            // In RealIP mode, the client already resolved and sent packets to a concrete real IP.
+            // Dial that IP directly first (zero redundant DNS RTT / CDN drift on reachable links).
+            // If that fails (e.g., browser connected to AAAA over global TUN IPv6 while the
+            // physical Wi-Fi is IPv4-only -> ENETUNREACH) and we know the domain via DnsRouter
+            // or deferred SNI/Host sniff, fall back seamlessly to IPv4 / dual-stack domain dial
+            // so the browser's already-established smoltcp TCP connection never dies with -100.
+            CompatOutboundTarget::Direct => match real_dst_ip {
+                Some(ip) => {
+                    match ExternalOutboundDialer::dial_direct(&TargetAddr::Ip(ip, tuple.dst_port))
+                        .await
+                    {
+                        Ok(s) => Ok(s),
+                        Err(first_err) => {
+                            if let TargetAddr::Domain(ref host, port) = target {
+                                if ip.is_ipv6() {
+                                    // Prefer already-cached domestic IPv4 from `DnsRouter` (zero extra
+                                    // DNS RTT and never routes domestic domains to remote-dns DoH),
+                                    // then fall back to OS local `lookup_host` via `dial_direct`.
+                                    let v4_addrs: Vec<std::net::SocketAddr> = dns
+                                        .lookup_cached_ips(host, false)
+                                        .into_iter()
+                                        .filter(|addr| addr.is_ipv4())
+                                        .map(|addr| std::net::SocketAddr::new(addr, port))
+                                        .collect();
+                                    if !v4_addrs.is_empty() {
+                                        if let Ok(s) =
+                                            ExternalOutboundDialer::dial_direct_resolved(&v4_addrs)
+                                                .await
+                                        {
+                                            Ok(s)
+                                        } else {
+                                            ExternalOutboundDialer::dial_direct(&target).await
+                                        }
+                                    } else {
+                                        ExternalOutboundDialer::dial_direct(&target).await
+                                    }
+                                } else {
+                                    ExternalOutboundDialer::dial_direct(&target).await
+                                }
+                            } else {
+                                Err(first_err)
+                            }
+                        }
+                    }
+                }
+                None => ExternalOutboundDialer::dial_direct(&target).await,
+            },
             CompatOutboundTarget::External(ep) => match &ep.external {
                 Some(cfg) => ExternalOutboundDialer::dial_tcp(cfg, &target).await,
                 None => Err(anyhow::anyhow!("external outbound missing config")),
             },
+            CompatOutboundTarget::Native(ep) => match &mesh_dialer {
+                Some(dialer) => dialer.dial_native(&ep.id, &target).await,
+                None => Err(anyhow::anyhow!("native L4 stream dialer not configured")),
+            },
+            CompatOutboundTarget::Mesh => match &mesh_dialer {
+                Some(dialer) => dialer.dial_mesh(&target, real_dst_ip).await,
+                None => Err(anyhow::anyhow!("mesh stream dialer not configured")),
+            },
+            CompatOutboundTarget::LocalDns => unreachable!(),
         };
-        let Ok(mut stream) = stream else {
+        let Ok(stream) = stream else {
+            abort_on_disconnect.store(true, Ordering::Release);
             drop(from_remote);
             signal_ready();
             return;
         };
-        let mut rbuf = BytesMut::with_capacity(64 * 1024);
-        loop {
-            if rbuf.capacity() < 32 * 1024 {
-                rbuf.reserve(64 * 1024);
-            }
-            tokio::select! {
-                maybe_tx = to_remote.recv() => {
-                    match maybe_tx {
-                        Some(data) => {
-                            let len = data.len() as u64;
-                            if stream.write_all(&data).await.is_err() {
-                                break;
-                            }
-                            if let Some(g) = &conn_guard {
-                                g.add_tx(len);
-                            }
-                        }
-                        None => {
-                            let _ = stream.shutdown().await;
-                            break;
-                        }
-                    }
+        // Decouple uplink and downlink into concurrent futures so client half-close
+        // (`shutdown()`) does not abort downlink reads and bidirectional bulk cannot deadlock.
+        let (mut remote_rx, mut remote_tx) = tokio::io::split(stream);
+        let conn_guard_ref = conn_guard.as_ref();
+
+        let uplink = async {
+            if !initial_payload.is_empty() {
+                let len = initial_payload.len() as u64;
+                if remote_tx.write_all(&initial_payload).await.is_err() {
+                    let _ = remote_tx.shutdown().await;
+                    return;
                 }
-                rx = stream.read_buf(&mut rbuf) => {
-                    match rx {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if let Some(g) = &conn_guard {
-                                g.add_rx(n as u64);
-                            }
-                            let chunk = rbuf.split().freeze();
-                            if from_remote.send(chunk).await.is_err() {
-                                break;
-                            }
-                            signal_ready();
-                        }
+                if let Some(g) = conn_guard_ref {
+                    g.add_tx(len);
+                }
+            }
+            if !client_eof {
+                while let Some(data) = to_remote.recv().await {
+                    let len = data.len() as u64;
+                    if remote_tx.write_all(&data).await.is_err() {
+                        break;
+                    }
+                    if let Some(g) = conn_guard_ref {
+                        g.add_tx(len);
                     }
                 }
             }
-        }
-        drop(from_remote);
-        signal_ready();
+            let _ = remote_tx.shutdown().await;
+        };
+
+        let downlink = async {
+            let mut rbuf = BytesMut::with_capacity(64 * 1024);
+            loop {
+                if rbuf.capacity() < 32 * 1024 {
+                    rbuf.reserve(64 * 1024);
+                }
+                tokio::select! {
+                    _ = from_remote.closed() => break,
+                    rx = remote_rx.read_buf(&mut rbuf) => {
+                        match rx {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if let Some(g) = conn_guard_ref {
+                                    g.add_rx(n as u64);
+                                }
+                                let chunk = rbuf.split().freeze();
+                                if from_remote.send(chunk).await.is_err() {
+                                    break;
+                                }
+                                signal_ready();
+                            }
+                        }
+                    }
+                }
+            }
+            drop(from_remote);
+            signal_ready();
+        };
+
+        tokio::join!(uplink, downlink);
     });
+}
+
+async fn run_local_dns_tcp_relay(
+    dns: Arc<DnsRouter>,
+    mut to_remote: mpsc::Receiver<Bytes>,
+    from_remote: mpsc::Sender<Bytes>,
+    signal_ready: &impl Fn(),
+) {
+    // RFC 1035 section 4.2.2 / RFC 7766 DNS-over-TCP framing:
+    // [2-byte big-endian message length][raw DNS wire message] loop.
+    const MAX_DNS_TCP_MSG_LEN: usize = u16::MAX as usize;
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+    let mut buf = BytesMut::with_capacity(1024);
+
+    loop {
+        while buf.len() >= 2 {
+            let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            if msg_len == 0 {
+                return;
+            }
+            if buf.len() < 2 + msg_len {
+                break;
+            }
+            let _ = buf.split_to(2);
+            let query = buf.split_to(msg_len);
+            let resp = match dns.handle_wire_query(&query).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::debug!(?err, "compat stack TCP/53 local DNS query failed");
+                    return;
+                }
+            };
+            let Ok(resp_len) = u16::try_from(resp.len()) else {
+                return;
+            };
+            let mut framed = BytesMut::with_capacity(2 + resp.len());
+            framed.extend_from_slice(&resp_len.to_be_bytes());
+            framed.extend_from_slice(&resp);
+            if from_remote.send(framed.freeze()).await.is_err() {
+                return;
+            }
+            signal_ready();
+        }
+
+        match tokio::time::timeout(IDLE_TIMEOUT, to_remote.recv()).await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_DNS_TCP_MSG_LEN + 2 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
 }
 
 fn to_smol_ip(ip: IpAddr) -> IpAddress {
@@ -1191,5 +1571,758 @@ mod tests {
             mesh_max <= 1300 && mesh_max >= 1200,
             "expected MTU 1300 packets after dynamic shrink, got max_pkt_len={mesh_max}"
         );
+    }
+
+    #[tokio::test]
+    async fn compat_stack_local_dns_handles_rfc1035_tcp_53_framing() {
+        use std::collections::{BTreeMap, HashMap};
+        use vela_routing::dns::{build_query_wire, extract_response_ips};
+        use vela_routing::{DnsConfigSpec, DnsMode, DnsRuleSpec, DnsServerSpec};
+
+        let dns = Arc::new(DnsRouter::new());
+        let mut records = BTreeMap::new();
+        records.insert(
+            "tcp-one.example".to_owned(),
+            vec!["203.0.113.11".parse::<IpAddr>().unwrap()],
+        );
+        records.insert(
+            "tcp-two.example".to_owned(),
+            vec!["2001:db8::22".parse::<IpAddr>().unwrap()],
+        );
+        let cfg = DnsConfigSpec {
+            mode: DnsMode::RealIp,
+            servers: vec![DnsServerSpec::Predefined {
+                tag: "local-static".to_owned(),
+                records,
+            }],
+            rules: Vec::<DnsRuleSpec>::new(),
+            final_server: "local-static".to_owned(),
+            default_domain_resolver: "local-static".to_owned(),
+            ..DnsConfigSpec::default()
+        };
+        dns.apply_config(cfg, &HashMap::new(), &[]);
+
+        let (tx_ret, mut rx_ret) = mpsc::channel::<BytesMut>(64);
+        let stack = CompatNetStack::spawn(CompatStackConfig::default(), dns, tx_ret);
+
+        let client_ip = Ipv4Addr::new(172, 19, 0, 1);
+        let dns_ip = Ipv4Addr::new(172, 19, 0, 2);
+        let client_port = 55301u16;
+
+        let syn = build_ipv4_tcp_packet(client_ip, dns_ip, client_port, 53, 3000, 0, 0x02, &[]);
+        assert!(stack.try_feed_packet(syn, CompatOutboundTarget::LocalDns));
+
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), rx_ret.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(syn_ack[33] & 0x12, 0x12, "expected SYN-ACK for TCP/53");
+        let mut srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]])
+            .wrapping_add(1);
+
+        let mut q1 = build_query_wire("tcp-one.example", false).unwrap();
+        q1[0] = 0xAB;
+        q1[1] = 0xCD;
+        let mut q2 = build_query_wire("tcp-two.example", true).unwrap();
+        q2[0] = 0x12;
+        q2[1] = 0x34;
+
+        let mut stream_bytes = Vec::new();
+        stream_bytes.extend_from_slice(&(q1.len() as u16).to_be_bytes());
+        stream_bytes.extend_from_slice(&q1);
+        stream_bytes.extend_from_slice(&(q2.len() as u16).to_be_bytes());
+        stream_bytes.extend_from_slice(&q2);
+
+        // Split across two TCP segments (cutting right through the first query) to verify
+        // RFC 1035 framing reassembly + pipelined multi-query loop.
+        let split_at = 5usize;
+        let seg1 = build_ipv4_tcp_packet(
+            client_ip,
+            dns_ip,
+            client_port,
+            53,
+            3001,
+            srv_seq,
+            0x18,
+            &stream_bytes[..split_at],
+        );
+        assert!(stack.try_feed_packet(seg1, CompatOutboundTarget::LocalDns));
+
+        let seg2 = build_ipv4_tcp_packet(
+            client_ip,
+            dns_ip,
+            client_port,
+            53,
+            3001 + split_at as u32,
+            srv_seq,
+            0x18,
+            &stream_bytes[split_at..],
+        );
+        assert!(stack.try_feed_packet(seg2, CompatOutboundTarget::LocalDns));
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), rx_ret.recv()).await
+            {
+                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+                let data = &pkt[ihl + doff..];
+                if !data.is_empty() {
+                    received.extend_from_slice(data);
+                    srv_seq = srv_seq.wrapping_add(data.len() as u32);
+                    let ack = build_ipv4_tcp_packet(
+                        client_ip,
+                        dns_ip,
+                        client_port,
+                        53,
+                        3001 + stream_bytes.len() as u32,
+                        srv_seq,
+                        0x10,
+                        &[],
+                    );
+                    let _ = stack.try_feed_packet(ack, CompatOutboundTarget::LocalDns);
+                    // Check if both framed responses are complete.
+                    if received.len() >= 2 {
+                        let len1 = u16::from_be_bytes([received[0], received[1]]) as usize;
+                        if received.len() >= 2 + len1 + 2 {
+                            let len2 =
+                                u16::from_be_bytes([received[2 + len1], received[2 + len1 + 1]])
+                                    as usize;
+                            if received.len() >= 2 + len1 + 2 + len2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(received.len() >= 4, "missing TCP/53 DNS responses");
+        let len1 = u16::from_be_bytes([received[0], received[1]]) as usize;
+        let resp1 = &received[2..2 + len1];
+        assert_eq!(&resp1[0..2], &[0xAB, 0xCD]);
+        assert_eq!(
+            extract_response_ips(resp1),
+            vec!["203.0.113.11".parse::<IpAddr>().unwrap()]
+        );
+
+        let off2 = 2 + len1;
+        let len2 = u16::from_be_bytes([received[off2], received[off2 + 1]]) as usize;
+        let resp2 = &received[off2 + 2..off2 + 2 + len2];
+        assert_eq!(&resp2[0..2], &[0x12, 0x34]);
+        assert_eq!(
+            extract_response_ips(resp2),
+            vec!["2001:db8::22".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn compat_stack_mesh_target_invokes_mesh_stream_dialer() {
+        use crate::transport::BoxedTransport;
+        use std::net::SocketAddr;
+        use tokio::net::TcpStream;
+
+        struct RecordingMeshDialer {
+            echo_addr: SocketAddr,
+            recorded: Arc<parking_lot::Mutex<Vec<(String, Option<IpAddr>)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MeshStreamDialer for RecordingMeshDialer {
+            async fn dial_mesh(
+                &self,
+                target: &TargetAddr,
+                resolved_ip: Option<IpAddr>,
+            ) -> anyhow::Result<BoxedTransport> {
+                self.recorded.lock().push((
+                    format!("{}:{}", target.host_string(), target.port()),
+                    resolved_ip,
+                ));
+                let s = TcpStream::connect(self.echo_addr).await?;
+                Ok(Box::new(s))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let dns = Arc::new(DnsRouter::new());
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let dialer: Arc<dyn MeshStreamDialer> = Arc::new(RecordingMeshDialer {
+            echo_addr,
+            recorded: Arc::clone(&recorded),
+        });
+        let (tx_ret, mut rx_ret) = mpsc::channel::<BytesMut>(64);
+        let stack = CompatNetStack::spawn_with_dialer(
+            CompatStackConfig::default(),
+            dns,
+            None,
+            Some(dialer),
+            tx_ret,
+        );
+
+        let client_ip = Ipv4Addr::new(172, 19, 0, 1);
+        let mesh_dst_ip = Ipv4Addr::new(10, 126, 126, 9);
+        let client_port = 55302u16;
+
+        let syn = build_ipv4_tcp_packet(
+            client_ip,
+            mesh_dst_ip,
+            client_port,
+            8080,
+            4000,
+            0,
+            0x02,
+            &[],
+        );
+        assert!(stack.try_feed_packet(syn, CompatOutboundTarget::Mesh));
+
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), rx_ret.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(syn_ack[33] & 0x12, 0x12, "expected SYN-ACK for Mesh target");
+        let srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        let data_pkt = build_ipv4_tcp_packet(
+            client_ip,
+            mesh_dst_ip,
+            client_port,
+            8080,
+            4001,
+            srv_seq.wrapping_add(1),
+            0x18,
+            b"compat-mesh-ok",
+        );
+        assert!(stack.try_feed_packet(data_pkt, CompatOutboundTarget::Mesh));
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), rx_ret.recv()).await
+            {
+                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+                let data = &pkt[ihl + doff..];
+                if !data.is_empty() {
+                    received.extend_from_slice(data);
+                    if received == b"compat-mesh-ok" {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(received, b"compat-mesh-ok");
+        assert_eq!(
+            *recorded.lock(),
+            vec![(
+                "10.126.126.9:8080".to_owned(),
+                Some(IpAddr::V4(mesh_dst_ip)),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn compat_stack_propagates_client_half_close_to_remote_and_delivers_response() {
+        // Server reads until client EOF (`read_to_end`), then writes reply.
+        // Without half-close propagation (FIN -> remote shutdown) this hangs until timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                s.read_to_end(&mut req).await.unwrap();
+                let mut reply = b"ACK:".to_vec();
+                reply.extend_from_slice(&req);
+                s.write_all(&reply).await.unwrap();
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let dns = Arc::new(DnsRouter::new());
+        let (tx_ret, mut rx_ret) = mpsc::channel::<BytesMut>(64);
+        let stack = CompatNetStack::spawn(CompatStackConfig::default(), dns, tx_ret);
+
+        let client_ip = Ipv4Addr::new(10, 144, 144, 3);
+        let dst_ip = Ipv4Addr::new(127, 0, 0, 1);
+        let client_port = 55401u16;
+
+        let syn = build_ipv4_tcp_packet(client_ip, dst_ip, client_port, port, 5000, 0, 0x02, &[]);
+        assert!(stack.try_feed_packet(syn, CompatOutboundTarget::Direct));
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), rx_ret.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        // Send payload + FIN|PSH|ACK (0x19) to half-close client write direction.
+        let fin_data = build_ipv4_tcp_packet(
+            client_ip,
+            dst_ip,
+            client_port,
+            port,
+            5001,
+            srv_seq.wrapping_add(1),
+            0x19,
+            b"half-close-req",
+        );
+        assert!(stack.try_feed_packet(fin_data, CompatOutboundTarget::Direct));
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(300), rx_ret.recv()).await
+            {
+                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+                let data = &pkt[ihl + doff..];
+                if !data.is_empty() {
+                    received.extend_from_slice(data);
+                    if received == b"ACK:half-close-req" {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(received, b"ACK:half-close-req");
+    }
+
+    #[tokio::test]
+    async fn compat_stack_direct_real_ip_skips_redundant_domain_re_resolution() {
+        use vela_routing::dns::build_ip_response_from_query;
+
+        // Bind a local echo server on 127.0.0.1 and poison `DnsRouter` reverse_mapping with an
+        // unresolvable `.invalid` domain pointing to 127.0.0.1. If Direct dials by domain
+        // (`lookup_host`), dialing fails; if Direct dials `real_dst_ip` directly, echo succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        struct StaticUpstream;
+        #[async_trait::async_trait]
+        impl vela_routing::DnsUpstreamResolver for StaticUpstream {
+            async fn exchange(
+                &self,
+                _server: &vela_routing::DnsServerSpec,
+                wire_query: &[u8],
+                _domain_resolver: Option<&vela_routing::DnsServerSpec>,
+            ) -> anyhow::Result<Vec<u8>> {
+                build_ip_response_from_query(wire_query, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 60)
+            }
+        }
+
+        let dns = Arc::new(DnsRouter::new());
+        dns.set_upstream_resolver(Some(Arc::new(StaticUpstream)));
+        let ips = dns
+            .resolve_real_ips("unresolvable.direct.invalid", false)
+            .await;
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert_eq!(
+            dns.lookup_domain_by_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .as_deref(),
+            Some("unresolvable.direct.invalid")
+        );
+
+        let (tx_ret, mut rx_ret) = mpsc::channel::<BytesMut>(64);
+        let stack = CompatNetStack::spawn(CompatStackConfig::default(), dns, tx_ret);
+
+        let client_ip = Ipv4Addr::new(10, 144, 144, 9);
+        let dst_ip = Ipv4Addr::LOCALHOST;
+        let client_port = 55501u16;
+
+        let syn = build_ipv4_tcp_packet(client_ip, dst_ip, client_port, port, 6000, 0, 0x02, &[]);
+        assert!(stack.try_feed_packet(syn, CompatOutboundTarget::Direct));
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), rx_ret.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        let data_pkt = build_ipv4_tcp_packet(
+            client_ip,
+            dst_ip,
+            client_port,
+            port,
+            6001,
+            srv_seq.wrapping_add(1),
+            0x18,
+            b"real-ip-direct",
+        );
+        assert!(stack.try_feed_packet(data_pkt, CompatOutboundTarget::Direct));
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), rx_ret.recv()).await
+            {
+                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+                let data = &pkt[ihl + doff..];
+                if !data.is_empty() {
+                    received.extend_from_slice(data);
+                    if received == b"real-ip-direct" {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(received, b"real-ip-direct");
+    }
+
+    #[tokio::test]
+    async fn compat_stack_deferred_http_host_sniff_reroutes_syn_proxy_to_direct() {
+        use std::sync::atomic::AtomicUsize;
+        use vela_routing::{
+            OutboundEndpointSpec, PolicyGroupKind, PolicyGroupSpec, ProxyPolicyBundle, RoutingMode,
+            RuleSpec,
+        };
+
+        // Real direct target listening on 127.0.0.1.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nDIRECT-OK").await;
+                    let _ = n;
+                }
+            }
+        });
+
+        // Native proxy dialer that must NEVER be invoked once HTTP Host sniff matches DIRECT.
+        let native_dial_count = Arc::new(AtomicUsize::new(0));
+        struct CountingNativeDialer(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl MeshStreamDialer for CountingNativeDialer {
+            async fn dial_mesh(
+                &self,
+                _target: &TargetAddr,
+                _resolved_ip: Option<IpAddr>,
+            ) -> anyhow::Result<crate::transport::BoxedTransport> {
+                anyhow::bail!("unexpected mesh dial")
+            }
+
+            async fn dial_native(
+                &self,
+                _endpoint_id: &str,
+                _target: &TargetAddr,
+            ) -> anyhow::Result<crate::transport::BoxedTransport> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("unexpected proxy dial after SNI/Host sniff matched DIRECT")
+            }
+        }
+
+        let ep = OutboundEndpointSpec {
+            id: "hk-exit".to_owned(),
+            name: "HK-Exit".to_owned(),
+            kind: OutboundKind::VelaNative,
+            region: "HK".to_owned(),
+            tags: Vec::new(),
+            native_peer_ip: None,
+            native_member_id: None,
+            source_network_id: None,
+            source_network_name: None,
+            native_l3: None,
+            external: None,
+            weight: 1,
+            enabled: true,
+        };
+        let bundle = ProxyPolicyBundle {
+            enabled: true,
+            mode: RoutingMode::SmartRule,
+            default_group: "PROXY".to_owned(),
+            endpoints: vec![ep.clone()],
+            groups: vec![PolicyGroupSpec {
+                name: "PROXY".to_owned(),
+                kind: PolicyGroupKind::Select,
+                candidates: vec!["hk-exit".to_owned()],
+                filter: None,
+                default_target: None,
+                probe_url: vela_routing::default_probe_url(),
+                probe_interval_secs: vela_routing::default_probe_interval_secs(),
+                latency_threshold_ms: vela_routing::default_latency_threshold_ms(),
+                tolerance_ms: 0,
+                region_priority: Vec::new(),
+            }],
+            rules: vec![
+                RuleSpec {
+                    id: "cn-direct".to_owned(),
+                    name: "CN Direct".to_owned(),
+                    enabled: true,
+                    matcher: vela_routing::RuleMatch {
+                        domain_suffix: vec!["baidu.com".to_owned()],
+                        ..Default::default()
+                    },
+                    target: "DIRECT".to_owned(),
+                    ..Default::default()
+                },
+                RuleSpec {
+                    id: "fallback".to_owned(),
+                    name: "Fallback".to_owned(),
+                    enabled: true,
+                    condition: Some(vela_routing::RuleCondition::MatchAll),
+                    target: "PROXY".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            sniffer_enabled: true,
+            ..Default::default()
+        };
+        let router = Arc::new(PolicyRouter::new());
+        router.apply_bundle(bundle, &HashMap::new());
+        // Mark loopback NOT bypassed so PolicyRouter evaluates our domain rule cleanly.
+        router.update_bypass_context(vela_routing::BuiltinBypassContext {
+            bypass_lan: Some(false),
+            ..Default::default()
+        });
+
+        let dns = Arc::new(DnsRouter::new());
+        let (tx_ret, mut rx_ret) = mpsc::channel::<BytesMut>(64);
+        let stack = CompatNetStack::spawn_with_dialer(
+            CompatStackConfig::default(),
+            dns,
+            Some(router),
+            Some(Arc::new(CountingNativeDialer(Arc::clone(
+                &native_dial_count,
+            )))),
+            tx_ret,
+        );
+
+        let client_ip = Ipv4Addr::new(172, 19, 0, 1);
+        let dst_ip = Ipv4Addr::LOCALHOST;
+        let client_port = 55601u16;
+
+        // SYN arrives with NO reverse-DNS entry -> provisional SYN decision is `Native(hk-exit)`.
+        let syn = build_ipv4_tcp_packet(client_ip, dst_ip, client_port, port, 7000, 0, 0x02, &[]);
+        assert!(stack.try_feed_packet(syn, CompatOutboundTarget::Native(Arc::new(ep))));
+        assert!(stack.has_tcp_relay(IpAddr::V4(client_ip), IpAddr::V4(dst_ip), client_port, port));
+
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), rx_ret.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        // Client sends HTTP request with `Host: www.baidu.com` -> sniffer re-routes to DIRECT!
+        let http_req = b"GET / HTTP/1.1\r\nHost: www.baidu.com\r\n\r\n";
+        let data_pkt = build_ipv4_tcp_packet(
+            client_ip,
+            dst_ip,
+            client_port,
+            port,
+            7001,
+            srv_seq.wrapping_add(1),
+            0x18,
+            http_req,
+        );
+        assert!(stack.try_feed_packet(data_pkt, CompatOutboundTarget::Direct));
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), rx_ret.recv()).await
+            {
+                let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+                let data = &pkt[ihl + doff..];
+                if !data.is_empty() {
+                    received.extend_from_slice(data);
+                    if received.ends_with(b"DIRECT-OK") {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            received.ends_with(b"DIRECT-OK"),
+            "expected DIRECT-OK reply, got {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert_eq!(
+            native_dial_count.load(Ordering::SeqCst),
+            0,
+            "deferred SNI/Host sniff must prevent dialing HK-Exit on CN domain"
+        );
+    }
+
+    fn build_ipv6_tcp_packet(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_len = 20 + payload.len();
+        let mut pkt = vec![0u8; 40 + tcp_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+        pkt[6] = 6;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[44..48].copy_from_slice(&seq.to_be_bytes());
+        pkt[48..52].copy_from_slice(&ack.to_be_bytes());
+        pkt[52] = 0x50;
+        pkt[53] = flags;
+        pkt[54..56].copy_from_slice(&65535u16.to_be_bytes());
+        pkt[60..].copy_from_slice(payload);
+        let mut pseudo = Vec::with_capacity(40 + tcp_len);
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.extend_from_slice(&(tcp_len as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        pseudo.extend_from_slice(&pkt[40..]);
+        let mut sum = 0u32;
+        let mut chunks = pseudo.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let Some(&b) = chunks.remainder().first() {
+            sum += (b as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        pkt[56..58].copy_from_slice(&csum.to_be_bytes());
+        pkt
+    }
+
+    #[tokio::test]
+    async fn compat_stack_direct_unreachable_ipv6_falls_back_to_domain_ipv4() {
+        use vela_routing::dns::build_ip_response_from_query;
+
+        // IPv4-only local echo server on 127.0.0.1.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        // Upstream returns an unreachable IPv6 (2001:db8::52) for AAAA and 127.0.0.1 for A.
+        let unreachable_v6: Ipv6Addr = "2001:db8::52".parse().unwrap();
+        struct DualStackMockDns(Ipv6Addr);
+        #[async_trait::async_trait]
+        impl vela_routing::DnsUpstreamResolver for DualStackMockDns {
+            async fn exchange(
+                &self,
+                _server: &vela_routing::DnsServerSpec,
+                wire_query: &[u8],
+                _domain_resolver: Option<&vela_routing::DnsServerSpec>,
+            ) -> anyhow::Result<Vec<u8>> {
+                let is_aaaa = wire_query.len() >= 4
+                    && wire_query[wire_query.len() - 4..wire_query.len() - 2] == [0x00, 0x1c];
+                if is_aaaa {
+                    build_ip_response_from_query(wire_query, &[IpAddr::V6(self.0)], 60)
+                } else {
+                    build_ip_response_from_query(wire_query, &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 60)
+                }
+            }
+        }
+
+        let dns = Arc::new(DnsRouter::new());
+        dns.set_upstream_resolver(Some(Arc::new(DualStackMockDns(unreachable_v6))));
+        // Populate both A (IPv4) and AAAA (unreachable IPv6) cache entries as a browser does.
+        assert_eq!(
+            dns.resolve_real_ips("dualstack.cn.test", false).await,
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+        assert_eq!(
+            dns.resolve_real_ips("dualstack.cn.test", true).await,
+            vec![IpAddr::V6(unreachable_v6)]
+        );
+        assert_eq!(
+            dns.lookup_domain_by_ip(IpAddr::V6(unreachable_v6))
+                .as_deref(),
+            Some("dualstack.cn.test")
+        );
+
+        let (tx_ret, mut rx_ret) = mpsc::channel::<BytesMut>(64);
+        let stack = CompatNetStack::spawn(CompatStackConfig::default(), dns, tx_ret);
+
+        let client_v6: Ipv6Addr = "fdfe:dcba:9876::1".parse().unwrap();
+        let client_port = 55701u16;
+        let syn = build_ipv6_tcp_packet(
+            client_v6,
+            unreachable_v6,
+            client_port,
+            port,
+            8000,
+            0,
+            0x02,
+            &[],
+        );
+        assert!(stack.try_feed_packet(syn, CompatOutboundTarget::Direct));
+
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), rx_ret.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(syn_ack[53] & 0x12, 0x12, "expected IPv6 SYN-ACK");
+        let srv_seq = u32::from_be_bytes([syn_ack[44], syn_ack[45], syn_ack[46], syn_ack[47]]);
+
+        let data = build_ipv6_tcp_packet(
+            client_v6,
+            unreachable_v6,
+            client_port,
+            port,
+            8001,
+            srv_seq.wrapping_add(1),
+            0x18,
+            b"v6-to-v4-fallback-ok",
+        );
+        assert!(stack.try_feed_packet(data, CompatOutboundTarget::Direct));
+
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(200), rx_ret.recv()).await
+            {
+                let doff = ((pkt[52] >> 4) as usize) * 4;
+                let payload = &pkt[40 + doff..];
+                if !payload.is_empty() {
+                    received.extend_from_slice(payload);
+                    if received == b"v6-to-v4-fallback-ok" {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(received, b"v6-to-v4-fallback-ok");
     }
 }

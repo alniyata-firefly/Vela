@@ -215,6 +215,13 @@ impl ClientManager {
         self
     }
 
+    pub(crate) fn controller_scope(&self) -> String {
+        self.static_keypair
+            .as_ref()
+            .map(|keypair| format!("vela-controller:{}", keypair.public_key_b64()))
+            .unwrap_or_else(|| "vela-controller:local".to_owned())
+    }
+
     async fn prune_sessions(sessions: &DashMap<url::Url, Arc<Session>>) {
         // 释放 DashMap 锁后再读取会话状态或停止 RPC 任务，避免持锁跨 await。
         let snapshot = sessions
@@ -311,6 +318,7 @@ impl ClientManager {
             .static_keypair
             .as_ref()
             .map(|keypair| *keypair.private_key());
+        let controller_scope = self.controller_scope();
         async move {
             let _listener_lifetime = listener_lifetime;
             let _listener_count_guard = listener_count_guard;
@@ -364,7 +372,8 @@ impl ClientManager {
                         feature_flags.clone(),
                         webhook_config.clone(),
                         next_session_epoch.fetch_add(1, Ordering::Relaxed) + 1,
-                    );
+                    )
+                    .with_controller_scope(controller_scope.clone());
                     session.serve(tunnel).await;
                     let session = Arc::new(session);
                     if let Some(previous) = sessions.insert(client_url, session.clone()) {
@@ -405,6 +414,15 @@ impl ClientManager {
         self.client_sessions
             .get(&client_url)
             .and_then(|item| item.is_running().then(|| item.value().clone()))
+    }
+
+    pub fn get_client_url_by_machine_id(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: &uuid::Uuid,
+    ) -> Option<url::Url> {
+        self.storage
+            .get_client_url_by_machine_id(user_id, machine_id)
     }
 
     pub async fn disconnect_session_by_machine_id(
@@ -663,6 +681,16 @@ impl ClientManager {
             session
                 .notify_managed_runtime_state_changed(user_id, machine_id, Some(revision))
                 .await;
+        }
+    }
+
+    pub(crate) async fn notify_device_proxy_sync(
+        &self,
+        user_id: UserIdInDb,
+        machine_id: uuid::Uuid,
+    ) {
+        if let Some(session) = self.get_session_by_machine_id(user_id, &machine_id) {
+            session.notify_device_proxy_sync().await;
         }
     }
 

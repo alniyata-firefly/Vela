@@ -100,9 +100,6 @@ impl DataPlaneTcpListener {
             }
             result = self.listener.accept() => result?,
         };
-        generation
-            .ensure_open()
-            .map_err(|error| error.into_io_error())?;
         let local_addr = stream.local_addr()?;
         let (flow, _) = FlowLease::register(
             self.flows.clone(),
@@ -113,6 +110,11 @@ impl DataPlaneTcpListener {
             },
             FlowData::DataPlaneRoute,
         );
+        // Re-check after registering the flow so a concurrent net reset cannot
+        // leave a stale accepted route in `self.flows` after `entries.clear()`.
+        generation
+            .ensure_open()
+            .map_err(|error| error.into_io_error())?;
         let accepted = DataPlaneTcpStream::new(
             DataPlaneTcpIo::Smoltcp(stream),
             local_addr,

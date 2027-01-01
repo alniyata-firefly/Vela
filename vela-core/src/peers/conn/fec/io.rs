@@ -209,13 +209,20 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
                 return Poll::Ready(None);
             }
             if let Some(pending) = this.fec.take_received(Instant::now()) {
-                if let Some(result) = this.filter.after_received(Ok(pending.packet)) {
-                    if result.is_ok() {
-                        this.fec.commit_authenticated(pending.meta, Instant::now());
+                match this.filter.after_received(Ok(pending.packet)) {
+                    Some(result) => {
+                        if result.is_ok() {
+                            this.fec.commit_authenticated(pending.meta, Instant::now());
+                        } else {
+                            this.fec.reject_unauthenticated(&pending.meta);
+                        }
+                        return Poll::Ready(Some(result));
                     }
-                    return Poll::Ready(Some(result));
+                    None => {
+                        this.fec.reject_unauthenticated(&pending.meta);
+                        continue;
+                    }
                 }
-                continue;
             }
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(packet))) => {
@@ -225,13 +232,20 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
                         if let Some(result) = this.filter.after_received(Ok(packet)) {
                             return Poll::Ready(Some(result));
                         }
-                    } else if let Some(pending) = this.fec.receive(packet, Instant::now())
-                        && let Some(result) = this.filter.after_received(Ok(pending.packet))
-                    {
-                        if result.is_ok() {
-                            this.fec.commit_authenticated(pending.meta, Instant::now());
+                    } else if let Some(pending) = this.fec.receive(packet, Instant::now()) {
+                        match this.filter.after_received(Ok(pending.packet)) {
+                            Some(result) => {
+                                if result.is_ok() {
+                                    this.fec.commit_authenticated(pending.meta, Instant::now());
+                                } else {
+                                    this.fec.reject_unauthenticated(&pending.meta);
+                                }
+                                return Poll::Ready(Some(result));
+                            }
+                            None => {
+                                this.fec.reject_unauthenticated(&pending.meta);
+                            }
                         }
-                        return Poll::Ready(Some(result));
                     }
                 }
                 Poll::Ready(Some(Err(error))) => {

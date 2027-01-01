@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     io::{self, IoSlice},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -48,11 +51,28 @@ const MAX_TLS_RECORD_CIPHERTEXT: usize = 16384 + 256 + 16;
 const MAX_CLIENT_HELLO_BYTES: usize = 16384;
 const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLAY_TTL_MARGIN_SECS: u64 = 10;
+const REPLAY_CACHE_INITIAL_PRUNE_THRESHOLD: usize = 8192;
+
+#[derive(Debug)]
+struct ReplayCacheInner {
+    seen: HashMap<[u8; 32], Option<Instant>>,
+    prune_threshold: usize,
+}
+
+impl Default for ReplayCacheInner {
+    fn default() -> Self {
+        Self {
+            seen: HashMap::new(),
+            prune_threshold: REPLAY_CACHE_INITIAL_PRUNE_THRESHOLD,
+        }
+    }
+}
 
 /// Timed anti-replay cache preventing captured ClientHello SessionId replay attacks.
 #[derive(Debug, Default)]
 pub struct ReplayCache {
-    seen: Mutex<HashMap<[u8; 32], Instant>>,
+    inner: Mutex<ReplayCacheInner>,
 }
 
 impl ReplayCache {
@@ -62,18 +82,42 @@ impl ReplayCache {
 
     /// Returns `true` if `session_id` is fresh (inserted), `false` if replayed within `ttl`.
     pub fn check_and_insert(&self, session_id: [u8; 32], ttl: Duration) -> bool {
+        self.check_and_insert_opt(session_id, Some(ttl))
+    }
+
+    /// Returns `true` if `session_id` is fresh (inserted), `false` if already seen and unexpired.
+    /// `ttl == None` stores the entry without expiration (used when timestamp checks are disabled).
+    pub fn check_and_insert_opt(&self, session_id: [u8; 32], ttl: Option<Duration>) -> bool {
         let now = Instant::now();
-        let mut guard = self.seen.lock();
-        if guard.len() > 8192 {
-            guard.retain(|_, exp| *exp > now);
+        let mut guard = self.inner.lock();
+        if guard.seen.len() > guard.prune_threshold {
+            guard.seen.retain(|_, exp| exp.is_none_or(|e| e > now));
+            guard.prune_threshold = guard
+                .seen
+                .len()
+                .saturating_mul(2)
+                .max(REPLAY_CACHE_INITIAL_PRUNE_THRESHOLD);
         }
-        if let Some(&exp) = guard.get(&session_id)
-            && exp > now
+        if let Some(&exp) = guard.seen.get(&session_id)
+            && exp.is_none_or(|e| e > now)
         {
             return false;
         }
-        guard.insert(session_id, now + ttl);
+        let expiry = ttl.and_then(|d| now.checked_add(d));
+        guard.seen.insert(session_id, expiry);
         true
+    }
+}
+
+fn replay_cache_ttl(max_time_diff_secs: u64) -> Option<Duration> {
+    if max_time_diff_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(
+            max_time_diff_secs
+                .saturating_mul(2)
+                .saturating_add(REPLAY_TTL_MARGIN_SECS),
+        ))
     }
 }
 
@@ -680,8 +724,8 @@ where
         }
     }
 
-    let replay_ttl = Duration::from_secs((state.config.max_time_diff_secs.max(60)) * 2);
-    if !state.replay_cache.check_and_insert(sid_32, replay_ttl) {
+    let replay_ttl = replay_cache_ttl(state.config.max_time_diff_secs);
+    if !state.replay_cache.check_and_insert_opt(sid_32, replay_ttl) {
         return Ok(RealityServerAccept::Fallback {
             stream,
             buffered,
@@ -802,6 +846,132 @@ where
     )))
 }
 
+struct IdleTrackedStream<'a, S> {
+    inner: &'a mut S,
+    start: tokio::time::Instant,
+    last_activity_us: Arc<AtomicU64>,
+}
+
+impl<S> IdleTrackedStream<'_, S> {
+    #[inline]
+    fn record_activity(&self) {
+        let elapsed_us = tokio::time::Instant::now()
+            .saturating_duration_since(self.start)
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        self.last_activity_us.store(elapsed_us, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleTrackedStream<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.record_activity();
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTrackedStream<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.record_activity();
+        }
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.record_activity();
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn copy_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let start = tokio::time::Instant::now();
+    let last_activity_us = Arc::new(AtomicU64::new(0));
+    let mut a_tracked = IdleTrackedStream {
+        inner: a,
+        start,
+        last_activity_us: last_activity_us.clone(),
+    };
+    let mut b_tracked = IdleTrackedStream {
+        inner: b,
+        start,
+        last_activity_us: last_activity_us.clone(),
+    };
+
+    let mut copy_fut = std::pin::pin!(tokio::io::copy_bidirectional(
+        &mut a_tracked,
+        &mut b_tracked
+    ));
+    let mut sleep = std::pin::pin!(tokio::time::sleep_until(start + idle_timeout));
+
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(res) = copy_fut.as_mut().poll(cx) {
+            return Poll::Ready(res);
+        }
+        loop {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    let last_us = last_activity_us.load(Ordering::Relaxed);
+                    let deadline = start + Duration::from_micros(last_us) + idle_timeout;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "fallback proxy idle timeout",
+                        )));
+                    }
+                    sleep.as_mut().reset(deadline);
+                }
+            }
+        }
+    })
+    .await
+}
+
 /// Transparently forwards an unauthorized/probe connection to `dest` (replaying exact initial bytes).
 pub async fn run_fallback_proxy<S>(
     mut client_stream: S,
@@ -822,12 +992,16 @@ pub async fn run_fallback_proxy<S>(
         return;
     };
     let _ = dest_stream.set_nodelay(true);
-    if dest_stream.write_all(&buffered).await.is_err() {
+    if !matches!(
+        tokio::time::timeout(FALLBACK_IDLE_TIMEOUT, dest_stream.write_all(&buffered)).await,
+        Ok(Ok(()))
+    ) {
         return;
     }
-    let _ = tokio::time::timeout(
+    let _ = copy_bidirectional_with_idle_timeout(
+        &mut client_stream,
+        &mut dest_stream,
         FALLBACK_IDLE_TIMEOUT,
-        tokio::io::copy_bidirectional(&mut client_stream, &mut dest_stream),
     )
     .await;
 }
@@ -923,6 +1097,28 @@ impl<S> RealityStream<S> {
         }
     }
 
+    /// Unwrap the underlying transport and any unread raw bytes for XTLS-Vision direct splice.
+    /// Callers must only invoke this after flushing all pending encrypted outbound frames and
+    /// observing the Vision `CommandPaddingDirect` (`0x02`) transition.
+    pub fn into_raw_parts(self) -> (S, BytesMut, BytesMut) {
+        (self.inner, self.plain_in, self.raw_in)
+    }
+
+    /// Switch TX to raw unencrypted passthrough (used by XTLS-Vision after flushing `0x02`).
+    pub fn enable_tx_raw_passthrough(&mut self) {
+        self.ktls.tx = true;
+    }
+
+    /// Switch RX to raw unencrypted passthrough (used by XTLS-Vision upon receiving `0x02`).
+    /// Any unread raw TCP bytes already buffered are promoted ahead of direct socket reads.
+    pub fn enable_rx_raw_passthrough(&mut self) {
+        if !self.raw_in.is_empty() {
+            self.plain_in.extend_from_slice(&self.raw_in);
+            self.raw_in.clear();
+        }
+        self.ktls.rx = true;
+    }
+
     fn append_encrypted_record_slices(
         &mut self,
         content_type: u8,
@@ -978,16 +1174,14 @@ impl<S> RealityStream<S> {
 
         match ctype {
             CONTENT_CHANGE_CIPHER_SPEC => Ok(true),
-            CONTENT_ALERT => {
-                if payload.get(1) == Some(&0) {
-                    self.read_eof = true;
-                    return Ok(true);
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "TLS plaintext alert received",
-                ))
-            }
+            CONTENT_ALERT => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unexpected post-handshake plaintext TLS alert (level={}, desc={})",
+                    payload.first().copied().unwrap_or(0),
+                    payload.get(1).copied().unwrap_or(0)
+                ),
+            )),
             CONTENT_APP_DATA => {
                 let pt_len = self
                     .read_cipher
@@ -1073,6 +1267,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if !self.plain_in.is_empty() {
+            let n = buf.remaining().min(self.plain_in.len());
+            buf.put_slice(&self.plain_in.split_to(n));
+            return Poll::Ready(Ok(()));
+        }
         if self.ktls.rx {
             return Pin::new(&mut self.inner).poll_read(cx, buf);
         }
@@ -1520,5 +1719,168 @@ mod tests {
             c_stream.shutdown().await.unwrap();
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn post_handshake_plaintext_close_notify_is_error_while_encrypted_is_clean_eof() {
+        let secret = [0x42u8; 32];
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+
+        // 1. Injected plaintext close_notify record post-handshake MUST error (never clean EOF).
+        let (rx_side, mut tx_raw) = tokio::io::duplex(4096);
+        let mut rx_stream = RealityStream::new(
+            rx_side,
+            TrafficCipher::from_traffic_secret(suite, &secret).unwrap(),
+            TrafficCipher::from_traffic_secret(suite, &secret).unwrap(),
+            false,
+        );
+        // TLS plaintext alert: ContentType=21, Version=0x0303, Len=2, Level=Warning(1), Desc=close_notify(0).
+        tx_raw
+            .write_all(&[CONTENT_ALERT, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00])
+            .await
+            .unwrap();
+        tx_raw.flush().await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let err = rx_stream
+            .read(&mut buf)
+            .await
+            .expect_err("plaintext close_notify post-handshake must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Authenticated encrypted close_notify MUST still yield clean EOF (Ok(0)).
+        let (a_side, b_side) = tokio::io::duplex(4096);
+        let mut sender = RealityStream::new(
+            a_side,
+            TrafficCipher::from_traffic_secret(suite, &secret).unwrap(),
+            TrafficCipher::from_traffic_secret(suite, &secret).unwrap(),
+            false,
+        );
+        let mut receiver = RealityStream::new(
+            b_side,
+            TrafficCipher::from_traffic_secret(suite, &secret).unwrap(),
+            TrafficCipher::from_traffic_secret(suite, &secret).unwrap(),
+            false,
+        );
+        sender.write_all(b"hello").await.unwrap();
+        sender.shutdown().await.unwrap();
+
+        let mut out = Vec::new();
+        receiver.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello");
+    }
+
+    #[tokio::test]
+    async fn replay_cache_ttl_covers_boundary_and_unbounded_for_zero_max_time_diff() {
+        assert_eq!(replay_cache_ttl(0), None);
+        assert_eq!(
+            replay_cache_ttl(1),
+            Some(Duration::from_secs(2 + REPLAY_TTL_MARGIN_SECS))
+        );
+        assert_eq!(
+            replay_cache_ttl(120),
+            Some(Duration::from_secs(240 + REPLAY_TTL_MARGIN_SECS))
+        );
+        assert!(replay_cache_ttl(120).unwrap() > Duration::from_secs(2 * 120 + 1));
+
+        // Huge max_time_diff must not overflow or panic.
+        let cache = ReplayCache::new();
+        assert!(cache.check_and_insert_opt([0xAA; 32], replay_cache_ttl(u64::MAX)));
+        assert!(!cache.check_and_insert_opt([0xAA; 32], replay_cache_ttl(u64::MAX)));
+
+        // Unbounded entries (max_time_diff == 0) survive cache pruning and still reject replays.
+        let sid_unbounded = [0x11; 32];
+        assert!(cache.check_and_insert_opt(sid_unbounded, replay_cache_ttl(0)));
+        for i in 0..9000u32 {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            k[4] = 0x55;
+            assert!(cache.check_and_insert_opt(k, Some(Duration::ZERO)));
+        }
+        assert!(!cache.check_and_insert_opt(sid_unbounded, replay_cache_ttl(0)));
+
+        // End-to-end accept_reality with max_time_diff_secs == 0 rejects replay to fallback.
+        let kp = RealityKeypair::generate();
+        let state = RealityServerState::new(RealityServerConfig {
+            dest: "127.0.0.1:1".into(),
+            private_key: kp.private_key,
+            server_names: vec!["www.microsoft.com".into()],
+            short_ids: vec![kp.short_id.to_vec()],
+            max_time_diff_secs: 0,
+            max_fallback_conns: 8,
+            padding: true,
+            ktls: false,
+        });
+        let c_cfg = RealityClientConfig {
+            server_name: "www.microsoft.com".into(),
+            public_key: kp.public_key,
+            short_id: kp.short_id.to_vec(),
+            fingerprint: FingerprintProfile::Chrome,
+            padding: true,
+            ktls: false,
+        };
+        let built = build_reality_client_hello(&c_cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let (s1, _) = listener.accept().await.unwrap();
+        c1.write_all(&built.record_bytes).await.unwrap();
+        drop(c1);
+        let _ = accept_reality(s1, &state).await;
+
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let (s2, _) = listener.accept().await.unwrap();
+        c2.write_all(&built.record_bytes).await.unwrap();
+        match accept_reality(s2, &state).await.unwrap() {
+            RealityServerAccept::Fallback { reason, .. } => {
+                assert_eq!(reason, "replayed_session_id");
+            }
+            RealityServerAccept::Authenticated(_) => {
+                panic!("replayed ClientHello with max_time_diff=0 must not auth");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_proxy_idle_timeout_resets_on_traffic_and_closes_when_idle() {
+        let (mut client_peer, mut proxy_client) = tokio::io::duplex(4096);
+        let (mut proxy_dest, mut dest_peer) = tokio::io::duplex(4096);
+        let idle = Duration::from_millis(120);
+
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_with_idle_timeout(&mut proxy_client, &mut proxy_dest, idle).await
+        });
+
+        // 1. Traffic in client -> dest direction keeps connection alive past idle timeout.
+        let mut buf = [0u8; 4];
+        for i in 0..3u8 {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            client_peer.write_all(&[1, 2, 3, i]).await.unwrap();
+            dest_peer.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [1, 2, 3, i]);
+        }
+
+        // 2. Traffic in dest -> client direction also resets idle timeout past 2x idle total.
+        for i in 0..3u8 {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            dest_peer.write_all(&[9, 8, 7, i]).await.unwrap();
+            client_peer.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [9, 8, 7, i]);
+        }
+
+        // 3. Stop all traffic: relay must close with TimedOut after ~idle.
+        let idle_start = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay must exit on idle")
+            .unwrap();
+        let err = res.expect_err("expected idle timeout error");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            idle_start.elapsed() >= Duration::from_millis(90),
+            "closed too early: {:?}",
+            idle_start.elapsed()
+        );
     }
 }

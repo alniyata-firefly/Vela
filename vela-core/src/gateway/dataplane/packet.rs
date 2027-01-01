@@ -1,8 +1,10 @@
 //! Peer-packet classification for registered data-plane flows.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use smoltcp::wire::{IPV4_HEADER_LEN, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
+use smoltcp::wire::{
+    IPV4_HEADER_LEN, IPV6_HEADER_LEN, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket,
+};
 
 use crate::packet::{PacketType, ZCPacket};
 
@@ -48,6 +50,9 @@ fn classify_peer_ipv4_payload(payload: &[u8]) -> ClassifiedPeerPacket {
 
     match ipv4.next_header() {
         IpProtocol::Tcp => {
+            if ipv4.frag_offset() != 0 || ipv4.more_frags() {
+                return ClassifiedPeerPacket::Unsupported;
+            }
             let Ok(tcp) = TcpPacket::new_checked(ipv4.payload()) else {
                 return ClassifiedPeerPacket::Unsupported;
             };
@@ -84,6 +89,59 @@ fn classify_peer_ipv4_payload(payload: &[u8]) -> ClassifiedPeerPacket {
                 },
             }
         }
+        _ => ClassifiedPeerPacket::Unsupported,
+    }
+}
+
+fn classify_peer_ipv6_payload(payload: &[u8]) -> ClassifiedPeerPacket {
+    let Ok(ipv6) = Ipv6Packet::new_checked(payload) else {
+        return ClassifiedPeerPacket::Unsupported;
+    };
+    if ipv6.version() != 6 || payload.len() < IPV6_HEADER_LEN {
+        return ClassifiedPeerPacket::Unsupported;
+    }
+
+    match ipv6.next_header() {
+        IpProtocol::Tcp => {
+            let Ok(tcp) = TcpPacket::new_checked(ipv6.payload()) else {
+                return ClassifiedPeerPacket::Unsupported;
+            };
+            let entry = FlowKey {
+                dst: SocketAddr::new(ipv6.src_addr().into(), tcp.src_port()),
+                src: SocketAddr::new(ipv6.dst_addr().into(), tcp.dst_port()),
+                kind: FlowKind::Tcp,
+            };
+            let listen_entry = FlowKey {
+                src: entry.src,
+                dst: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                kind: FlowKind::TcpListen,
+            };
+            ClassifiedPeerPacket::Tcp {
+                entry,
+                listen_entry,
+                flags: tcp_flags(&tcp),
+            }
+        }
+        IpProtocol::Udp => {
+            let Ok(udp) = UdpPacket::new_checked(ipv6.payload()) else {
+                return ClassifiedPeerPacket::Unsupported;
+            };
+            ClassifiedPeerPacket::Udp {
+                entry: FlowKey {
+                    dst: SocketAddr::new(ipv6.src_addr().into(), udp.src_port()),
+                    src: SocketAddr::new(ipv6.dst_addr().into(), udp.dst_port()),
+                    kind: FlowKind::Udp,
+                },
+            }
+        }
+        _ => ClassifiedPeerPacket::Unsupported,
+    }
+}
+
+fn classify_peer_ip_payload(payload: &[u8]) -> ClassifiedPeerPacket {
+    match payload.first().map(|first| first >> 4) {
+        Some(4) => classify_peer_ipv4_payload(payload),
+        Some(6) => classify_peer_ipv6_payload(payload),
         _ => ClassifiedPeerPacket::Unsupported,
     }
 }
@@ -136,15 +194,15 @@ impl<V> FlowTable<V> {
             return PeerPacketRoute::Pass;
         }
 
-        self.route_peer_ipv4_payload(packet.payload(), allow_tcp_listen_fallback)
+        self.route_peer_ip_payload(packet.payload(), allow_tcp_listen_fallback)
     }
 
-    pub fn route_peer_ipv4_payload(
+    pub fn route_peer_ip_payload(
         &self,
         payload: &[u8],
         allow_tcp_listen_fallback: bool,
     ) -> PeerPacketRoute {
-        let (entry, tcp_flags) = match classify_peer_ipv4_payload(payload) {
+        let (entry, tcp_flags) = match classify_peer_ip_payload(payload) {
             ClassifiedPeerPacket::Tcp {
                 entry,
                 listen_entry,
@@ -169,6 +227,15 @@ impl<V> FlowTable<V> {
         } else {
             PeerPacketRoute::Unmatched { entry, tcp_flags }
         }
+    }
+
+    #[cfg(test)]
+    pub fn route_peer_ipv4_payload(
+        &self,
+        payload: &[u8],
+        allow_tcp_listen_fallback: bool,
+    ) -> PeerPacketRoute {
+        self.route_peer_ip_payload(payload, allow_tcp_listen_fallback)
     }
 }
 
@@ -274,6 +341,45 @@ mod tests {
             classify_peer_ipv4_payload(&packet),
             ClassifiedPeerPacket::Unsupported
         );
+    }
+
+    #[test]
+    fn rejects_fragmented_ipv4_tcp_packets() {
+        let table = FlowTable::default();
+        let listen = FlowKey {
+            src: "10.2.2.3:4321".parse().unwrap(),
+            dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            kind: FlowKind::TcpListen,
+        };
+        let exact = FlowKey {
+            src: "10.2.2.3:4321".parse().unwrap(),
+            dst: "10.1.1.2:1234".parse().unwrap(),
+            kind: FlowKind::Tcp,
+        };
+        table.insert(listen, ());
+        table.insert(exact, ());
+
+        for (frag_offset, more_frags) in [(8, false), (0, true), (8, true)] {
+            let mut packet = ipv4_packet(IpProtocol::Tcp, 20);
+            {
+                let mut ipv4 = Ipv4Packet::new_unchecked(&mut packet);
+                ipv4.set_frag_offset(frag_offset);
+                ipv4.set_more_frags(more_frags);
+                let mut tcp = TcpPacket::new_unchecked(ipv4.payload_mut());
+                tcp.set_src_port(1234);
+                tcp.set_dst_port(4321);
+                tcp.set_header_len(20);
+                tcp.set_syn(true);
+            }
+            assert_eq!(
+                classify_peer_ipv4_payload(&packet),
+                ClassifiedPeerPacket::Unsupported
+            );
+            assert_eq!(
+                table.route_peer_ipv4_payload(&packet, true),
+                PeerPacketRoute::Pass
+            );
+        }
     }
     #[test]
     fn flow_table_routes_tcp_exact_and_listen_fallback() {
@@ -416,6 +522,85 @@ mod tests {
         assert_eq!(
             table.route_peer_packet(&malformed, false),
             PeerPacketRoute::Pass
+        );
+    }
+
+    fn ipv6_packet(protocol: IpProtocol, payload_len: usize) -> Vec<u8> {
+        let mut packet = vec![0; IPV6_HEADER_LEN + payload_len];
+        let mut ipv6 = Ipv6Packet::new_unchecked(&mut packet);
+        ipv6.set_version(6);
+        ipv6.set_payload_len(payload_len as u16);
+        ipv6.set_next_header(protocol);
+        ipv6.set_hop_limit(64);
+        ipv6.set_src_addr("fd00:1::2".parse().unwrap());
+        ipv6.set_dst_addr("fd00:1::1".parse().unwrap());
+        packet
+    }
+
+    #[test]
+    fn classifies_and_routes_ipv6_tcp_and_udp_packets() {
+        let mut tcp_buf = ipv6_packet(IpProtocol::Tcp, 20);
+        {
+            let mut ipv6 = Ipv6Packet::new_unchecked(&mut tcp_buf);
+            let mut tcp = TcpPacket::new_unchecked(ipv6.payload_mut());
+            tcp.set_src_port(8080);
+            tcp.set_dst_port(24567);
+            tcp.set_header_len(20);
+            tcp.set_syn(true);
+            tcp.set_ack(true);
+        }
+
+        let exact = FlowKey {
+            src: "[fd00:1::1]:24567".parse().unwrap(),
+            dst: "[fd00:1::2]:8080".parse().unwrap(),
+            kind: FlowKind::Tcp,
+        };
+        let listen = FlowKey {
+            src: exact.src,
+            dst: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            kind: FlowKind::TcpListen,
+        };
+        let table = FlowTable::default();
+        assert_eq!(
+            table.route_peer_ip_payload(&tcp_buf, false),
+            PeerPacketRoute::Unmatched {
+                entry: exact.clone(),
+                tcp_flags: Some(TCP_SYN | 0x10),
+            }
+        );
+        table.insert(listen.clone(), ());
+        assert_eq!(
+            table.route_peer_ip_payload(&tcp_buf, true),
+            PeerPacketRoute::Deliver {
+                entry: listen,
+                tcp_flags: Some(TCP_SYN | 0x10),
+            }
+        );
+        table.insert(exact.clone(), ());
+        assert_eq!(
+            table.route_peer_ip_payload(&tcp_buf, true),
+            PeerPacketRoute::Deliver {
+                entry: exact,
+                tcp_flags: Some(TCP_SYN | 0x10),
+            }
+        );
+
+        let mut udp_buf = ipv6_packet(IpProtocol::Udp, 8);
+        {
+            let mut ipv6 = Ipv6Packet::new_unchecked(&mut udp_buf);
+            let mut udp = UdpPacket::new_unchecked(ipv6.payload_mut());
+            udp.set_src_port(53);
+            udp.set_dst_port(30001);
+            udp.set_len(8);
+        }
+        let udp_key = FlowKey::udp_bind("[fd00:1::1]:30001".parse().unwrap());
+        table.insert(udp_key.clone(), ());
+        assert_eq!(
+            table.route_peer_ip_payload(&udp_buf, false),
+            PeerPacketRoute::Deliver {
+                entry: udp_key,
+                tcp_flags: None,
+            }
         );
     }
 }

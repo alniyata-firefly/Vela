@@ -16,6 +16,13 @@ message RuntimeControl {
   bool paused = 1;
 }
 
+message ExitEnforcementReport {
+  string service_id = 1;
+  uint64 revocation_epoch = 2;
+  string state = 3; // "active" | "stopped" | "failed"
+  optional string last_error = 4;
+}
+
 message HeartbeatRequest {
   common.UUID machine_id = 1;
   common.UUID inst_id = 2;
@@ -37,6 +44,8 @@ message HeartbeatRequest {
   bool support_port_forward_comments = 16;
   bool support_proxy_policy_sync = 17;
   bool support_proxy_compat = 18;
+  uint32 device_proxy_sync_schema_version = 19;
+  repeated ExitEnforcementReport exit_enforcements = 20;
 }
 
 enum HeartbeatAuthState {

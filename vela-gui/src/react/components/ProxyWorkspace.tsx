@@ -1,15 +1,20 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   type GuiProxyRuntimeSnapshot,
   selectProxyGroupTarget,
   triggerProxyProbe,
 } from '../../native/backend';
 import {
+  applyLocalProxyPreset,
   collectEnabledEndpoints,
   DEFAULT_EXCLUDE_REGEX,
+  describeRuleSpec,
+  formatBytes,
+  formatDurationSecs,
   inferRegion,
   parseOrFetchLocalSubscription,
   protocolBadge,
+  type DeviceProxyHostSnapshot,
   type LocalGroupKind,
   type LocalPolicyGroup,
   type LocalProxyConfig,
@@ -18,7 +23,11 @@ import {
   type LocalRoutingMode,
   type LocalRuleMatchType,
   type LocalSubscriptionProfile,
+  type ProxyPresetMode,
+  type RuleSetSpec,
+  type RuleSpec,
 } from '../../native/local_proxy';
+import { assignStableSubscriptionEndpoints, validateProxyRuleValue } from '../lib/proxy-helpers';
 import { RuntimeDisplay } from '../lib/shared';
 import { Alert, Button, Dialog, Empty, Field, Panel, Status, Tabs, useNotice } from './ui';
 
@@ -28,13 +37,26 @@ const MODES: Array<{ id: LocalRoutingMode; label: string }> = [
   { id: 'mesh_only', label: '直连' },
 ];
 
+const PRESET_MODES: Array<{ id: ProxyPresetMode; label: string }> = [
+  { id: 'bypass_cn', label: '绕过大陆与局域网' },
+  { id: 'gfw_list', label: '仅代理命中列表' },
+  { id: 'global', label: '全局代理' },
+  { id: 'mesh_only', label: '仅组网直连' },
+  { id: 'custom', label: '自定义' },
+];
+
 const RULE_MATCH_TYPES: Array<{ id: LocalRuleMatchType; label: string }> = [
   { id: 'domain_suffix', label: 'DOMAIN-SUFFIX' },
   { id: 'domain', label: 'DOMAIN' },
   { id: 'domain_keyword', label: 'DOMAIN-KEYWORD' },
+  { id: 'domain_regex', label: 'DOMAIN-REGEX' },
   { id: 'ip_cidr', label: 'IP-CIDR' },
+  { id: 'src_ip_cidr', label: 'SRC-IP-CIDR' },
   { id: 'dst_port', label: 'DST-PORT' },
+  { id: 'network', label: 'NETWORK' },
   { id: 'rule_set', label: 'RULE-SET' },
+  { id: 'process_name', label: 'PROCESS-NAME' },
+  { id: 'app_package', label: 'APP-PACKAGE' },
 ];
 
 const GROUP_KINDS: Array<{ id: LocalGroupKind; label: string }> = [
@@ -65,6 +87,25 @@ function formatSyncedTime(unixMs?: number): string {
   if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)} 分钟前`;
   if (deltaSec < 86400) return `${Math.floor(deltaSec / 3600)} 小时前`;
   return `${Math.floor(deltaSec / 86400)} 天前`;
+}
+
+function presetModeLabel(mode?: ProxyPresetMode | null): string {
+  return PRESET_MODES.find(item => item.id === mode)?.label ?? '自定义';
+}
+
+function parseRemoteGroups(rawGroups: Array<Record<string, unknown>> | undefined): LocalPolicyGroup[] {
+  if (!Array.isArray(rawGroups)) return [];
+  return rawGroups
+    .filter(item => item && typeof item.name === 'string' && item.name.trim().length > 0)
+    .map(item => ({
+      name: String(item.name),
+      kind: (['select', 'url_test', 'fallback', 'load_balance'].includes(String(item.kind))
+        ? String(item.kind)
+        : 'select') as LocalGroupKind,
+      candidates: Array.isArray(item.candidates) ? item.candidates.map(String) : [],
+      latencyThresholdMs: Number(item.latency_threshold_ms) || 200,
+      regionPriority: Array.isArray(item.region_priority) ? item.region_priority.map(String) : [],
+    }));
 }
 
 interface ManualNodeDraft {
@@ -166,7 +207,9 @@ function draftFromEndpoint(ep: LocalProxyEndpoint): ManualNodeDraft {
   };
 }
 
-function endpointFromDraft(draft: ManualNodeDraft): LocalProxyEndpoint {
+const KNOWN_PROTOCOL_TAGS = new Set(['vless', 'trojan', 'shadowsocks', 'vmess', 'hysteria2', 'tuic']);
+
+function endpointFromDraft(draft: ManualNodeDraft, existing?: LocalProxyEndpoint): LocalProxyEndpoint {
   const server = draft.server.trim();
   const port = Math.max(1, Math.min(65535, Number(draft.port) || 443));
   const name = draft.name.trim() || `${server}:${port}`;
@@ -204,16 +247,23 @@ function endpointFromDraft(draft: ManualNodeDraft): LocalProxyEndpoint {
     .map(s => s.trim())
     .filter(Boolean);
   const wsHeaders: Record<string, string> = {};
+  for (const [key, value] of Object.entries(existing?.external?.transport.ws_headers ?? {})) {
+    if (key.toLowerCase() === 'host') continue;
+    wsHeaders[key] = value;
+  }
   if (draft.wsHost.trim()) wsHeaders.Host = draft.wsHost.trim();
+
+  const preservedTags = (existing?.tags ?? []).filter(tag => !KNOWN_PROTOCOL_TAGS.has(tag));
+  const tags = Array.from(new Set([draft.protocol, ...preservedTags]));
 
   return {
     id: draft.id || `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name,
     kind: 'external',
     region: inferRegion(name),
-    tags: [draft.protocol],
-    enabled: true,
-    weight: 1,
+    tags,
+    enabled: existing?.enabled ?? true,
+    weight: existing?.weight ?? 1,
     external: {
       server,
       port,
@@ -257,6 +307,7 @@ export function ProxyWorkspace({
   config,
   enabled,
   runtime,
+  hostSnapshot,
   busy,
   onConfigChange,
   onRefreshRuntime,
@@ -265,11 +316,15 @@ export function ProxyWorkspace({
   config: LocalProxyConfig;
   enabled: boolean;
   runtime?: GuiProxyRuntimeSnapshot;
+  hostSnapshot?: DeviceProxyHostSnapshot;
   busy: boolean;
-  onConfigChange: (next: LocalProxyConfig) => Promise<void>;
+  onConfigChange: (next: LocalProxyConfig) => Promise<boolean>;
   onRefreshRuntime: (includeConnections?: boolean) => Promise<void>;
 }) {
   const notice = useNotice();
+  const latestConfigRef = useRef(config);
+  latestConfigRef.current = config;
+  const syncingSubIdRef = useRef<string | undefined>(undefined);
   const [subTab, setSubTab] = useState<'nodes' | 'profiles' | 'rules' | 'connections'>('nodes');
   const [selectedGroupName, setSelectedGroupName] = useState<string>(config.groups[0]?.name ?? 'PROXY');
   const [probing, setProbing] = useState(false);
@@ -303,12 +358,106 @@ export function ProxyWorkspace({
   const [newRuleValue, setNewRuleValue] = useState('');
   const [newRuleTarget, setNewRuleTarget] = useState(config.groups[0]?.name ?? 'PROXY');
 
+  useEffect(() => {
+    const validTargets = [...config.groups.map(g => g.name), 'DIRECT', 'REJECT'];
+    if (!validTargets.includes(newRuleTarget)) {
+      setNewRuleTarget(validTargets[0] ?? 'DIRECT');
+    }
+  }, [config.groups, newRuleTarget]);
+
   // Group add form state
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupKind, setNewGroupKind] = useState<LocalGroupKind>('url_test');
   const [newGroupThreshold, setNewGroupThreshold] = useState(200);
 
-  const allEndpoints = useMemo(() => collectEnabledEndpoints(config), [config]);
+  const remoteOverride = hostSnapshot?.remote_override_enabled === true;
+  const remotePolicy = remoteOverride
+    ? (hostSnapshot?.remote_policy ?? hostSnapshot?.effective_policy)
+    : undefined;
+  const applyState = hostSnapshot?.apply_state;
+  const lastApplyError = hostSnapshot?.last_apply_error;
+
+  const visibleNativeEndpoints = useMemo(() => {
+    const out: LocalProxyEndpoint[] = [];
+    const seen = new Set<string>();
+    for (const ep of hostSnapshot?.visible_native_endpoints ?? []) {
+      if (!ep?.id || ep.enabled === false || seen.has(ep.id)) continue;
+      seen.add(ep.id);
+      out.push(ep);
+    }
+    return out;
+  }, [hostSnapshot?.visible_native_endpoints]);
+
+  const remoteExternalEndpoints = useMemo(() => {
+    if (!remotePolicy) return [] as LocalProxyEndpoint[];
+    return (remotePolicy.endpoints ?? []).filter(ep => ep && ep.kind !== 'vela_native');
+  }, [remotePolicy]);
+
+  const allEndpoints = useMemo(() => {
+    const out: LocalProxyEndpoint[] = [];
+    const seen = new Set<string>();
+    const append = (list: LocalProxyEndpoint[]) => {
+      for (const ep of list) {
+        if (!ep?.id || seen.has(ep.id)) continue;
+        seen.add(ep.id);
+        out.push(ep);
+      }
+    };
+    append(visibleNativeEndpoints);
+    if (remoteOverride) {
+      append(remotePolicy?.endpoints ?? []);
+    } else {
+      append(collectEnabledEndpoints(config));
+    }
+    return out;
+  }, [visibleNativeEndpoints, remoteOverride, remotePolicy, config]);
+
+  const displayGroups = useMemo(() => {
+    if (!remoteOverride) return config.groups;
+    const parsed = parseRemoteGroups(remotePolicy?.groups);
+    if (parsed.length > 0) return parsed;
+    if (runtime?.groups?.length) {
+      return runtime.groups.map(g => ({
+        name: g.name,
+        kind: (['select', 'url_test', 'fallback', 'load_balance'].includes(g.kind)
+          ? g.kind
+          : 'select') as LocalGroupKind,
+        candidates: g.candidates ?? [],
+        latencyThresholdMs: 200,
+        regionPriority: [],
+      }));
+    }
+    const fallbackName = remotePolicy?.default_group || 'PROXY';
+    return [
+      {
+        name: fallbackName,
+        kind: 'select' as LocalGroupKind,
+        candidates: allEndpoints.map(ep => ep.id),
+        latencyThresholdMs: 200,
+        regionPriority: [],
+      },
+    ];
+  }, [remoteOverride, config.groups, remotePolicy, runtime?.groups, allEndpoints]);
+
+  const effectiveMode: LocalRoutingMode = remoteOverride
+    ? ((remotePolicy?.mode ?? hostSnapshot?.effective_policy?.mode ?? config.mode) as LocalRoutingMode)
+    : config.mode;
+
+  const remoteOverrideRules = useMemo(() => {
+    if (!remoteOverride || !Array.isArray(remotePolicy?.override_rules)) return [] as RuleSpec[];
+    return remotePolicy.override_rules;
+  }, [remoteOverride, remotePolicy]);
+
+  const remoteRules = useMemo(() => {
+    if (!remoteOverride || !Array.isArray(remotePolicy?.rules)) return [] as RuleSpec[];
+    return remotePolicy.rules;
+  }, [remoteOverride, remotePolicy]);
+
+  const remoteRuleSets = useMemo(() => {
+    if (!remoteOverride || !Array.isArray(remotePolicy?.rule_sets)) return [] as RuleSetSpec[];
+    return remotePolicy.rule_sets;
+  }, [remoteOverride, remotePolicy]);
+
   const endpointById = useMemo(() => new Map(allEndpoints.map(ep => [ep.id, ep])), [allEndpoints]);
   const runtimeEndpointById = useMemo(
     () => new Map((runtime?.endpoints ?? []).map(ep => [ep.id, ep])),
@@ -320,21 +469,27 @@ export function ProxyWorkspace({
   );
 
   const activeGroup =
-    config.groups.find(g => g.name === selectedGroupName) ?? config.groups[0];
+    displayGroups.find(g => g.name === selectedGroupName) ?? displayGroups[0];
   const runtimeActiveGroup = activeGroup ? runtimeGroupByName.get(activeGroup.name) : undefined;
   const activeGroupCandidates = useMemo(() => {
     if (!activeGroup) return [];
-    if (runtimeActiveGroup?.candidates?.length) return runtimeActiveGroup.candidates;
+    const nativeIds = visibleNativeEndpoints.map(ep => ep.id);
+    if (runtimeActiveGroup?.candidates?.length) {
+      if (!remoteOverride && activeGroup.kind === 'select') {
+        return Array.from(new Set([...runtimeActiveGroup.candidates, ...nativeIds]));
+      }
+      return runtimeActiveGroup.candidates;
+    }
     const ids = allEndpoints.map(ep => ep.id);
     if (activeGroup.kind === 'select') {
       return Array.from(new Set([...activeGroup.candidates, ...ids, 'DIRECT']));
     }
     return activeGroup.candidates.length ? activeGroup.candidates : ids;
-  }, [activeGroup, runtimeActiveGroup, allEndpoints]);
+  }, [activeGroup, runtimeActiveGroup, allEndpoints, visibleNativeEndpoints, remoteOverride]);
 
   const activeTargetId =
     runtimeActiveGroup?.active_target ??
-    (activeGroup ? config.selectedTargets[activeGroup.name] : undefined) ??
+    (!remoteOverride && activeGroup ? config.selectedTargets[activeGroup.name] : undefined) ??
     activeGroupCandidates[0] ??
     '';
 
@@ -342,10 +497,12 @@ export function ProxyWorkspace({
   const totalRx = (runtime?.endpoints ?? []).reduce((sum, ep) => sum + (Number(ep.rx_bytes) || 0), 0);
 
   const handleModeChange = async (mode: LocalRoutingMode) => {
+    if (remoteOverride) return;
     setActionBusy(true);
     try {
-      await onConfigChange({ ...config, mode });
-      if (config.enabled && instanceId) {
+      const ok = await onConfigChange({ ...latestConfigRef.current, mode });
+      if (!ok) return;
+      if (enabled && instanceId) {
         await selectProxyGroupTarget(instanceId, '', '', mode).catch(() => {});
         await onRefreshRuntime();
       }
@@ -355,14 +512,17 @@ export function ProxyWorkspace({
   };
 
   const handleSelectCandidate = async (groupName: string, targetId: string) => {
+    if (remoteOverride) return;
     setActionBusy(true);
     try {
+      const latest = latestConfigRef.current;
       const next: LocalProxyConfig = {
-        ...config,
-        selectedTargets: { ...config.selectedTargets, [groupName]: targetId },
+        ...latest,
+        selectedTargets: { ...latest.selectedTargets, [groupName]: targetId },
       };
-      await onConfigChange(next);
-      if (config.enabled && instanceId) {
+      const ok = await onConfigChange(next);
+      if (!ok) return;
+      if (enabled && instanceId) {
         await selectProxyGroupTarget(instanceId, groupName, targetId).catch(() => {});
         await onRefreshRuntime();
       }
@@ -372,7 +532,7 @@ export function ProxyWorkspace({
   };
 
   const handleProbe = async () => {
-    if (!instanceId || !config.enabled) return;
+    if (!instanceId || !enabled) return;
     setProbing(true);
     try {
       await triggerProxyProbe(instanceId, activeGroup?.name);
@@ -409,73 +569,78 @@ export function ProxyWorkspace({
     setSubError('');
     try {
       if (editingSubId) {
-        const existing = config.subscriptions.find(item => item.id === editingSubId);
-        if (!existing) throw new Error('订阅不存在');
+        const existingInitial = latestConfigRef.current.subscriptions.find(item => item.id === editingSubId);
+        if (!existingInitial) throw new Error('订阅不存在');
         const trimmedInput = subInput.trim();
-        let updated: LocalSubscriptionProfile = {
-          ...existing,
-          name: subName.trim() || existing.name,
-          url: /^https?:\/\//i.test(trimmedInput) ? trimmedInput : existing.url,
-          excludeRegex: subExcludeRegex.trim(),
-        };
+        const trimmedName = subName.trim();
+        const trimmedExclude = subExcludeRegex.trim();
+        let parsed: Awaited<ReturnType<typeof parseOrFetchLocalSubscription>> | undefined;
         if (trimmedInput) {
-          const parsed = await parseOrFetchLocalSubscription(trimmedInput, subExcludeRegex.trim());
+          parsed = await parseOrFetchLocalSubscription(trimmedInput, trimmedExclude);
           if (parsed.endpoints.length === 0) {
             throw new Error('未解析出有效节点，请检查订阅链接或排除正则');
           }
+        }
+        const latest = latestConfigRef.current;
+        const existing = latest.subscriptions.find(item => item.id === editingSubId);
+        if (!existing) throw new Error('订阅不存在');
+        let updated: LocalSubscriptionProfile = {
+          ...existing,
+          name: trimmedName || existing.name,
+          url: /^https?:\/\//i.test(trimmedInput) ? trimmedInput : existing.url,
+          excludeRegex: trimmedExclude,
+        };
+        if (parsed) {
           updated = {
             ...updated,
             detectedFormat: parsed.detectedFormat,
             lastSyncedUnixMs: Date.now(),
             lastError: undefined,
-            endpoints: parsed.endpoints.map((ep, idx) => ({
-              ...ep,
-              id: `sub:${existing.id}:${idx}`,
-              enabled: true,
-            })),
+            endpoints: assignStableSubscriptionEndpoints(existing.id, parsed.endpoints),
             rules: parsed.rules.map((r, idx) => ({
               ...r,
               id: `sub:${existing.id}:rule:${idx}`,
             })),
           };
         }
-        await onConfigChange({
-          ...config,
-          subscriptions: config.subscriptions.map(item => (item.id === existing.id ? updated : item)),
+        const ok = await onConfigChange({
+          ...latest,
+          subscriptions: latest.subscriptions.map(item => (item.id === existing.id ? updated : item)),
         });
+        if (!ok) return;
         setSubDialogOpen(false);
         setEditingSubId(undefined);
         notice(`已更新订阅，共 ${updated.endpoints.length} 个节点`);
         return;
       }
 
-      const parsed = await parseOrFetchLocalSubscription(subInput.trim(), subExcludeRegex.trim());
+      const trimmedInput = subInput.trim();
+      const trimmedExclude = subExcludeRegex.trim();
+      const parsed = await parseOrFetchLocalSubscription(trimmedInput, trimmedExclude);
       if (parsed.endpoints.length === 0) {
         throw new Error('未解析出有效节点，请检查订阅链接或格式');
       }
+      const latest = latestConfigRef.current;
       const id = `profile-${Date.now()}`;
       const profile: LocalSubscriptionProfile = {
         id,
-        name: subName.trim() || `订阅 ${config.subscriptions.length + 1}`,
-        url: /^https?:\/\//i.test(subInput.trim()) ? subInput.trim() : '',
+        name: subName.trim() || `订阅 ${latest.subscriptions.length + 1}`,
+        url: /^https?:\/\//i.test(trimmedInput) ? trimmedInput : '',
         enabled: true,
-        excludeRegex: subExcludeRegex.trim(),
+        excludeRegex: trimmedExclude,
         detectedFormat: parsed.detectedFormat,
         lastSyncedUnixMs: Date.now(),
-        endpoints: parsed.endpoints.map((ep, idx) => ({
-          ...ep,
-          id: `sub:${id}:${idx}`,
-          enabled: true,
-        })),
+        endpoints: assignStableSubscriptionEndpoints(id, parsed.endpoints),
         rules: parsed.rules.map((r, idx) => ({
           ...r,
           id: `sub:${id}:rule:${idx}`,
         })),
       };
-      await onConfigChange({
-        ...config,
-        subscriptions: [...config.subscriptions, profile],
+      const ok = await onConfigChange({
+        ...latest,
+        subscriptions: [...latest.subscriptions, profile],
       });
+      if (!ok) return;
       setSubDialogOpen(false);
       setSubName('');
       setSubInput('');
@@ -505,65 +670,94 @@ export function ProxyWorkspace({
   };
 
   const handleConfirmDelete = async () => {
-    if (!pendingDelete) return;
+    if (!pendingDelete || actionBusy) return;
     const target = pendingDelete;
-    setPendingDelete(undefined);
-    if (target.kind === 'subscription') {
-      await onConfigChange({
-        ...config,
-        subscriptions: config.subscriptions.filter(item => item.id !== target.id),
-      });
-    } else if (target.kind === 'node') {
-      await onConfigChange({
-        ...config,
-        manualNodes: config.manualNodes.filter(item => item.id !== target.id),
-      });
-    } else {
-      await onConfigChange({
-        ...config,
-        groups: config.groups.filter(item => item.name !== target.name),
-      });
+    setActionBusy(true);
+    try {
+      const latest = latestConfigRef.current;
+      let ok = false;
+      if (target.kind === 'subscription') {
+        ok = await onConfigChange({
+          ...latest,
+          subscriptions: latest.subscriptions.filter(item => item.id !== target.id),
+        });
+      } else if (target.kind === 'node') {
+        ok = await onConfigChange({
+          ...latest,
+          manualNodes: latest.manualNodes.filter(item => item.id !== target.id),
+        });
+      } else {
+        const nextGroups = latest.groups.filter(item => item.name !== target.name);
+        ok = await onConfigChange({
+          ...latest,
+          groups: nextGroups,
+        });
+        if (ok) {
+          const nextTargets = [...nextGroups.map(g => g.name), 'DIRECT', 'REJECT'];
+          if (!nextTargets.includes(newRuleTarget)) {
+            setNewRuleTarget(nextTargets[0] ?? 'DIRECT');
+          }
+          if (selectedGroupName === target.name) {
+            setSelectedGroupName(nextGroups[0]?.name ?? 'PROXY');
+          }
+        }
+      }
+      if (ok) {
+        setPendingDelete(undefined);
+      }
+    } finally {
+      setActionBusy(false);
     }
   };
 
   const handleSyncSubscription = async (profile: LocalSubscriptionProfile) => {
+    if (syncingSubIdRef.current || syncingSubId || actionBusy) return;
     if (!profile.url) {
       notice('该配置为离线文本导入，无远程订阅链接', 'info');
       return;
     }
+    syncingSubIdRef.current = profile.id;
     setSyncingSubId(profile.id);
     try {
       const parsed = await parseOrFetchLocalSubscription(profile.url, profile.excludeRegex);
+      if (parsed.endpoints.length === 0) {
+        throw new Error('未解析出有效节点，已保留现有节点，请检查订阅链接或排除正则');
+      }
+      const latest = latestConfigRef.current;
+      const currentProfile = latest.subscriptions.find(item => item.id === profile.id);
+      if (!currentProfile) return;
       const updated: LocalSubscriptionProfile = {
-        ...profile,
+        ...currentProfile,
         detectedFormat: parsed.detectedFormat,
         lastSyncedUnixMs: Date.now(),
         lastError: undefined,
-        endpoints: parsed.endpoints.map((ep, idx) => ({
-          ...ep,
-          id: `sub:${profile.id}:${idx}`,
-          enabled: true,
-        })),
+        endpoints: assignStableSubscriptionEndpoints(profile.id, parsed.endpoints),
         rules: parsed.rules.map((r, idx) => ({
           ...r,
           id: `sub:${profile.id}:rule:${idx}`,
         })),
       };
-      await onConfigChange({
-        ...config,
-        subscriptions: config.subscriptions.map(item => (item.id === profile.id ? updated : item)),
+      const ok = await onConfigChange({
+        ...latest,
+        subscriptions: latest.subscriptions.map(item => (item.id === profile.id ? updated : item)),
       });
-      notice(`已更新 ${updated.endpoints.length} 个节点`);
+      if (ok) {
+        notice(`已更新 ${updated.endpoints.length} 个节点`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await onConfigChange({
-        ...config,
-        subscriptions: config.subscriptions.map(item =>
-          item.id === profile.id ? { ...item, lastError: msg } : item,
-        ),
-      });
+      const latest = latestConfigRef.current;
+      if (latest.subscriptions.some(item => item.id === profile.id)) {
+        await onConfigChange({
+          ...latest,
+          subscriptions: latest.subscriptions.map(item =>
+            item.id === profile.id ? { ...item, lastError: msg } : item,
+          ),
+        });
+      }
       notice(`订阅更新失败：${msg}`, 'error');
     } finally {
+      syncingSubIdRef.current = undefined;
       setSyncingSubId(undefined);
     }
   };
@@ -583,10 +777,12 @@ export function ProxyWorkspace({
         id: `manual:${Date.now()}-${idx}`,
         enabled: true,
       }));
-      await onConfigChange({
-        ...config,
-        manualNodes: [...config.manualNodes, ...imported],
+      const latest = latestConfigRef.current;
+      const ok = await onConfigChange({
+        ...latest,
+        manualNodes: [...latest.manualNodes, ...imported],
       });
+      if (!ok) return;
       setNodeDialogOpen(false);
       setUriText('');
       notice(`已导入 ${imported.length} 个节点`);
@@ -602,12 +798,15 @@ export function ProxyWorkspace({
     if (!nodeDraft.server.trim()) return;
     setActionBusy(true);
     try {
-      const ep = endpointFromDraft(nodeDraft);
-      const exists = config.manualNodes.some(item => item.id === ep.id);
+      const latest = latestConfigRef.current;
+      const existing = nodeDraft.id ? latest.manualNodes.find(item => item.id === nodeDraft.id) : undefined;
+      const ep = endpointFromDraft(nodeDraft, existing);
+      const exists = Boolean(existing);
       const manualNodes = exists
-        ? config.manualNodes.map(item => (item.id === ep.id ? ep : item))
-        : [...config.manualNodes, ep];
-      await onConfigChange({ ...config, manualNodes });
+        ? latest.manualNodes.map(item => (item.id === ep.id ? ep : item))
+        : [...latest.manualNodes, ep];
+      const ok = await onConfigChange({ ...latest, manualNodes });
+      if (!ok) return;
       setNodeDialogOpen(false);
       notice('节点已保存');
     } finally {
@@ -617,23 +816,35 @@ export function ProxyWorkspace({
 
   const handleAddRule = async (event: FormEvent) => {
     event.preventDefault();
-    if (!newRuleValue.trim()) return;
+    const trimmedValue = newRuleValue.trim();
+    if (!trimmedValue) return;
+    const ruleError = validateProxyRuleValue(newRuleType, trimmedValue);
+    if (ruleError) {
+      notice(ruleError, 'error');
+      return;
+    }
+    const latest = latestConfigRef.current;
+    const validTargets = [...latest.groups.map(g => g.name), 'DIRECT', 'REJECT'];
+    const target = validTargets.includes(newRuleTarget) ? newRuleTarget : (validTargets[0] ?? 'DIRECT');
     const rule: LocalProxyRule = {
       id: `rule-${Date.now()}`,
-      name: newRuleValue.trim(),
+      name: trimmedValue,
       enabled: true,
       matchType: newRuleType,
-      value: newRuleValue.trim(),
-      target: newRuleTarget || 'PROXY',
+      value: trimmedValue,
+      target,
     };
-    await onConfigChange({ ...config, rules: [rule, ...config.rules] });
-    setNewRuleValue('');
+    const ok = await onConfigChange({ ...latest, rules: [rule, ...latest.rules] });
+    if (ok) {
+      setNewRuleValue('');
+    }
   };
 
   const handleAddGroup = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newGroupName.trim();
-    if (!trimmed || config.groups.some(g => g.name === trimmed)) return;
+    const latest = latestConfigRef.current;
+    if (!trimmed || latest.groups.some(g => g.name === trimmed)) return;
     const group: LocalPolicyGroup = {
       name: trimmed,
       kind: newGroupKind,
@@ -641,18 +852,49 @@ export function ProxyWorkspace({
       latencyThresholdMs: Math.max(0, Number(newGroupThreshold) || 200),
       regionPriority: ['HK', 'TW', 'JP'],
     };
-    await onConfigChange({ ...config, groups: [...config.groups, group] });
-    setNewGroupName('');
-    setSelectedGroupName(trimmed);
+    const ok = await onConfigChange({ ...latest, groups: [...latest.groups, group] });
+    if (ok) {
+      setNewGroupName('');
+      setSelectedGroupName(trimmed);
+    }
   };
 
   const ruleTargets = [...config.groups.map(g => g.name), 'DIRECT', 'REJECT'];
+  const profileCount = remoteOverride
+    ? visibleNativeEndpoints.length + remoteExternalEndpoints.length
+    : visibleNativeEndpoints.length + config.subscriptions.length + config.manualNodes.length;
+  const rulesCount = remoteOverride
+    ? remoteOverrideRules.length + remoteRules.length
+    : config.rules.length;
 
   return (
     <div className="form-stack proxy-workspace">
+      {applyState === 'failed' && (
+        <Alert tone="error">
+          <strong>代理策略应用失败</strong>
+          {lastApplyError && <div className="entity-secondary mono">{lastApplyError}</div>}
+        </Alert>
+      )}
+      {applyState === 'degraded' && (
+        <Alert tone="warning">
+          <strong>代理处于降级运行状态</strong>
+          {lastApplyError && <div className="entity-secondary mono">{lastApplyError}</div>}
+        </Alert>
+      )}
+      {remoteOverride && (
+        <Alert tone="info">
+          <span>当前代理策略由控制器远程托管（只读）</span>
+        </Alert>
+      )}
+
       <Panel
-        title="本地代理"
-        action={<Status state={enabled ? 'online' : 'offline'} label={enabled ? '运行中' : '已关闭'} />}
+        title={remoteOverride ? '托管代理' : '本地代理'}
+        action={
+          <div className="actions">
+            {applyState === 'pending' && <Status state="connecting" label="同步中" />}
+            <Status state={enabled ? 'online' : 'offline'} label={enabled ? '运行中' : '已关闭'} />
+          </div>
+        }
       >
         <div className="client-metrics">
           <div>
@@ -674,8 +916,8 @@ export function ProxyWorkspace({
             {MODES.map(mode => (
               <Button
                 key={mode.id}
-                tone={config.mode === mode.id ? 'primary' : 'ghost'}
-                disabled={busy || actionBusy}
+                tone={effectiveMode === mode.id ? 'primary' : 'ghost'}
+                disabled={busy || actionBusy || remoteOverride}
                 onClick={() => void handleModeChange(mode.id)}
               >
                 {mode.label}
@@ -697,8 +939,8 @@ export function ProxyWorkspace({
       <Tabs
         items={[
           { id: 'nodes', label: '节点', count: allEndpoints.length },
-          { id: 'profiles', label: '配置', count: config.subscriptions.length + config.manualNodes.length },
-          { id: 'rules', label: '分流', count: config.rules.length },
+          { id: 'profiles', label: '配置', count: profileCount },
+          { id: 'rules', label: '分流', count: rulesCount },
           { id: 'connections', label: '连接', count: runtime?.connections?.length ?? 0 },
         ]}
         value={subTab}
@@ -715,23 +957,25 @@ export function ProxyWorkspace({
         allEndpoints.length === 0 ? (
           <Panel>
             <Empty
-              title="尚未导入代理节点"
+              title={remoteOverride ? '控制器尚未下发可用代理节点' : '尚未导入代理节点'}
               action={
-                <div className="proxy-profile-actions">
-                  <Button icon="plus" onClick={() => { setSubTab('profiles'); openAddSubscription(); }}>
-                    添加订阅
-                  </Button>
-                  <Button tone="ghost" icon="download" onClick={() => { setSubTab('profiles'); openAddNode('uri'); }}>
-                    添加节点
-                  </Button>
-                </div>
+                !remoteOverride ? (
+                  <div className="proxy-profile-actions">
+                    <Button icon="plus" onClick={() => { setSubTab('profiles'); openAddSubscription(); }}>
+                      添加订阅
+                    </Button>
+                    <Button tone="ghost" icon="download" onClick={() => { setSubTab('profiles'); openAddNode('uri'); }}>
+                      添加节点
+                    </Button>
+                  </div>
+                ) : undefined
               }
             />
           </Panel>
         ) : (
           <div className="form-stack">
             <div className="proxy-group-pills" role="tablist" aria-label="策略组">
-              {config.groups.map(group => (
+              {displayGroups.map(group => (
                 <Button
                   key={group.name}
                   tone={activeGroup?.name === group.name ? 'primary' : 'ghost'}
@@ -750,7 +994,7 @@ export function ProxyWorkspace({
                   const ep = endpointById.get(cid);
                   const rt = runtimeEndpointById.get(cid);
                   const isActive = activeTargetId === cid;
-                  const isGroupRef = config.groups.some(g => g.name === cid);
+                  const isGroupRef = displayGroups.some(g => g.name === cid);
                   const label = ep?.name ?? (cid === 'DIRECT' ? '直连' : cid === 'REJECT' ? '拒绝' : cid);
                   const badge = isGroupRef ? '策略组' : ep ? protocolBadge(ep) : cid;
                   const rttClass = latencyTone(rt?.rtt_ms, rt?.alive);
@@ -760,7 +1004,7 @@ export function ProxyWorkspace({
                       key={cid}
                       type="button"
                       className={`proxy-node-card ${isActive ? 'selected' : ''}`}
-                      disabled={busy || actionBusy}
+                      disabled={busy || actionBusy || remoteOverride}
                       onClick={() => activeGroup && void handleSelectCandidate(activeGroup.name, cid)}
                     >
                       <div className="proxy-node-card-top">
@@ -772,6 +1016,7 @@ export function ProxyWorkspace({
                       <div className="proxy-node-card-meta">
                         <span className="proxy-badge">{badge}</span>
                         {ep?.region && <span className="proxy-badge">{ep.region}</span>}
+                        {ep?.source_network_name && <span className="proxy-badge">{ep.source_network_name}</span>}
                         {ep?.external?.transport.network && ep.external.transport.network !== 'tcp' && (
                           <span className="proxy-badge">{ep.external.transport.network.toUpperCase()}</span>
                         )}
@@ -788,16 +1033,78 @@ export function ProxyWorkspace({
 
       {subTab === 'profiles' && (
         <div className="form-stack">
-          <div className="proxy-profile-actions">
-            <Button icon="plus" onClick={openAddSubscription}>
-              添加订阅
-            </Button>
-            <Button tone="ghost" icon="download" onClick={() => openAddNode('uri')}>
-              添加节点
-            </Button>
-          </div>
+          {!remoteOverride && (
+            <div className="proxy-profile-actions">
+              <Button icon="plus" onClick={openAddSubscription}>
+                添加订阅
+              </Button>
+              <Button tone="ghost" icon="download" onClick={() => openAddNode('uri')}>
+                添加节点
+              </Button>
+            </div>
+          )}
 
-          <Panel title="订阅配置">
+          <Panel title="组网原生节点">
+            {visibleNativeEndpoints.length === 0 ? (
+              <Empty title="暂无组网原生节点" />
+            ) : (
+              <div className="entity-list">
+                {visibleNativeEndpoints.map(ep => (
+                  <article className="entity-row" key={ep.id}>
+                    <div className="entity-name">
+                      <span className="connection-dot online" aria-hidden="true" />
+                      <span>
+                        <strong>{ep.name}</strong>
+                        <small className="mono">
+                          Vela
+                          {ep.region ? ` · ${ep.region}` : ''}
+                          {ep.source_network_name ? ` · ${ep.source_network_name}` : ''}
+                          {ep.native_l3?.public_endpoints?.[0]
+                            ? ` · ${ep.native_l3.public_endpoints[0]}`
+                            : ep.native_peer_ip
+                              ? ` · ${ep.native_peer_ip}`
+                              : ''}
+                        </small>
+                      </span>
+                    </div>
+                    <div className="proxy-node-card-meta">
+                      <span className="proxy-badge">Vela</span>
+                      {ep.region && <span className="proxy-badge">{ep.region}</span>}
+                      {ep.source_network_name && <span className="proxy-badge">{ep.source_network_name}</span>}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </Panel>
+
+          {remoteOverride ? (
+            <Panel title="控制器下发外部节点">
+              {remoteExternalEndpoints.length === 0 ? (
+                <Empty title="暂无外部代理节点" />
+              ) : (
+                <div className="entity-list">
+                  {remoteExternalEndpoints.map(ep => (
+                    <article className="entity-row" key={ep.id}>
+                      <div className="entity-name">
+                        <span className={`connection-dot ${ep.enabled ? 'online' : ''}`} aria-hidden="true" />
+                        <span>
+                          <strong>{ep.name}</strong>
+                          <small className="mono">
+                            {protocolBadge(ep)}
+                            {ep.region ? ` · ${ep.region}` : ''}
+                            {ep.external ? ` · ${ep.external.server}:${ep.external.port}` : ''}
+                          </small>
+                        </span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </Panel>
+          ) : (
+            <>
+              <Panel title="订阅配置">
             {config.subscriptions.length === 0 ? (
               <Empty title="暂无订阅配置" />
             ) : (
@@ -819,6 +1126,7 @@ export function ProxyWorkspace({
                         <Button
                           tone="ghost"
                           icon="refresh"
+                          disabled={busy || actionBusy || Boolean(syncingSubId)}
                           busy={syncingSubId === profile.id}
                           onClick={() => void handleSyncSubscription(profile)}
                         >
@@ -871,7 +1179,11 @@ export function ProxyWorkspace({
                         <small className="mono">
                           {protocolBadge(ep)}
                           {ep.region ? ` · ${ep.region}` : ''}
-                          {ep.external ? ` · ${ep.external.server}:${ep.external.port}` : ''}
+                          {ep.external
+                            ? ` · ${ep.external.server}:${ep.external.port}`
+                            : ep.native_l3?.public_endpoints?.[0]
+                              ? ` · ${ep.native_l3.public_endpoints[0]}`
+                              : ''}
                         </small>
                       </span>
                     </div>
@@ -898,13 +1210,128 @@ export function ProxyWorkspace({
               </div>
             )}
           </Panel>
+            </>
+          )}
         </div>
       )}
 
       {subTab === 'rules' && (
+        remoteOverride ? (
+          <div className="form-stack">
+            <Panel title="托管分流摘要">
+              <div className="proxy-node-card-meta">
+                <span className="proxy-badge">
+                  预设：{presetModeLabel(remotePolicy?.preset_mode)}
+                </span>
+                <span className="proxy-badge">
+                  兜底：{remotePolicy?.final_target || remotePolicy?.default_group || 'PROXY'}
+                </span>
+                <span className="proxy-badge">
+                  规则集：{remoteRuleSets.length}
+                </span>
+              </div>
+            </Panel>
+
+            {remoteOverrideRules.length > 0 && (
+              <Panel title="托管置顶覆盖规则">
+                <div className="entity-list">
+                  {remoteOverrideRules.map((rule, idx) => (
+                    <article className="entity-row" key={String(rule.id ?? idx)}>
+                      <div className="entity-name">
+                        <span>
+                          <strong className="mono">{describeRuleSpec(rule)}</strong>
+                          <small>
+                            {rule.name ? `${String(rule.name)} · ` : ''}
+                            -&gt; {rule.action === 'sub_rule' ? `SUB-RULE(${rule.sub_rule || '?'})` : String(rule.target || 'PROXY')}
+                          </small>
+                        </span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </Panel>
+            )}
+
+            <Panel title="托管分流规则">
+              {remoteRules.length === 0 ? (
+                <Empty title="暂无分流规则" />
+              ) : (
+                <div className="entity-list">
+                  {remoteRules.map((rule, idx) => (
+                    <article className="entity-row" key={String(rule.id ?? idx)}>
+                      <div className="entity-name">
+                        <span>
+                          <strong className="mono">{describeRuleSpec(rule)}</strong>
+                          <small>
+                            {rule.name ? `${String(rule.name)} · ` : ''}
+                            -&gt; {rule.action === 'sub_rule' ? `SUB-RULE(${rule.sub_rule || '?'})` : String(rule.target || 'PROXY')}
+                          </small>
+                        </span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </Panel>
+
+            {remoteRuleSets.length > 0 && (
+              <Panel title="托管规则集">
+                <div className="entity-list">
+                  {remoteRuleSets.map(rs => (
+                    <article className="entity-row" key={rs.tag}>
+                      <div className="entity-name">
+                        <span>
+                          <strong className="mono">{rs.tag}</strong>
+                          <small className="mono">
+                            {rs.format} · {formatDurationSecs(rs.update_interval_secs)}
+                            {rs.max_bytes ? ` · ${formatBytes(rs.max_bytes)}` : ''}
+                          </small>
+                        </span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </Panel>
+            )}
+
+            <Panel title="托管策略组">
+              {displayGroups.length === 0 ? (
+                <Empty title="暂无策略组" />
+              ) : (
+                <div className="entity-list">
+                  {displayGroups.map(group => (
+                    <article className="entity-row" key={group.name}>
+                      <div className="entity-name">
+                        <span>
+                          <strong>{group.name}</strong>
+                          <small>
+                            {GROUP_KINDS.find(k => k.id === group.kind)?.label ?? group.kind}
+                            {group.latencyThresholdMs > 0 ? ` · 阈值 ${group.latencyThresholdMs} ms` : ''}
+                          </small>
+                        </span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </Panel>
+          </div>
+        ) : (
         <div className="form-stack">
-          <Panel title="内置分流预设">
+          <Panel title="分流预设">
             <div className="form-stack">
+              <div className="proxy-mode-group proxy-preset-group" role="group" aria-label="分流预设">
+                {PRESET_MODES.map(preset => (
+                  <Button
+                    key={preset.id}
+                    tone={(config.presetMode ?? 'bypass_cn') === preset.id ? 'primary' : 'ghost'}
+                    disabled={busy || actionBusy}
+                    onClick={() => void onConfigChange(applyLocalProxyPreset(config, preset.id))}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
               <label className="check-row">
                 <input
                   type="checkbox"
@@ -912,6 +1339,7 @@ export function ProxyWorkspace({
                   onChange={event =>
                     void onConfigChange({
                       ...config,
+                      presetMode: 'custom',
                       presets: { ...config.presets, cnDirect: event.target.checked },
                     })
                   }
@@ -938,6 +1366,7 @@ export function ProxyWorkspace({
                   onChange={event =>
                     void onConfigChange({
                       ...config,
+                      presetMode: 'custom',
                       presets: { ...config.presets, overseasProxy: event.target.checked },
                     })
                   }
@@ -1061,6 +1490,7 @@ export function ProxyWorkspace({
             </div>
           </Panel>
         </div>
+        )
       )}
 
       {subTab === 'connections' && (
@@ -1090,7 +1520,13 @@ export function ProxyWorkspace({
                     <tr key={conn.id}>
                       <td className="mono">{conn.dst_host || conn.dst_ip}:{conn.dst_port}</td>
                       <td>{conn.matched_rule}</td>
-                      <td>{conn.outbound_id}</td>
+                      <td>
+                        {conn.outbound_kind === 'mesh' ? (
+                          <span className="pill">MESH</span>
+                        ) : (
+                          conn.outbound_id
+                        )}
+                      </td>
                       <td className="mono">
                         {RuntimeDisplay.formatQuantity(Number(conn.tx_bytes) || 0, true)} / {RuntimeDisplay.formatQuantity(Number(conn.rx_bytes) || 0, true)}
                       </td>
@@ -1486,13 +1922,13 @@ export function ProxyWorkspace({
               ? '删除节点'
               : '删除策略组'
         }
-        onClose={() => setPendingDelete(undefined)}
+        onClose={() => { if (!actionBusy) setPendingDelete(undefined); }}
         footer={
           <>
-            <Button tone="ghost" onClick={() => setPendingDelete(undefined)}>
+            <Button tone="ghost" disabled={actionBusy} onClick={() => setPendingDelete(undefined)}>
               取消
             </Button>
-            <Button tone="danger" onClick={() => void handleConfirmDelete()}>
+            <Button tone="danger" busy={actionBusy} onClick={() => void handleConfirmDelete()}>
               确认删除
             </Button>
           </>

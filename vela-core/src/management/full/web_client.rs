@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::{
-    Arc, Weak,
+    Arc, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
@@ -11,8 +11,9 @@ use url::Url;
 use vela_proto::{
     rpc_types::controller::BaseController,
     web::{
-        DeviceOsInfo, GetFeatureRequest, GetFeatureResponse, HeartbeatAuthState, HeartbeatRequest,
-        HeartbeatResponse, RuntimeControl, WebServerServiceClientFactory,
+        DeviceOsInfo, ExitEnforcementReport, GetFeatureRequest, GetFeatureResponse,
+        HeartbeatAuthState, HeartbeatRequest, HeartbeatResponse, RuntimeControl,
+        WebServerServiceClientFactory,
     },
 };
 
@@ -44,6 +45,42 @@ const MAX_HEARTBEAT_INTERVAL_MS: u32 = 60_000;
 const MIN_HEARTBEAT_TIMEOUT_MS: u32 = 5_000;
 const MAX_HEARTBEAT_TIMEOUT_MS: u32 = 120_000;
 const MIN_HEARTBEAT_TIMEOUT_MARGIN_MS: u32 = 5_000;
+const DEVICE_PROXY_SYNC_SCHEMA_VERSION: u32 = 2;
+
+pub type ExitEnforcementProvider =
+    Arc<dyn Fn() -> Vec<vela_proto::web::ExitEnforcementReport> + Send + Sync + 'static>;
+
+fn exit_enforcement_provider_slot() -> &'static parking_lot::RwLock<Option<ExitEnforcementProvider>>
+{
+    static PROVIDER: OnceLock<parking_lot::RwLock<Option<ExitEnforcementProvider>>> =
+        OnceLock::new();
+    PROVIDER.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+fn exit_enforcement_changed_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(0u64).0)
+}
+
+pub fn set_exit_enforcement_provider(provider: ExitEnforcementProvider) {
+    *exit_enforcement_provider_slot().write() = Some(provider);
+}
+
+#[cfg(test)]
+pub fn clear_exit_enforcement_provider() {
+    *exit_enforcement_provider_slot().write() = None;
+}
+
+pub fn notify_exit_enforcement_changed() {
+    exit_enforcement_changed_tx().send_modify(|generation| {
+        *generation = generation.wrapping_add(1);
+    });
+}
+
+fn collect_exit_enforcements() -> Vec<ExitEnforcementReport> {
+    let provider = exit_enforcement_provider_slot().read().clone();
+    provider.map(|provider| provider()).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HeartbeatPolicy {
@@ -929,12 +966,15 @@ fn build_heartbeat_request(
         support_port_forward_comments: true,
         support_proxy_policy_sync: true,
         support_proxy_compat: cfg!(feature = "proxy-packet"),
+        device_proxy_sync_schema_version: DEVICE_PROXY_SYNC_SCHEMA_VERSION,
+        exit_enforcements: collect_exit_enforcements(),
     }
 }
 
 async fn wait_for_next_heartbeat(
     backend: &dyn WebClientBackend,
     observed_generation: usize,
+    exit_enforcement_rx: &mut tokio::sync::watch::Receiver<u64>,
     policy: HeartbeatPolicy,
     elapsed: std::time::Duration,
 ) {
@@ -944,6 +984,11 @@ async fn wait_for_next_heartbeat(
     tokio::select! {
         _ = time::sleep(delay) => {}
         _ = backend.wait_for_instance_state_change(observed_generation) => {}
+        changed = exit_enforcement_rx.changed() => {
+            if changed.is_ok() {
+                let _ = exit_enforcement_rx.borrow_and_update();
+            }
+        }
     }
 }
 
@@ -981,12 +1026,14 @@ impl WebClientSession {
 
         tasks.spawn(async move {
             let mut heartbeat_policy = HeartbeatPolicy::default();
+            let mut exit_enforcement_rx = exit_enforcement_changed_tx().subscribe();
             loop {
                 let heartbeat_started_at = std::time::Instant::now();
                 let Some(controller) = controller.upgrade() else {
                     break;
                 };
                 let observed_generation = controller.backend.instance_state_generation();
+                let _ = exit_enforcement_rx.borrow_and_update();
                 let failed_network_instances = controller.backend.failed_instance_ids();
                 let running_network_instances = match controller.backend.instance_ids().await {
                     Ok(instance_ids) => {
@@ -1032,6 +1079,7 @@ impl WebClientSession {
                         wait_for_next_heartbeat(
                             controller.backend.as_ref(),
                             observed_generation,
+                            &mut exit_enforcement_rx,
                             heartbeat_policy,
                             heartbeat_started_at.elapsed(),
                         )
@@ -1252,18 +1300,90 @@ mod tests {
             interval: std::time::Duration::from_secs(60),
             timeout_ms: 65_000,
         };
+        let mut exit_rx = exit_enforcement_changed_tx().subscribe();
+        let _ = exit_rx.borrow_and_update();
 
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             wait_for_next_heartbeat(
                 &ImmediateStateChangeBackend,
                 0,
+                &mut exit_rx,
                 policy,
                 std::time::Duration::ZERO,
             ),
         )
         .await
         .expect("instance state change must wake heartbeat before its interval");
+    }
+
+    struct PendingStateChangeBackend;
+
+    #[async_trait]
+    impl WebClientBackend for PendingStateChangeBackend {
+        fn register(&self, _registry: &ServiceRegistry) {}
+
+        async fn instance_ids(&self) -> anyhow::Result<Vec<uuid::Uuid>> {
+            Ok(Vec::new())
+        }
+
+        fn failed_instance_ids(&self) -> Vec<uuid::Uuid> {
+            Vec::new()
+        }
+    }
+
+    static EXIT_ENFORCEMENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn exit_enforcement_change_wakes_heartbeat_and_populates_schema_v2() {
+        let _guard = EXIT_ENFORCEMENT_TEST_LOCK.lock().await;
+        clear_exit_enforcement_provider();
+        set_exit_enforcement_provider(Arc::new(|| {
+            vec![ExitEnforcementReport {
+                service_id: "exit-svc-1".to_owned(),
+                revocation_epoch: 4,
+                state: "active".to_owned(),
+                last_error: None,
+            }]
+        }));
+
+        let request = build_heartbeat_request(
+            &test_web_client_config(),
+            uuid::Uuid::new_v4(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(request.device_proxy_sync_schema_version, 2);
+        assert_eq!(request.exit_enforcements.len(), 1);
+        assert_eq!(request.exit_enforcements[0].service_id, "exit-svc-1");
+        assert_eq!(request.exit_enforcements[0].revocation_epoch, 4);
+        assert_eq!(request.exit_enforcements[0].state, "active");
+
+        let policy = HeartbeatPolicy {
+            interval: std::time::Duration::from_secs(60),
+            timeout_ms: 65_000,
+        };
+        let mut exit_rx = exit_enforcement_changed_tx().subscribe();
+        let _ = exit_rx.borrow_and_update();
+        let waiter = tokio::spawn(async move {
+            wait_for_next_heartbeat(
+                &PendingStateChangeBackend,
+                0,
+                &mut exit_rx,
+                policy,
+                std::time::Duration::ZERO,
+            )
+            .await;
+        });
+        tokio::task::yield_now().await;
+        notify_exit_enforcement_changed();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("exit enforcement change must wake heartbeat immediately")
+            .unwrap();
+
+        clear_exit_enforcement_provider();
     }
 
     #[test]

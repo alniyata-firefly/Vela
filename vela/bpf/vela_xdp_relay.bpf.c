@@ -66,11 +66,9 @@ static __always_inline int is_listen_port(const struct et_xdp_config *cfg, __be1
     __u32 n = cfg->num_ports;
     if (n > ET_MAX_LISTEN_PORTS)
         n = ET_MAX_LISTEN_PORTS;
-#pragma unroll
+#pragma clang loop unroll(full)
     for (int i = 0; i < ET_MAX_LISTEN_PORTS; i++) {
-        if ((__u32)i >= n)
-            break;
-        if (cfg->listen_ports[i] == port)
+        if ((__u32)i < n && cfg->listen_ports[i] == port)
             return 1;
     }
     return 0;
@@ -114,7 +112,11 @@ static __always_inline int is_valid_peer_mgr_packet(
 }
 
 static __always_inline int is_fastpath_data_type(const struct et_xdp_config *cfg, __u8 ptype) {
-    if (ptype == ET_PKT_DATA)
+    if (ptype == ET_PKT_DATA ||
+        ptype == ET_PKT_DATA_VNET ||
+        ptype == ET_PKT_FEC_SOURCE ||
+        ptype == ET_PKT_FEC_REPAIR ||
+        ptype == ET_PKT_FEC_FEEDBACK)
         return 1;
     if (cfg->allow_kcp && (ptype == ET_PKT_KCP_SRC || ptype == ET_PKT_KCP_DST))
         return 1;
@@ -176,6 +178,49 @@ static __always_inline void update_udp_csum_v6(
     udph->check = (res == 0) ? 0xffff : res;
 }
 
+static __always_inline void update_udp_csum_v4_to_v6(
+    struct udphdr *udph,
+    __u16 old_check,
+    __be32 old_saddr, __u32 new_saddr[4],
+    __be32 old_daddr, __u32 new_daddr[4],
+    __u32 old_ports, __u32 new_ports,
+    __u32 old_conn, __u32 new_conn,
+    __u32 old_pmw, __u32 new_pmw
+) {
+    __s64 csum = ~((__u32)old_check) & 0xffff;
+    csum = bpf_csum_diff(&old_saddr, 4, new_saddr, 16, csum);
+    csum = bpf_csum_diff(&old_daddr, 4, new_daddr, 16, csum);
+    csum = bpf_csum_diff(&old_ports, 4, &new_ports, 4, csum);
+    csum = bpf_csum_diff(&old_conn, 4, &new_conn, 4, csum);
+    csum = bpf_csum_diff(&old_pmw, 4, &new_pmw, 4, csum);
+    __sum16 res = csum_fold_helper(csum);
+    udph->check = (res == 0) ? 0xffff : res;
+}
+
+static __always_inline void update_udp_csum_v6_to_v4(
+    struct udphdr *udph,
+    __u16 old_check,
+    __u32 old_saddr[4], __be32 new_saddr,
+    __u32 old_daddr[4], __be32 new_daddr,
+    __u32 old_ports, __u32 new_ports,
+    __u32 old_conn, __u32 new_conn,
+    __u32 old_pmw, __u32 new_pmw
+) {
+    if (old_check == 0) {
+        udph->check = 0;
+        return;
+    }
+
+    __s64 csum = ~((__u32)old_check) & 0xffff;
+    csum = bpf_csum_diff(old_saddr, 16, &new_saddr, 4, csum);
+    csum = bpf_csum_diff(old_daddr, 16, &new_daddr, 4, csum);
+    csum = bpf_csum_diff(&old_ports, 4, &new_ports, 4, csum);
+    csum = bpf_csum_diff(&old_conn, 4, &new_conn, 4, csum);
+    csum = bpf_csum_diff(&old_pmw, 4, &new_pmw, 4, csum);
+    __sum16 res = csum_fold_helper(csum);
+    udph->check = (res == 0) ? 0xffff : res;
+}
+
 static __always_inline void learn_peer_v4(
     struct xdp_md *ctx,
     struct ethhdr *eth,
@@ -183,19 +228,27 @@ static __always_inline void learn_peer_v4(
     struct udphdr *udph,
     __u32 from_peer_id,
     __u32 conn_id,
+    int is_data,
     struct et_xdp_stats *st
 ) {
     if (from_peer_id == 0)
         return;
     struct et_route_entry *cur = bpf_map_lookup_elem(&route_map, &from_peer_id);
-    if (cur && cur->valid && cur->family == 4 &&
-        cur->conn_id == conn_id &&
-        cur->out_ifindex == ctx->ingress_ifindex &&
-        cur->dst_ip.v4 == iph->saddr &&
-        cur->dst_port == udph->source &&
-        cur->src_ip.v4 == iph->daddr &&
-        cur->src_port == udph->dest) {
-        return;
+    if (cur && cur->valid) {
+        if (cur->family == 6)
+            return;
+        if (cur->family == 4) {
+            if (cur->conn_id != conn_id && !is_data)
+                return;
+            if (cur->conn_id == conn_id &&
+                cur->out_ifindex == ctx->ingress_ifindex &&
+                cur->dst_ip.v4 == iph->saddr &&
+                cur->dst_port == udph->source &&
+                cur->src_ip.v4 == iph->daddr &&
+                cur->src_port == udph->dest) {
+                return;
+            }
+        }
     }
 
     struct et_route_entry entry = {};
@@ -221,6 +274,7 @@ static __always_inline void learn_peer_v6(
     struct udphdr *udph,
     __u32 from_peer_id,
     __u32 conn_id,
+    int is_data,
     struct et_xdp_stats *st
 ) {
     if (from_peer_id == 0)
@@ -230,16 +284,19 @@ static __always_inline void learn_peer_v6(
     __builtin_memcpy(daddr, &ip6h->daddr, 16);
 
     struct et_route_entry *cur = bpf_map_lookup_elem(&route_map, &from_peer_id);
-    if (cur && cur->valid && cur->family == 6 &&
-        cur->conn_id == conn_id &&
-        cur->out_ifindex == ctx->ingress_ifindex &&
-        cur->dst_port == udph->source &&
-        cur->src_port == udph->dest &&
-        cur->dst_ip.v6[0] == saddr[0] && cur->dst_ip.v6[1] == saddr[1] &&
-        cur->dst_ip.v6[2] == saddr[2] && cur->dst_ip.v6[3] == saddr[3] &&
-        cur->src_ip.v6[0] == daddr[0] && cur->src_ip.v6[1] == daddr[1] &&
-        cur->src_ip.v6[2] == daddr[2] && cur->src_ip.v6[3] == daddr[3]) {
-        return;
+    if (cur && cur->valid && cur->family == 6) {
+        if (cur->conn_id != conn_id && !is_data)
+            return;
+        if (cur->conn_id == conn_id &&
+            cur->out_ifindex == ctx->ingress_ifindex &&
+            cur->dst_port == udph->source &&
+            cur->src_port == udph->dest &&
+            cur->dst_ip.v6[0] == saddr[0] && cur->dst_ip.v6[1] == saddr[1] &&
+            cur->dst_ip.v6[2] == saddr[2] && cur->dst_ip.v6[3] == saddr[3] &&
+            cur->src_ip.v6[0] == daddr[0] && cur->src_ip.v6[1] == daddr[1] &&
+            cur->src_ip.v6[2] == daddr[2] && cur->src_ip.v6[3] == daddr[3]) {
+            return;
+        }
     }
 
     struct et_route_entry entry = {};
@@ -321,7 +378,8 @@ static __always_inline int xdp_handle_v4(
 
     if (cfg->auto_learn && pm->forward_counter <= 1 && from_peer_id != cfg->my_peer_id &&
         pm->packet_type != ET_PKT_PONG) {
-        learn_peer_v4(ctx, eth, iph, udph, from_peer_id, uh->conn_id, st);
+        learn_peer_v4(ctx, eth, iph, udph, from_peer_id, uh->conn_id,
+                      is_fastpath_data_type(cfg, pm->packet_type), st);
     }
 
     if (!cfg->enabled) {
@@ -345,6 +403,91 @@ static __always_inline int xdp_handle_v4(
     if (!rt || !rt->valid) {
         st->pass_miss++;
         return XDP_PASS;
+    }
+    if (rt->family == 6) {
+        if (udph->check == 0) {
+            st->pass_family_mismatch++;
+            return XDP_PASS;
+        }
+        __u16 udp_len = bpf_ntohs(udph->len);
+        if (cfg->max_v6_udp_len == 0 || udp_len > cfg->max_v6_udp_len) {
+            st->pass_family_mismatch++;
+            return XDP_PASS;
+        }
+
+        struct et_route_entry route = *rt;
+        __be32 old_s = iph->saddr;
+        __be32 old_d = iph->daddr;
+        __u16 old_udp_csum = udph->check;
+
+        __u32 old_ports = 0, new_ports = 0;
+        __builtin_memcpy(&old_ports, &udph->source, 4);
+        __u16 nsp = route.src_port;
+        __u16 ndp = route.dst_port;
+        __u8 np_bytes[4];
+        __builtin_memcpy(np_bytes, &nsp, 2);
+        __builtin_memcpy(np_bytes + 2, &ndp, 2);
+        __builtin_memcpy(&new_ports, np_bytes, 4);
+
+        __u32 old_conn = uh->conn_id;
+        __u32 new_conn = route.conn_id;
+
+        __u32 old_pmw = 0, new_pmw = 0;
+        __builtin_memcpy(&old_pmw, &pm->packet_type, 4);
+        __u8 new_flags = pm->flags;
+        __u8 new_fc = pm->forward_counter;
+        if (new_fc > 2 && (new_flags & ET_FLAG_LATENCY_FIRST))
+            new_flags &= ~ET_FLAG_LATENCY_FIRST;
+        new_fc += 1;
+        __u8 pm_bytes[4] = { pm->packet_type, new_flags, new_fc, pm->reserved };
+        __builtin_memcpy(&new_pmw, pm_bytes, 4);
+
+        if (bpf_xdp_adjust_head(ctx, -20) < 0) {
+            st->tx_errors++;
+            return XDP_PASS;
+        }
+
+        data = (void *)(long)ctx->data;
+        data_end = (void *)(long)ctx->data_end;
+        struct ethhdr *new_eth = data;
+        struct ipv6hdr *ip6h = (void *)(new_eth + 1);
+        struct udphdr *new_udph = (void *)(ip6h + 1);
+        struct et_udp_tunnel_hdr *new_uh = (void *)(new_udph + 1);
+        struct et_peer_mgr_hdr *new_pm = (void *)(new_uh + 1);
+        if ((void *)(new_pm + 1) > data_end) {
+            st->tx_errors++;
+            return XDP_DROP;
+        }
+
+        __builtin_memcpy(new_eth->h_dest, route.dst_mac, 6);
+        __builtin_memcpy(new_eth->h_source, route.src_mac, 6);
+        new_eth->h_proto = bpf_htons(ETH_P_IPV6);
+
+        __builtin_memset(ip6h, 0, sizeof(*ip6h));
+        ip6h->version = 6;
+        ip6h->payload_len = bpf_htons(udp_len);
+        ip6h->nexthdr = IPPROTO_UDP;
+        ip6h->hop_limit = 64;
+        __builtin_memcpy(&ip6h->saddr, route.src_ip.v6, 16);
+        __builtin_memcpy(&ip6h->daddr, route.dst_ip.v6, 16);
+
+        new_udph->source = route.src_port;
+        new_udph->dest = route.dst_port;
+        new_uh->conn_id = new_conn;
+        __builtin_memcpy(&new_pm->packet_type, &new_pmw, 4);
+
+        update_udp_csum_v4_to_v6(
+            new_udph, old_udp_csum,
+            old_s, route.src_ip.v6,
+            old_d, route.dst_ip.v6,
+            old_ports, new_ports,
+            old_conn, new_conn,
+            old_pmw, new_pmw
+        );
+
+        st->fwd_v6_pkts++;
+        st->fwd_v6_bytes += sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + (__u64)udp_len;
+        return emit_packet(ctx, route.out_ifindex, st);
     }
     if (rt->family != 4) {
         st->pass_family_mismatch++;
@@ -447,7 +590,8 @@ static __always_inline int xdp_handle_v6(
 
     if (cfg->auto_learn && pm->forward_counter <= 1 && from_peer_id != cfg->my_peer_id &&
         pm->packet_type != ET_PKT_PONG) {
-        learn_peer_v6(ctx, eth, ip6h, udph, from_peer_id, uh->conn_id, st);
+        learn_peer_v6(ctx, eth, ip6h, udph, from_peer_id, uh->conn_id,
+                      is_fastpath_data_type(cfg, pm->packet_type), st);
     }
 
     if (!cfg->enabled) {
@@ -471,6 +615,93 @@ static __always_inline int xdp_handle_v6(
     if (!rt || !rt->valid) {
         st->pass_miss++;
         return XDP_PASS;
+    }
+    if (rt->family == 4) {
+        __u16 udp_len = bpf_ntohs(udph->len);
+        if (udp_len > 65535 - sizeof(struct iphdr)) {
+            st->pass_family_mismatch++;
+            return XDP_PASS;
+        }
+
+        struct et_route_entry route = *rt;
+        __u32 old_s[4], old_d[4];
+        __builtin_memcpy(old_s, &ip6h->saddr, 16);
+        __builtin_memcpy(old_d, &ip6h->daddr, 16);
+        __u16 old_udp_csum = udph->check;
+
+        __u32 old_ports = 0, new_ports = 0;
+        __builtin_memcpy(&old_ports, &udph->source, 4);
+        __u16 nsp = route.src_port;
+        __u16 ndp = route.dst_port;
+        __u8 np_bytes[4];
+        __builtin_memcpy(np_bytes, &nsp, 2);
+        __builtin_memcpy(np_bytes + 2, &ndp, 2);
+        __builtin_memcpy(&new_ports, np_bytes, 4);
+
+        __u32 old_conn = uh->conn_id;
+        __u32 new_conn = route.conn_id;
+
+        __u32 old_pmw = 0, new_pmw = 0;
+        __builtin_memcpy(&old_pmw, &pm->packet_type, 4);
+        __u8 new_flags = pm->flags;
+        __u8 new_fc = pm->forward_counter;
+        if (new_fc > 2 && (new_flags & ET_FLAG_LATENCY_FIRST))
+            new_flags &= ~ET_FLAG_LATENCY_FIRST;
+        new_fc += 1;
+        __u8 pm_bytes[4] = { pm->packet_type, new_flags, new_fc, pm->reserved };
+        __builtin_memcpy(&new_pmw, pm_bytes, 4);
+
+        if (bpf_xdp_adjust_head(ctx, 20) < 0) {
+            st->tx_errors++;
+            return XDP_PASS;
+        }
+
+        data = (void *)(long)ctx->data;
+        data_end = (void *)(long)ctx->data_end;
+        struct ethhdr *new_eth = data;
+        struct iphdr *iph = (void *)(new_eth + 1);
+        struct udphdr *new_udph = (void *)(iph + 1);
+        struct et_udp_tunnel_hdr *new_uh = (void *)(new_udph + 1);
+        struct et_peer_mgr_hdr *new_pm = (void *)(new_uh + 1);
+        if ((void *)(new_pm + 1) > data_end) {
+            st->tx_errors++;
+            return XDP_DROP;
+        }
+
+        __builtin_memcpy(new_eth->h_dest, route.dst_mac, 6);
+        __builtin_memcpy(new_eth->h_source, route.src_mac, 6);
+        new_eth->h_proto = bpf_htons(ETH_P_IP);
+
+        __builtin_memset(iph, 0, sizeof(*iph));
+        iph->version = 4;
+        iph->ihl = 5;
+        iph->tos = 0;
+        iph->tot_len = bpf_htons((__u16)(sizeof(struct iphdr) + udp_len));
+        iph->id = 0;
+        iph->frag_off = bpf_htons(0x4000);
+        iph->ttl = 64;
+        iph->protocol = IPPROTO_UDP;
+        iph->saddr = route.src_ip.v4;
+        iph->daddr = route.dst_ip.v4;
+        update_ipv4_hdr_csum(iph);
+
+        new_udph->source = route.src_port;
+        new_udph->dest = route.dst_port;
+        new_uh->conn_id = new_conn;
+        __builtin_memcpy(&new_pm->packet_type, &new_pmw, 4);
+
+        update_udp_csum_v6_to_v4(
+            new_udph, old_udp_csum,
+            old_s, route.src_ip.v4,
+            old_d, route.dst_ip.v4,
+            old_ports, new_ports,
+            old_conn, new_conn,
+            old_pmw, new_pmw
+        );
+
+        st->fwd_v4_pkts++;
+        st->fwd_v4_bytes += sizeof(struct ethhdr) + sizeof(struct iphdr) + (__u64)udp_len;
+        return emit_packet(ctx, route.out_ifindex, st);
     }
     if (rt->family != 6) {
         st->pass_family_mismatch++;

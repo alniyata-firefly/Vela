@@ -277,19 +277,21 @@ pub fn parse_quic_initial_dcid(data: &[u8]) -> Option<Vec<u8>> {
     if dcid_len == 0 || dcid_len > QUIC_MAX_CID_LEN {
         return None;
     }
-    let dcid_start = 6;
-    let dcid_end = dcid_start + dcid_len;
+    let dcid_start: usize = 6;
+    let dcid_end = dcid_start.checked_add(dcid_len)?;
     let dcid = data.get(dcid_start..dcid_end)?;
 
     let scid_len = usize::from(*data.get(dcid_end)?);
     if scid_len > QUIC_MAX_CID_LEN {
         return None;
     }
-    let token_len_offset = dcid_end + 1 + scid_len;
+    let token_len_offset = dcid_end.checked_add(1)?.checked_add(scid_len)?;
     let (token_len, token_len_size) = parse_quic_varint(data.get(token_len_offset..)?)?;
-    let packet_len_offset = token_len_offset + token_len_size + usize::try_from(token_len).ok()?;
+    let packet_len_offset = token_len_offset
+        .checked_add(token_len_size)?
+        .checked_add(usize::try_from(token_len).ok()?)?;
     let (packet_len, packet_len_size) = parse_quic_varint(data.get(packet_len_offset..)?)?;
-    let packet_offset = packet_len_offset + packet_len_size;
+    let packet_offset = packet_len_offset.checked_add(packet_len_size)?;
     if packet_len == 0
         || data.len().saturating_sub(packet_offset) < usize::try_from(packet_len).ok()?
     {

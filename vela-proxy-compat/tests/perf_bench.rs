@@ -50,6 +50,8 @@ fn build_50_node_router() -> PolicyRouter {
                 None
             },
             native_member_id: None,
+            source_network_id: None,
+            source_network_name: None,
             native_l3: None,
             external: None,
             weight: 1,
@@ -77,37 +79,34 @@ fn build_50_node_router() -> PolicyRouter {
             region_priority: vec!["HK".to_owned(), "TW".to_owned(), "JP".to_owned()],
         }],
         rules: vec![
-            RuleSpec {
-                id: "r1".to_owned(),
-                name: "cn".to_owned(),
-                enabled: true,
-                condition: RuleCondition::DomainSuffix {
+            RuleSpec::legacy(
+                "r1",
+                "cn",
+                RuleCondition::DomainSuffix {
                     values: vec![
                         "baidu.com".to_owned(),
                         "qq.com".to_owned(),
                         "bilibili.com".to_owned(),
                     ],
                 },
-                target: "DIRECT".to_owned(),
-            },
-            RuleSpec {
-                id: "r2".to_owned(),
-                name: "ad".to_owned(),
-                enabled: true,
-                condition: RuleCondition::DomainSuffix {
+                "DIRECT",
+            ),
+            RuleSpec::legacy(
+                "r2",
+                "ad",
+                RuleCondition::DomainSuffix {
                     values: vec!["ads.example.com".to_owned()],
                 },
-                target: "REJECT".to_owned(),
-            },
-            RuleSpec {
-                id: "r3".to_owned(),
-                name: "overseas".to_owned(),
-                enabled: true,
-                condition: RuleCondition::DomainSuffix {
+                "REJECT",
+            ),
+            RuleSpec::legacy(
+                "r3",
+                "overseas",
+                RuleCondition::DomainSuffix {
                     values: vec!["google.com".to_owned(), "github.com".to_owned()],
                 },
-                target: "PROXY".to_owned(),
-            },
+                "PROXY",
+            ),
         ],
         ..Default::default()
     };
@@ -140,8 +139,7 @@ fn bench_01_policy_router_and_fakeip_l3_nat() {
         src_port: 51234,
         dst_port: 443,
         domain: Some("www.google.com".to_owned()),
-        process_name: None,
-        app_package: None,
+        ..Default::default()
     };
 
     // Simulate 100,000 outbound packets on an established flow.

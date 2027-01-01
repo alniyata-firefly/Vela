@@ -12,17 +12,31 @@ use nix::libc;
 
 /* RTNETLINK message types & flags */
 const RTM_SETLINK: u16 = 19;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
 const RTM_NEWQDISC: u16 = 36;
 const RTM_NEWTFILTER: u16 = 44;
 const RTM_DELTFILTER: u16 = 45;
 
 const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_EXCL: u16 = 0x200;
+const NLM_F_DUMP: u16 = 0x300;
 const NLM_F_CREATE: u16 = 0x400;
 const NLA_F_NESTED: u16 = 1 << 15;
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+/* IPv6 routing constants (linux/rtnetlink.h) */
+const RT_TABLE_MAIN: u8 = 254;
+const RTN_UNICAST: u8 = 1;
+const RTPROT_RA: u8 = 9;
+const RTA_OIF: u16 = 4;
+const RTA_METRICS: u16 = 8;
+const RTAX_MTU: u16 = 2;
+const IPV6_MIN_LINK_MTU: u32 = 1280;
 
 /* XDP link attributes (linux/if_link.h) */
 const IFLA_XDP: u16 = 43;
@@ -32,9 +46,11 @@ const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1 << 0;
 const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
 
 /* TC clsact / cls_bpf constants (linux/pkt_sched.h & linux/pkt_cls.h) */
+const TC_H_ROOT: u32 = 0xffff_ffff;
 const TC_H_CLSACT: u32 = 0xffff_fff1;
 const TC_H_CLSACT_HANDLE: u32 = 0xffff_0000;
 const TC_H_CLSACT_INGRESS: u32 = 0xffff_fff2;
+const TC_H_CLSACT_EGRESS: u32 = 0xffff_fff3;
 const TCA_KIND: u16 = 1;
 const TCA_OPTIONS: u16 = 2;
 const TCA_BPF_FD: u16 = 6;
@@ -281,4 +297,207 @@ pub(crate) fn tc_detach_ingress_bpf(ifindex: i32, prio: u16, handle: u32) -> io:
         }
         Err(err) => Err(err),
     }
+}
+
+/// Attaches a `cls_bpf` direct-action egress filter to `clsact` on `ifindex` (used for EDT pacing).
+pub(crate) fn tc_attach_egress_bpf(
+    ifindex: i32,
+    prog_fd: i32,
+    prio: u16,
+    handle: u32,
+    name: &str,
+) -> io::Result<()> {
+    tc_ensure_clsact(ifindex)?;
+    let mut nl = NlMsgBuf::new(
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        6,
+    );
+    push_tcmsg(
+        &mut nl,
+        ifindex,
+        handle,
+        TC_H_CLSACT_EGRESS,
+        tc_filter_info(prio),
+    );
+    nl.push_nla(TCA_KIND, b"bpf\0");
+    let opts = nl.start_nested(TCA_OPTIONS);
+    nl.push_nla(TCA_BPF_FD, &prog_fd.to_ne_bytes());
+    let mut cname = name.as_bytes().to_vec();
+    cname.push(0);
+    nl.push_nla(TCA_BPF_NAME, &cname);
+    nl.push_nla(TCA_BPF_FLAGS, &TCA_BPF_FLAG_ACT_DIRECT.to_ne_bytes());
+    nl.end_nested(opts);
+    netlink_exchange(&nl.finish())
+}
+
+/// Removes ONLY Vela's own `(prio, handle)` egress filter.
+pub(crate) fn tc_detach_egress_bpf(ifindex: i32, prio: u16, handle: u32) -> io::Result<()> {
+    let mut nl = NlMsgBuf::new(RTM_DELTFILTER, NLM_F_REQUEST | NLM_F_ACK, 7);
+    push_tcmsg(
+        &mut nl,
+        ifindex,
+        handle,
+        TC_H_CLSACT_EGRESS,
+        tc_filter_info(prio),
+    );
+    nl.push_nla(TCA_KIND, b"bpf\0");
+    match netlink_exchange(&nl.finish()) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT) | Some(libc::EINVAL) | Some(libc::ENODEV)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Replaces the root qdisc on `ifindex` with `fq` (required for EDT `bpf_skb_set_tstamp` pacing).
+pub(crate) fn tc_ensure_root_fq(ifindex: i32) -> io::Result<()> {
+    let mut nl = NlMsgBuf::new(
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        8,
+    );
+    push_tcmsg(&mut nl, ifindex, 0, TC_H_ROOT, 0);
+    nl.push_nla(TCA_KIND, b"fq\0");
+    netlink_exchange(&nl.finish())
+}
+
+fn parse_rtax_mtu(metrics_payload: &[u8]) -> Option<u32> {
+    let mut off = 0usize;
+    while off + 4 <= metrics_payload.len() {
+        let len = u16::from_ne_bytes(metrics_payload[off..off + 2].try_into().ok()?) as usize;
+        let kind =
+            u16::from_ne_bytes(metrics_payload[off + 2..off + 4].try_into().ok()?) & NLA_TYPE_MASK;
+        if len < 4 || off + len > metrics_payload.len() {
+            break;
+        }
+        if kind == RTAX_MTU && len >= 8 {
+            let mtu = u32::from_ne_bytes(metrics_payload[off + 4..off + 8].try_into().ok()?);
+            if mtu >= IPV6_MIN_LINK_MTU {
+                return Some(mtu);
+            }
+        }
+        off += align4(len);
+    }
+    None
+}
+
+/// Queries the kernel IPv6 main routing table via RTNETLINK (`RTM_GETROUTE` dump) and returns
+/// the minimum explicit `RTAX_MTU` (`>= 1280`) across default or RA routes bound to `ifindices`.
+pub(crate) fn query_ipv6_route_min_mtu(ifindices: &[i32]) -> io::Result<Option<u32>> {
+    if ifindices.is_empty() {
+        return Ok(None);
+    }
+
+    let mut nl = NlMsgBuf::new(RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 9);
+    // struct rtmsg (12 bytes): family=AF_INET6, rest 0 (dump all IPv6 routes, filter in parser).
+    let mut rtmsg = [0u8; 12];
+    rtmsg[0] = libc::AF_INET6 as u8;
+    nl.push_bytes(&rtmsg);
+    let req = nl.finish();
+
+    let fd = open_rtnetlink()?;
+    let mut dst: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    dst.nl_family = libc::AF_NETLINK as u16;
+    let sent = unsafe {
+        libc::sendto(
+            fd.as_raw_fd(),
+            req.as_ptr().cast(),
+            req.len(),
+            0,
+            (&dst as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut min_mtu: Option<u32> = None;
+    let mut rx = vec![0u8; 16384];
+    loop {
+        let n = unsafe { libc::recv(fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        let mut done = false;
+        while off + 16 <= n {
+            let msg_len = u32::from_ne_bytes(rx[off..off + 4].try_into().unwrap()) as usize;
+            let msg_type = u16::from_ne_bytes(rx[off + 4..off + 6].try_into().unwrap());
+            if msg_len < 16 || off + msg_len > n {
+                break;
+            }
+            if msg_type == NLMSG_DONE {
+                done = true;
+                break;
+            }
+            if msg_type == NLMSG_ERROR {
+                if msg_len >= 20 {
+                    let err = i32::from_ne_bytes(rx[off + 16..off + 20].try_into().unwrap());
+                    if err != 0 {
+                        return Err(io::Error::from_raw_os_error(-err));
+                    }
+                }
+                done = true;
+                break;
+            }
+            if msg_type == RTM_NEWROUTE && msg_len >= 28 {
+                let rtm = &rx[off + 16..off + 28];
+                let family = rtm[0];
+                let dst_len = rtm[1];
+                let table = rtm[4];
+                let protocol = rtm[5];
+                let rtype = rtm[7];
+
+                if family == libc::AF_INET6 as u8
+                    && table == RT_TABLE_MAIN
+                    && rtype == RTN_UNICAST
+                    && (dst_len == 0 || protocol == RTPROT_RA)
+                {
+                    let attrs = &rx[off + 28..off + msg_len];
+                    let mut aoff = 0usize;
+                    let mut route_oif: Option<i32> = None;
+                    let mut route_mtu: Option<u32> = None;
+                    while aoff + 4 <= attrs.len() {
+                        let alen =
+                            u16::from_ne_bytes(attrs[aoff..aoff + 2].try_into().unwrap()) as usize;
+                        let akind =
+                            u16::from_ne_bytes(attrs[aoff + 2..aoff + 4].try_into().unwrap())
+                                & NLA_TYPE_MASK;
+                        if alen < 4 || aoff + alen > attrs.len() {
+                            break;
+                        }
+                        let payload = &attrs[aoff + 4..aoff + alen];
+                        if akind == RTA_OIF && payload.len() >= 4 {
+                            route_oif = Some(i32::from_ne_bytes(payload[0..4].try_into().unwrap()));
+                        } else if akind == RTA_METRICS {
+                            route_mtu = parse_rtax_mtu(payload);
+                        }
+                        aoff += align4(alen);
+                    }
+                    if let (Some(oif), Some(mtu)) = (route_oif, route_mtu)
+                        && ifindices.contains(&oif)
+                    {
+                        min_mtu = Some(min_mtu.map_or(mtu, |cur| cur.min(mtu)));
+                    }
+                }
+            }
+            off += align4(msg_len);
+        }
+        if done {
+            break;
+        }
+    }
+    Ok(min_mtu)
 }

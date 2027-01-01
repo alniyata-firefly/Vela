@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-rollback-reconfigure-vpn"
+description = "Enables the rollback_reconfigure_vpn command without any pre-configured scope."
+commands.allow = ["rollback_reconfigure_vpn"]
+
+[[permission]]
+identifier = "deny-rollback-reconfigure-vpn"
+description = "Denies the rollback_reconfigure_vpn command without any pre-configured scope."
+commands.deny = ["rollback_reconfigure_vpn"]

@@ -289,7 +289,7 @@ pub mod instance {
             use crate::proto::common::NatType;
             let mut ret = NatType::Unknown;
             if let Some(r) = &self.route.clone().unwrap_or_default().stun_info {
-                ret = NatType::try_from(r.udp_nat_type).unwrap();
+                ret = NatType::try_from(r.udp_nat_type).unwrap_or(NatType::Unknown);
             }
             format!("{:?}", ret)
         }
@@ -416,8 +416,9 @@ mod tests {
 
     use super::instance::{PeerConnInfo, PeerInfo, PeerRoutePair};
     use super::manage::{
-        ListNetworkInstanceRequest, ListNetworkInstanceResponse, WebClientService,
-        WebClientServiceClient, WebClientServiceDescriptor, WebClientServiceMethodDescriptor,
+        ListNetworkInstanceRequest, ListNetworkInstanceResponse, ProxyPolicyRpcDescriptor,
+        ProxyPolicyRpcMethodDescriptor, WebClientService, WebClientServiceClient,
+        WebClientServiceDescriptor, WebClientServiceMethodDescriptor,
     };
     use crate::proto::common::Uuid;
     use crate::proto::rpc_types::controller::BaseController;
@@ -593,6 +594,79 @@ mod tests {
     }
 
     #[test]
+    fn proxy_policy_rpc_methods_preserve_wire_indices_and_append_device_proxy_sync() {
+        use crate::rpc_types::descriptor::MethodDescriptor as _;
+
+        let expected = [
+            (
+                1u8,
+                ProxyPolicyRpcMethodDescriptor::SyncProxyPolicy,
+                "sync_proxy_policy",
+                "SyncProxyPolicy",
+            ),
+            (
+                2u8,
+                ProxyPolicyRpcMethodDescriptor::QueryProxyRuntime,
+                "query_proxy_runtime",
+                "QueryProxyRuntime",
+            ),
+            (
+                3u8,
+                ProxyPolicyRpcMethodDescriptor::SelectProxyGroupTarget,
+                "select_proxy_group_target",
+                "SelectProxyGroupTarget",
+            ),
+            (
+                4u8,
+                ProxyPolicyRpcMethodDescriptor::TriggerProxyProbe,
+                "trigger_proxy_probe",
+                "TriggerProxyProbe",
+            ),
+            (
+                5u8,
+                ProxyPolicyRpcMethodDescriptor::SyncDeviceProxyState,
+                "sync_device_proxy_state",
+                "SyncDeviceProxyState",
+            ),
+            (
+                6u8,
+                ProxyPolicyRpcMethodDescriptor::GetDeviceProxySyncState,
+                "get_device_proxy_sync_state",
+                "GetDeviceProxySyncState",
+            ),
+            (
+                7u8,
+                ProxyPolicyRpcMethodDescriptor::SaveLocalProxyBaseline,
+                "save_local_proxy_baseline",
+                "SaveLocalProxyBaseline",
+            ),
+        ];
+
+        let methods = ProxyPolicyRpcDescriptor.methods();
+        assert_eq!(methods.len(), expected.len());
+        for (method, (index, variant, name, proto_name)) in methods.iter().zip(expected) {
+            assert_eq!(*method, variant);
+            assert_eq!(method.index(), index);
+            assert_eq!(variant as u8, index);
+            assert_eq!(method.name(), name);
+            assert_eq!(method.proto_name(), proto_name);
+            assert_eq!(
+                ProxyPolicyRpcMethodDescriptor::try_from(index).unwrap(),
+                variant
+            );
+        }
+
+        assert!(matches!(
+            ProxyPolicyRpcMethodDescriptor::try_from(0),
+            Err(Error::InvalidMethodIndex(0, _))
+        ));
+        assert!(matches!(
+            ProxyPolicyRpcMethodDescriptor::try_from(8),
+            Err(Error::InvalidMethodIndex(8, _))
+        ));
+    }
+
+    #[test]
     fn interface_inventory_json_preserves_unknown_state_and_prefixes() {
         let inventory = super::manage::GetNetworkInterfacesResponse {
             supports_manual_uplink_config: Some(true),
@@ -738,5 +812,23 @@ mod tests {
 
         let unknown_json = serde_json::to_value(unknown).unwrap();
         assert_eq!(unknown_json["route"]["stun_info"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn peer_route_pair_get_udp_nat_type_handles_unknown_enum_value() {
+        use super::instance::Route;
+        use crate::proto::common::StunInfo;
+
+        let pair = PeerRoutePair {
+            route: Some(Route {
+                stun_info: Some(StunInfo {
+                    udp_nat_type: 9999,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(pair.get_udp_nat_type(), "Unknown");
     }
 }

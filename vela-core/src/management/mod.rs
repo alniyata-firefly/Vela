@@ -20,7 +20,8 @@ use vela_proto::api::config::ConfigRpcServer;
 use vela_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
 
 pub use crate::instance::manager::{
-    ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager, ProcessRuntimeProvider,
+    ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager, InstanceOwner,
+    ProcessRuntimeProvider,
 };
 #[cfg(all(feature = "management", target_os = "wasi"))]
 pub(crate) use forwarded_rpc::{
@@ -33,11 +34,13 @@ pub(crate) use full::register_web_client_rpc;
 #[cfg(feature = "web-client")]
 pub use full::{
     ConfigFileStorage, ConfigPatchPersistence, ConfigServerEndpoint, ConfigServerEndpoints,
-    InstanceMutationHooks, InstanceMutationResult, ProcessManagement, ProcessManagementRpc,
-    ProxyPolicyHandler, ProxyPolicyManagementRpc, UnsupportedConfigFileStorage, WebClient,
-    WebClientConfig, WebClientConnectionState, apply_config_patch, config_source_from_rpc,
-    config_source_to_rpc, get_proxy_policy_handler, network_instance_running_info,
-    register_proxy_policy_handler, unregister_proxy_policy_handler,
+    DeviceProxyManagerHook, ExitEnforcementProvider, InstanceMutationHooks, InstanceMutationResult,
+    LOCAL_PROXY_INSTANCE_ID, ProcessManagement, ProcessManagementRpc, ProxyPolicyHandler,
+    ProxyPolicyManagementRpc, UnsupportedConfigFileStorage, WebClient, WebClientConfig,
+    WebClientConnectionState, apply_config_patch, config_source_from_rpc, config_source_to_rpc,
+    get_device_proxy_manager, get_proxy_policy_handler, is_local_proxy_instance_id,
+    network_instance_running_info, notify_exit_enforcement_changed, register_device_proxy_manager,
+    register_proxy_policy_handler, set_exit_enforcement_provider, unregister_proxy_policy_handler,
 };
 #[cfg(feature = "management")]
 pub use full::{

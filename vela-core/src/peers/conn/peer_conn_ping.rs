@@ -39,7 +39,7 @@ const QUEUE_RTT_MULTIPLIER: u32 = 2;
 const MIN_QUEUE_DELAY_US: u32 = 50_000;
 
 const PMTU_BASE_OUTER_MTU: u16 = 1280;
-const PMTU_MAX_OUTER_MTU: u16 = 1500;
+pub(super) const PMTU_MAX_OUTER_MTU: u16 = 1500;
 const PMTU_SAFE_FALLBACK: u16 = 1200;
 const PMTU_MAX_ATTEMPTS_PER_STEP: u8 = 2;
 const PMTU_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
@@ -51,6 +51,7 @@ pub(super) struct PmtudConfig {
     pub is_ipv6: bool,
     pub encrypted: bool,
     pub fec_enabled: bool,
+    pub optimistic_outer_mtu: Option<u16>,
 }
 
 impl PmtudConfig {
@@ -59,6 +60,23 @@ impl PmtudConfig {
             is_ipv6,
             encrypted,
             fec_enabled,
+            optimistic_outer_mtu: None,
+        }
+    }
+
+    pub(super) fn new_p2p_optimistic(
+        is_ipv6: bool,
+        encrypted: bool,
+        fec_enabled: bool,
+        target_outer_mtu: u16,
+    ) -> Self {
+        Self {
+            is_ipv6,
+            encrypted,
+            fec_enabled,
+            optimistic_outer_mtu: Some(
+                target_outer_mtu.clamp(PMTU_BASE_OUTER_MTU, PMTU_MAX_OUTER_MTU),
+            ),
         }
     }
 
@@ -92,8 +110,10 @@ impl PmtudConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchPhase {
-    /// 先验证 1280 字节基线，避免在极端窄链路上白跑二分。
-    VerifyBaseline,
+    /// 乐观单包探测：优先单次验证目标外层 MTU，成功即直接收敛。
+    OptimisticCheck { target_outer: u16 },
+    /// 先验证 1280 字节基线，避免在极端窄链路上白跑二分；`upper_bound` 记录后续二分上界。
+    VerifyBaseline { upper_bound: u16 },
     /// 在 `[low, high]` 闭区间内执行精确到 1 字节的二分查找。
     BinarySearch { low: u16, high: u16 },
     /// 本轮搜索已收敛，等待复探周期到期后再重新评估。
@@ -109,6 +129,17 @@ struct PathMtuProber {
 }
 
 impl PathMtuProber {
+    fn initial_phase(config: PmtudConfig) -> SearchPhase {
+        match config.optimistic_outer_mtu {
+            Some(target_outer) => SearchPhase::OptimisticCheck {
+                target_outer: target_outer.clamp(PMTU_BASE_OUTER_MTU, PMTU_MAX_OUTER_MTU),
+            },
+            None => SearchPhase::VerifyBaseline {
+                upper_bound: PMTU_MAX_OUTER_MTU,
+            },
+        }
+    }
+
     fn new(
         config: PmtudConfig,
         published_data_mtu: Arc<AtomicU16>,
@@ -116,7 +147,7 @@ impl PathMtuProber {
     ) -> Self {
         Self {
             config,
-            phase: SearchPhase::VerifyBaseline,
+            phase: Self::initial_phase(config),
             attempts_at_step: 0,
             published_data_mtu,
             node_lease,
@@ -133,13 +164,16 @@ impl PathMtuProber {
             outer_mtu,
             effective_data_mtu = effective,
             is_ipv6 = self.config.is_ipv6,
-            "local egress DPLPMTUD converged"
+            optimistic = self.config.optimistic_outer_mtu.is_some(),
+            node_scoped = self.node_lease.is_some(),
+            "DPLPMTUD converged"
         );
     }
 
     fn next_probe(&mut self, now: Instant) -> Option<u16> {
         match self.phase {
-            SearchPhase::VerifyBaseline => Some(PMTU_BASE_OUTER_MTU),
+            SearchPhase::OptimisticCheck { target_outer } => Some(target_outer),
+            SearchPhase::VerifyBaseline { .. } => Some(PMTU_BASE_OUTER_MTU),
             SearchPhase::BinarySearch { low, high } => {
                 if low >= high {
                     self.phase = SearchPhase::Complete { completed_at: now };
@@ -153,9 +187,17 @@ impl PathMtuProber {
                 if now.duration_since(completed_at) < PMTU_REPROBE_INTERVAL {
                     return None;
                 }
-                self.phase = SearchPhase::VerifyBaseline;
+                self.phase = Self::initial_phase(self.config);
                 self.attempts_at_step = 0;
-                Some(PMTU_BASE_OUTER_MTU)
+                match self.phase {
+                    SearchPhase::OptimisticCheck { target_outer } => Some(target_outer),
+                    SearchPhase::VerifyBaseline { .. } => Some(PMTU_BASE_OUTER_MTU),
+                    SearchPhase::BinarySearch { .. } | SearchPhase::Complete { .. } => {
+                        unreachable!(
+                            "initial_phase only produces OptimisticCheck or VerifyBaseline"
+                        )
+                    }
+                }
             }
         }
     }
@@ -163,11 +205,21 @@ impl PathMtuProber {
     fn record_success(&mut self, probed_outer: u16, now: Instant) {
         self.attempts_at_step = 0;
         match self.phase {
-            SearchPhase::VerifyBaseline => {
-                self.phase = SearchPhase::BinarySearch {
-                    low: probed_outer.max(PMTU_BASE_OUTER_MTU),
-                    high: PMTU_MAX_OUTER_MTU,
-                };
+            SearchPhase::OptimisticCheck { target_outer } => {
+                self.phase = SearchPhase::Complete { completed_at: now };
+                self.publish_outer_mtu(probed_outer.min(target_outer));
+            }
+            SearchPhase::VerifyBaseline { upper_bound } => {
+                let low = probed_outer.max(PMTU_BASE_OUTER_MTU);
+                if low >= upper_bound {
+                    self.phase = SearchPhase::Complete { completed_at: now };
+                    self.publish_outer_mtu(low);
+                } else {
+                    self.phase = SearchPhase::BinarySearch {
+                        low,
+                        high: upper_bound,
+                    };
+                }
             }
             SearchPhase::BinarySearch { high, .. } => {
                 let next_low = probed_outer.min(high);
@@ -192,7 +244,17 @@ impl PathMtuProber {
         }
         self.attempts_at_step = 0;
         match self.phase {
-            SearchPhase::VerifyBaseline => {
+            SearchPhase::OptimisticCheck { target_outer } => {
+                if target_outer <= PMTU_BASE_OUTER_MTU {
+                    self.phase = SearchPhase::Complete { completed_at: now };
+                    self.publish_outer_mtu(PMTU_SAFE_FALLBACK);
+                } else {
+                    self.phase = SearchPhase::VerifyBaseline {
+                        upper_bound: target_outer.saturating_sub(1),
+                    };
+                }
+            }
+            SearchPhase::VerifyBaseline { .. } => {
                 // 常规小包保活正常但 1280 基线连续失败，判定存在路径黑洞并回退到安全 MTU 1200。
                 self.phase = SearchPhase::Complete { completed_at: now };
                 self.publish_outer_mtu(PMTU_SAFE_FALLBACK);
@@ -452,7 +514,9 @@ impl PeerConnPinger {
                 match receiver.recv().await {
                     Ok(p) => {
                         let payload = p.payload();
-                        if payload.len() == payload_len && payload[0..4] == seq.to_le_bytes() {
+                        if payload.len() == payload_len
+                            && payload.get(0..4) == Some(seq.to_le_bytes().as_slice())
+                        {
                             return true;
                         }
                     }
@@ -482,7 +546,8 @@ impl PeerConnPinger {
                 match receiver.recv().await {
                     Ok(p) => {
                         let payload = p.payload();
-                        let Ok(seq_buf) = payload[0..4].try_into() else {
+                        let Some(seq_buf) = payload.get(0..4).and_then(|s| s.try_into().ok())
+                        else {
                             tracing::debug!("pingpong recv invalid packet, continue");
                             continue;
                         };
@@ -760,6 +825,60 @@ mod tests {
         reply.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn short_pong_payload_is_ignored_without_panic() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        let (left, right) = create_ring_socket_pair(8);
+        let tunnel = MpscTunnel::new(RingTunnel::new(left, None), None);
+        let remote = RingTunnel::new(right, None);
+        let (mut stream, _sink) = remote.split();
+        let sender = tunnel.get_sink();
+
+        let (ctrl_sender, mut receiver) = broadcast::channel(16);
+        let pinger = PeerConnPinger::new(
+            1,
+            2,
+            sender,
+            ctrl_sender.clone(),
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
+
+        let reply = tokio::spawn(async move {
+            while let Some(Ok(packet)) = stream.next().await {
+                if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
+                    // Send truncated Pong frames (0..3 bytes), then a valid matching Pong.
+                    for short_len in 0..4usize {
+                        let mut bad = ZCPacket::new_with_payload(&vec![0xAAu8; short_len]);
+                        bad.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+                        ctrl_sender.send(bad).unwrap();
+                    }
+                    let mut good = ZCPacket::new_with_payload(&42u32.to_le_bytes());
+                    good.fill_peer_manager_hdr(2, 1, PacketType::Pong as u8);
+                    ctrl_sender.send(good).unwrap();
+                    return;
+                }
+            }
+            panic!("Ping was not delivered");
+        });
+
+        let resp = timeout(
+            Duration::from_secs(1),
+            pinger.do_pingpong_once(&mut receiver, 42, None),
+        )
+        .await
+        .expect("pingpong timed out")
+        .expect("pingpong should survive short Pong and accept valid Pong");
+        assert!(matches!(resp, PingResponse::Pong(_)));
+        reply.await.unwrap();
+    }
+
     #[cfg(not(target_os = "wasi"))]
     #[tokio::test(start_paused = true)]
     async fn one_second_limit_disables_ping_backoff() {
@@ -964,5 +1083,182 @@ mod tests {
             prober.effective_data_mtu(),
             cfg.effective_data_mtu(PMTU_SAFE_FALLBACK)
         );
+    }
+
+    #[test]
+    fn pmtud_optimistic_check_converges_in_single_probe_on_normal_link() {
+        let published = Arc::new(AtomicU16::new(0));
+        let cfg = PmtudConfig::new_p2p_optimistic(true, true, true, PMTU_MAX_OUTER_MTU);
+        let mut prober = PathMtuProber::new(cfg, published.clone(), None);
+        let now = Instant::now();
+
+        assert_eq!(prober.next_probe(now), Some(PMTU_MAX_OUTER_MTU));
+        prober.record_success(PMTU_MAX_OUTER_MTU, now);
+        assert_eq!(prober.next_probe(now), None);
+        assert_eq!(
+            prober.effective_data_mtu(),
+            cfg.effective_data_mtu(PMTU_MAX_OUTER_MTU)
+        );
+        assert_eq!(
+            published.load(Ordering::Relaxed),
+            cfg.effective_data_mtu(PMTU_MAX_OUTER_MTU)
+        );
+
+        let later = now + PMTU_REPROBE_INTERVAL + Duration::from_secs(1);
+        assert_eq!(prober.next_probe(later), Some(PMTU_MAX_OUTER_MTU));
+        prober.record_success(PMTU_MAX_OUTER_MTU, later);
+        assert_eq!(prober.next_probe(later), None);
+    }
+
+    #[test]
+    fn pmtud_optimistic_check_falls_back_to_binary_search_on_narrow_link() {
+        let node_state = Arc::new(crate::peers::context::LocalPmtuProbeState::default());
+        let published = Arc::new(AtomicU16::new(0));
+        let cfg = PmtudConfig::new_p2p_optimistic(true, true, true, PMTU_MAX_OUTER_MTU);
+        let mut prober = PathMtuProber::new(cfg, published.clone(), None);
+        let now = Instant::now();
+
+        // First two probes test optimistic 1500B ceiling and fail on a 1418B path.
+        assert_eq!(prober.next_probe(now), Some(1500));
+        prober.record_failure(1500, now);
+        assert_eq!(prober.next_probe(now), Some(1500));
+        prober.record_failure(1500, now);
+
+        // Next probe verifies 1280B baseline, then binary-searches [1280, 1499].
+        assert_eq!(prober.next_probe(now), Some(PMTU_BASE_OUTER_MTU));
+        prober.record_success(PMTU_BASE_OUTER_MTU, now);
+        assert_eq!(
+            prober.phase,
+            SearchPhase::BinarySearch {
+                low: PMTU_BASE_OUTER_MTU,
+                high: 1499,
+            }
+        );
+
+        let mut probes = 3u32;
+        while let Some(candidate) = prober.next_probe(now) {
+            probes += 1;
+            assert!(probes <= 24, "optimistic fallback took too many probes");
+            if candidate <= 1418 {
+                prober.record_success(candidate, now);
+            } else {
+                prober.record_failure(candidate, now);
+            }
+        }
+        assert_eq!(prober.effective_data_mtu(), cfg.effective_data_mtu(1418));
+        assert_eq!(
+            published.load(Ordering::Relaxed),
+            cfg.effective_data_mtu(1418)
+        );
+        assert_eq!(
+            node_state.probed_effective_mtu(),
+            None,
+            "P2P optimistic prober without node_lease must not pollute LocalPmtuProbeState"
+        );
+
+        // Transient single packet drop on 1500B succeeds on retry without falling back.
+        let transient_published = Arc::new(AtomicU16::new(0));
+        let mut transient_prober = PathMtuProber::new(cfg, transient_published.clone(), None);
+        assert_eq!(transient_prober.next_probe(now), Some(1500));
+        transient_prober.record_failure(1500, now);
+        assert_eq!(transient_prober.next_probe(now), Some(1500));
+        transient_prober.record_success(1500, now);
+        assert_eq!(transient_prober.next_probe(now), None);
+        assert_eq!(
+            transient_prober.effective_data_mtu(),
+            cfg.effective_data_mtu(1500)
+        );
+
+        // Complete blackhole (<1280B) falls back cleanly to PMTU_SAFE_FALLBACK.
+        let blackhole_published = Arc::new(AtomicU16::new(0));
+        let mut blackhole_prober = PathMtuProber::new(cfg, blackhole_published, None);
+        while let Some(candidate) = blackhole_prober.next_probe(now) {
+            blackhole_prober.record_failure(candidate, now);
+        }
+        assert_eq!(
+            blackhole_prober.effective_data_mtu(),
+            cfg.effective_data_mtu(PMTU_SAFE_FALLBACK)
+        );
+    }
+
+    #[test]
+    fn dual_stack_manual_pmtu_leases_probe_both_families_and_clear_on_drop() {
+        let node_state = Arc::new(crate::peers::context::LocalPmtuProbeState::default());
+        let conn_v4 = crate::peers::PeerConnId::new_v4();
+        let conn_v4_dup = crate::peers::PeerConnId::new_v4();
+        let conn_v6 = crate::peers::PeerConnId::new_v4();
+        let conn_v6_dup = crate::peers::PeerConnId::new_v4();
+
+        // Both IPv4 and IPv6 manual uplinks can acquire independent leases concurrently.
+        let lease_v4 = node_state
+            .try_acquire_lease(conn_v4, false)
+            .expect("v4 manual lease");
+        assert!(
+            node_state.try_acquire_lease(conn_v4_dup, false).is_none(),
+            "duplicate v4 manual lease must be rejected"
+        );
+        let lease_v6 = node_state
+            .try_acquire_lease(conn_v6, true)
+            .expect("v6 manual lease must not be blocked by v4 lease");
+        assert!(
+            node_state.try_acquire_lease(conn_v6_dup, true).is_none(),
+            "duplicate v6 manual lease must be rejected"
+        );
+
+        let now = Instant::now();
+        let v4_cfg = PmtudConfig::new(false, true, true);
+        let v6_cfg = PmtudConfig::new(true, true, true);
+        let v4_pub = Arc::new(AtomicU16::new(0));
+        let v6_pub = Arc::new(AtomicU16::new(0));
+        let mut prober_v4 = PathMtuProber::new(v4_cfg, v4_pub, Some(lease_v4));
+        let mut prober_v6 = PathMtuProber::new(v6_cfg, v6_pub, Some(lease_v6));
+
+        // IPv4 uplink converges at 1500B -> 1400B data MTU.
+        while let Some(c) = prober_v4.next_probe(now) {
+            prober_v4.record_success(c, now);
+        }
+        assert_eq!(
+            node_state.probed_effective_mtu_for_family(false),
+            Some(v4_cfg.effective_data_mtu(1500))
+        );
+        assert_eq!(
+            node_state.probed_effective_mtu(),
+            Some(v4_cfg.effective_data_mtu(1500))
+        );
+
+        // IPv6 uplink converges at 1464B (e.g. cloud VPC RA MTU) -> 1344B data MTU.
+        while let Some(c) = prober_v6.next_probe(now) {
+            if c <= 1464 {
+                prober_v6.record_success(c, now);
+            } else {
+                prober_v6.record_failure(c, now);
+            }
+        }
+        assert_eq!(
+            node_state.probed_effective_mtu_for_family(true),
+            Some(v6_cfg.effective_data_mtu(1464))
+        );
+        assert_eq!(
+            node_state.probed_effective_mtu(),
+            Some(v6_cfg.effective_data_mtu(1464)),
+            "dual-stack node must advertise min(v4, v6) probed effective MTU"
+        );
+
+        // Dropping the IPv6 connection clears its stale slot and immediately restores IPv4 MTU.
+        drop(prober_v6);
+        assert_eq!(node_state.probed_effective_mtu_for_family(true), None);
+        assert_eq!(
+            node_state.probed_effective_mtu(),
+            Some(v4_cfg.effective_data_mtu(1500))
+        );
+
+        // A reconnecting IPv6 manual connection can re-acquire the IPv6 lease cleanly.
+        let conn_v6_reconn = crate::peers::PeerConnId::new_v4();
+        let lease_v6_2 = node_state
+            .try_acquire_lease(conn_v6_reconn, true)
+            .expect("v6 lease must be re-acquirable after drop");
+        drop(lease_v6_2);
+        drop(prober_v4);
+        assert_eq!(node_state.probed_effective_mtu(), None);
     }
 }

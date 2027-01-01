@@ -64,16 +64,21 @@ use crate::{
 
 pub type PeerConnId = uuid::Uuid;
 
-fn tunnel_uses_ipv6_underlay(info: &TunnelInfo) -> bool {
+fn tunnel_remote_ipv6_addr(info: &TunnelInfo) -> Option<std::net::Ipv6Addr> {
     // 节点发现会在 remote_addr 中保留域名，需优先依据解析后的传输端点判断实际底层地址族。
     info.resolved_remote_addr
         .as_ref()
         .or(info.remote_addr.as_ref())
         .and_then(|endpoint| url::Url::parse(&endpoint.url).ok())
-        .is_some_and(|url| match url.host() {
-            Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped().is_none(),
-            _ => false,
+        .and_then(|url| match url.host() {
+            Some(url::Host::Ipv6(ip)) if ip.to_ipv4_mapped().is_none() => Some(ip),
+            _ => None,
         })
+}
+
+#[cfg(test)]
+fn tunnel_uses_ipv6_underlay(info: &TunnelInfo) -> bool {
+    tunnel_remote_ipv6_addr(info).is_some()
 }
 
 const MAGIC: u32 = 0xd1e1a5e1;
@@ -661,6 +666,11 @@ impl PeerConn {
     }
 
     #[cfg(test)]
+    pub(super) fn set_test_effective_pmtu(&self, mtu: u16) {
+        self.effective_pmtu.store(mtu, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
     pub(super) fn set_test_loss_rate_pct(&self, loss_pct: u32) {
         self.loss_rate_stats
             .store(loss_pct.min(100), Ordering::Relaxed);
@@ -671,10 +681,18 @@ impl PeerConn {
         self.latency_stats.record_latency(latency_us);
     }
 
+    pub(crate) fn remote_ipv6_addr(&self) -> Option<std::net::Ipv6Addr> {
+        self.tunnel_info.as_ref().and_then(tunnel_remote_ipv6_addr)
+    }
+
     pub(crate) fn uses_ipv6_underlay(&self) -> bool {
+        self.remote_ipv6_addr().is_some()
+    }
+
+    pub(crate) fn is_udp_tunnel(&self) -> bool {
         self.tunnel_info
             .as_ref()
-            .is_some_and(tunnel_uses_ipv6_underlay)
+            .is_some_and(|info| info.tunnel_type == "udp")
     }
 
     async fn wait_handshake(&self, need_retry: &mut bool) -> Result<HandshakeRequest, Error> {
@@ -1819,7 +1837,21 @@ impl PeerConn {
         );
     }
 
+    fn is_same_network_p2p_pmtud_eligible(&self, conn_network_name: &str) -> bool {
+        if conn_network_name != self.context.network_identity().network_name {
+            return false;
+        }
+        match self.origin {
+            PeerConnectionOrigin::Direct | PeerConnectionOrigin::UdpHolePunch => true,
+            PeerConnectionOrigin::Listener => !self.context.feature_flags().is_public_server,
+            PeerConnectionOrigin::Manual
+            | PeerConnectionOrigin::TcpHolePunch
+            | PeerConnectionOrigin::Attached => false,
+        }
+    }
+
     pub fn start_pingpong(&mut self) {
+        let conn_network_name = self.get_conn_info().network_name;
         let mut pingpong = PeerConnPinger::new(
             self.my_peer_id,
             self.get_peer_id(),
@@ -1829,31 +1861,47 @@ impl PeerConn {
             self.loss_rate_stats.clone(),
             self.throughput.clone(),
             self.context.clone(),
-            self.get_conn_info().network_name,
+            conn_network_name.clone(),
             self.liveness.clone(),
             self.max_ping_interval(),
         );
-        // 仅对手动配置的外连中继/公共服务器（PeerConnectionOrigin::Manual）UDP 链路执行单节点单次二分探测，
-        // 彻底关闭 P2P 对端间（Direct/HolePunch）和服务端入站（Listener）的互相探测。
-        if self.origin == PeerConnectionOrigin::Manual
-            && self
-                .tunnel_info
-                .as_ref()
-                .is_some_and(|info| info.tunnel_type == "udp")
-            && let Some(lease) = self
-                .context
-                .local_pmtu_state()
-                .and_then(|state| state.try_acquire_lease(self.conn_id))
-        {
+        let is_udp = self
+            .tunnel_info
+            .as_ref()
+            .is_some_and(|info| info.tunnel_type == "udp");
+        if self.origin == PeerConnectionOrigin::Manual {
+            // 手动配置的外连中继/公共服务器 UDP 链路按 IPv4 / IPv6 地址族各维护一把二分探测租约，
+            // 确保双栈节点同时探测两条地址族中继链路的真实出口 PMTU 并上报至节点级状态。
+            let is_ipv6 = self.uses_ipv6_underlay();
+            if is_udp
+                && let Some(lease) = self
+                    .context
+                    .local_pmtu_state()
+                    .and_then(|state| state.try_acquire_lease(self.conn_id, is_ipv6))
+            {
+                let flags = self.context.flags();
+                pingpong = pingpong.with_pmtud(
+                    super::peer_conn_ping::PmtudConfig::new(
+                        is_ipv6,
+                        flags.enable_encryption,
+                        flags.enable_udp_fec,
+                    ),
+                    self.effective_pmtu.clone(),
+                    Some(lease),
+                );
+            }
+        } else if is_udp && self.is_same_network_p2p_pmtud_eligible(&conn_network_name) {
+            // 同网络 P2P UDP 连接启用轻量级乐观单包 DPLPMTUD，仅更新单连接 effective_pmtu，不污染节点级状态。
             let flags = self.context.flags();
             pingpong = pingpong.with_pmtud(
-                super::peer_conn_ping::PmtudConfig::new(
+                super::peer_conn_ping::PmtudConfig::new_p2p_optimistic(
                     self.uses_ipv6_underlay(),
                     flags.enable_encryption,
                     flags.enable_udp_fec,
+                    super::peer_conn_ping::PMTU_MAX_OUTER_MTU,
                 ),
                 self.effective_pmtu.clone(),
-                Some(lease),
+                None,
             );
         }
         pingpong.fast_ping = self.fast_ping.clone();
@@ -2056,6 +2104,11 @@ impl PeerConn {
 
     pub(crate) fn tunnel_type(&self) -> Option<&str> {
         self.tunnel_info.as_ref().map(|t| t.tunnel_type.as_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_for_test(&self) {
+        self.close_event_notifier.notify_close();
     }
 }
 
@@ -2608,5 +2661,71 @@ mod tests {
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
         }
+    }
+
+    #[tokio::test]
+    async fn p2p_optimistic_pmtud_eligibility_respects_origin_network_and_public_server_role() {
+        use crate::peers::context::PeerContext;
+        use crate::proto::common::PeerFeatureFlag;
+
+        struct PublicServerContext(NoopPeerContext);
+        impl PeerContext for PublicServerContext {
+            fn network_identity(&self) -> NetworkIdentity {
+                self.0.network_identity()
+            }
+            fn flags(&self) -> crate::proto::common::Flags {
+                self.0.flags()
+            }
+            fn secure_mode(&self) -> Option<SecureModeConfig> {
+                self.0.secure_mode()
+            }
+            fn feature_flags(&self) -> PeerFeatureFlag {
+                PeerFeatureFlag {
+                    is_public_server: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let local_network = NoopPeerContext::default().network_identity().network_name;
+        for (origin, expected_same_net) in [
+            (PeerConnectionOrigin::Direct, true),
+            (PeerConnectionOrigin::UdpHolePunch, true),
+            (PeerConnectionOrigin::Listener, true),
+            (PeerConnectionOrigin::Manual, false),
+            (PeerConnectionOrigin::TcpHolePunch, false),
+            (PeerConnectionOrigin::Attached, false),
+        ] {
+            let (tunnel, _remote) = create_ring_tunnel_pair();
+            let conn = PeerConn::new_with_peer_id_hint_and_origin(
+                1,
+                Arc::new(NoopPeerContext::default()),
+                tunnel,
+                None,
+                Arc::new(PeerSessionStore::new()),
+                origin,
+            );
+            assert_eq!(
+                conn.is_same_network_p2p_pmtud_eligible(&local_network),
+                expected_same_net,
+                "same-network {origin:?}"
+            );
+            assert!(
+                !conn.is_same_network_p2p_pmtud_eligible("foreign-net"),
+                "foreign-network {origin:?} must not run P2P optimistic PMTU"
+            );
+        }
+
+        // Public servers must NOT run P2P optimistic PMTU on inbound Listener connections.
+        let (tunnel, _remote) = create_ring_tunnel_pair();
+        let listener_on_public_server = PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            Arc::new(PublicServerContext(NoopPeerContext::default())),
+            tunnel,
+            None,
+            Arc::new(PeerSessionStore::new()),
+            PeerConnectionOrigin::Listener,
+        );
+        assert!(!listener_on_public_server.is_same_network_p2p_pmtud_eligible(&local_network));
     }
 }

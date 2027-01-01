@@ -6,7 +6,7 @@ use vela::common::config::{Flags, NetworkConfig};
 use vela::proto::common::CompressionAlgoPb;
 use vela::tunnel::IpScheme;
 use vela_core::config::EncryptionAlgorithm;
-pub use vela_routing::{MemberRole, ProxyIsolationMode, ProxyPolicyBundle};
+pub use vela_routing::{MemberRole, ProxyIsolationMode};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -216,6 +216,13 @@ impl CentralNetworkIntent {
 
         self.members
             .retain(|member| !removed_member_ids.contains(&member.id));
+        let removed_device_id = device_id.to_string();
+        for member in &mut self.members {
+            if let Some(exit) = member.proxy_exit.as_mut() {
+                exit.allowed_member_device_ids
+                    .retain(|id| id != &removed_device_id);
+            }
+        }
         self.credentials
             .retain(|credential| !removed_credential_ids.contains(credential.id.as_str()));
         let remaining_groups: HashSet<_> = self
@@ -286,6 +293,9 @@ pub struct ProxyExitSpec {
     pub restrict_to_allowed_members: bool,
     /// Explicitly authorized network member device IDs allowed to use this proxy exit.
     pub allowed_member_device_ids: Vec<String>,
+    /// Monotonically incremented whenever authorized membership shrinks or credentials rotate.
+    #[serde(default)]
+    pub revocation_epoch: u64,
 }
 
 impl Default for ProxyExitSpec {
@@ -303,6 +313,7 @@ impl Default for ProxyExitSpec {
             disable_inner_encryption_on_tls: true,
             restrict_to_allowed_members: false,
             allowed_member_device_ids: Vec::new(),
+            revocation_epoch: 0,
         }
     }
 }
@@ -314,6 +325,23 @@ impl ProxyExitSpec {
                 .allowed_member_device_ids
                 .iter()
                 .any(|id| id == device_id)
+    }
+
+    /// Rotate `reality_short_id` to a fresh 8-byte hex value guaranteed to differ from
+    /// `previous_short_id` and ensure `revocation_epoch` advances beyond `previous_epoch`.
+    pub fn rotate_short_id_for_revocation(&mut self, previous_short_id: &str, previous_epoch: u64) {
+        use rand::RngCore as _;
+        if self.reality_short_id.trim().is_empty() || self.reality_short_id == previous_short_id {
+            let mut sid = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut sid);
+            let mut next = vela_routing::hex_encode(&sid);
+            if next == previous_short_id {
+                sid[0] ^= 0xff;
+                next = vela_routing::hex_encode(&sid);
+            }
+            self.reality_short_id = next;
+        }
+        self.revocation_epoch = self.revocation_epoch.max(previous_epoch.saturating_add(1));
     }
 
     /// Auto-generate REALITY X25519 keypair and short_id if absent (zero manual key handling).
@@ -441,6 +469,56 @@ pub struct AclProtocolTarget {
     pub protocol: AclProtocol,
     pub ports: Vec<String>,
     pub stateful: bool,
+}
+
+pub fn validate_reality_sni(sni: &str) -> Result<(), String> {
+    if !sni.is_ascii()
+        || sni.is_empty()
+        || sni.len() > 253
+        || !sni.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err("reality_sni must be a valid bare ASCII hostname".to_owned());
+    }
+    Ok(())
+}
+
+pub fn validate_public_endpoint(endpoint: &str) -> Result<(), String> {
+    if endpoint.is_empty()
+        || endpoint.chars().any(char::is_whitespace)
+        || endpoint.contains("://")
+        || endpoint.contains('/')
+        || endpoint.contains('?')
+        || endpoint.contains('#')
+        || endpoint.contains('&')
+    {
+        return Err(format!("invalid public endpoint: {endpoint}"));
+    }
+    if let Ok(addr) = endpoint.parse::<std::net::SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!("public endpoint port must be non-zero: {endpoint}"));
+        }
+        return Ok(());
+    }
+    let Some((host, port_str)) = endpoint.rsplit_once(':') else {
+        return Err(format!(
+            "public endpoint must be host:port or [ipv6]:port: {endpoint}"
+        ));
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid public endpoint port: {endpoint}"))?;
+    if port == 0 {
+        return Err(format!("public endpoint port must be non-zero: {endpoint}"));
+    }
+    validate_reality_sni(host).map_err(|_| format!("invalid public endpoint host: {endpoint}"))
 }
 
 pub fn member_group_name(member_id: Uuid) -> String {
@@ -618,6 +696,123 @@ mod transport_tests {
             },
         ] {
             assert!(policy.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn remove_device_prunes_proxy_exit_allowed_member_device_ids() {
+        let exit_dev = Uuid::new_v4();
+        let removed_dev = Uuid::new_v4();
+        let kept_dev = Uuid::new_v4();
+        let mut intent = CentralNetworkIntent {
+            id: Uuid::new_v4(),
+            user_id: 1,
+            display_name: "mesh".to_owned(),
+            network_name: "mesh".to_owned(),
+            network_secret: "secret".to_owned(),
+            mode: NetworkMode::Standalone,
+            virtual_cidr: Some("10.42.0.0/24".to_owned()),
+            secure_mode: false,
+            prefer_ipv6: false,
+            transport: Default::default(),
+            members: vec![
+                NetworkMemberIntent {
+                    id: Uuid::new_v4(),
+                    device_id: exit_dev.to_string(),
+                    hostname: None,
+                    virtual_ipv4: None,
+                    allocated_ipv4: None,
+                    config_override: None,
+                    credential_id: None,
+                    acl_group_secret: None,
+                    role: MemberRole::ProxyExit,
+                    proxy_exit: Some(ProxyExitSpec {
+                        restrict_to_allowed_members: true,
+                        allowed_member_device_ids: vec![
+                            removed_dev.to_string(),
+                            kept_dev.to_string(),
+                        ],
+                        ..Default::default()
+                    }),
+                },
+                NetworkMemberIntent {
+                    id: Uuid::new_v4(),
+                    device_id: removed_dev.to_string(),
+                    hostname: None,
+                    virtual_ipv4: None,
+                    allocated_ipv4: None,
+                    config_override: None,
+                    credential_id: None,
+                    acl_group_secret: None,
+                    role: MemberRole::Mesh,
+                    proxy_exit: None,
+                },
+                NetworkMemberIntent {
+                    id: Uuid::new_v4(),
+                    device_id: kept_dev.to_string(),
+                    hostname: None,
+                    virtual_ipv4: None,
+                    allocated_ipv4: None,
+                    config_override: None,
+                    credential_id: None,
+                    acl_group_secret: None,
+                    role: MemberRole::Mesh,
+                    proxy_exit: None,
+                },
+            ],
+            credentials: Vec::new(),
+            acl_policy: None,
+        };
+
+        assert!(intent.remove_device(removed_dev));
+        let exit = intent
+            .members
+            .iter()
+            .find(|m| m.device_id == exit_dev.to_string())
+            .unwrap()
+            .proxy_exit
+            .as_ref()
+            .unwrap();
+        assert_eq!(exit.allowed_member_device_ids, vec![kept_dev.to_string()]);
+    }
+
+    #[test]
+    fn reality_sni_and_public_endpoint_validation() {
+        for sni in ["www.microsoft.com", "sub-1.example.org", "localhost"] {
+            assert!(validate_reality_sni(sni).is_ok(), "{sni}");
+        }
+        for sni in [
+            "",
+            "example.com:443",
+            "example.com&advertise=1",
+            "example.com#frag",
+            "example.com?foo=bar",
+            "https://example.com",
+            "bad host.com",
+            "example..com",
+            "-bad.com",
+        ] {
+            assert!(validate_reality_sni(sni).is_err(), "{sni}");
+        }
+        for ep in [
+            "198.51.100.10:443",
+            "[2001:db8::30]:8443",
+            "edge.example.com:443",
+        ] {
+            assert!(validate_public_endpoint(ep).is_ok(), "{ep}");
+        }
+        for ep in [
+            "",
+            "198.51.100.10",
+            "198.51.100.10:0",
+            "2001:db8::30:443",
+            "https://198.51.100.10:443",
+            "198.51.100.10:443?x=1",
+            "198.51.100.10:443&x=1",
+            "198.51.100.10:443#x",
+            "bad host:443",
+        ] {
+            assert!(validate_public_endpoint(ep).is_err(), "{ep}");
         }
     }
 }

@@ -4,11 +4,14 @@ const mocks = vi.hoisted(() => {
   const listeners = new Map<string, (payload: unknown) => Promise<void>>()
   const configs = new Map<string, Record<string, unknown>>()
   const networkInfo = new Map<string, unknown>()
+  let pendingReconfigure: { request: Record<string, unknown>; fd: number } | null = null
 
   return {
     listeners,
     configs,
     networkInfo,
+    getPendingReconfigure: () => pendingReconfigure,
+    setPendingReconfigure: (next: { request: Record<string, unknown>; fd: number } | null) => { pendingReconfigure = next },
     addPluginListener: vi.fn(async (_plugin: string, event: string, listener: (payload: unknown) => Promise<void>) => {
       listeners.set(event, listener)
       return { unregister: async () => { listeners.delete(event) } }
@@ -17,6 +20,7 @@ const mocks = vi.hoisted(() => {
       info: { map: { [instanceId]: networkInfo.get(instanceId) } },
     })),
     consumeVpnTileAction: vi.fn(async () => ({})),
+    getDeviceProxySyncState: vi.fn<() => Promise<unknown>>(async () => { throw new Error('unknown command get_device_proxy_sync_state') }),
     getMobileTunConfig: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => { throw new Error('unknown command get_mobile_tun_config') }),
     getConfig: vi.fn(async (instanceId: string) => configs.get(instanceId)),
     getLocalVpnStatus: vi.fn<() => Promise<Record<string, unknown> | null>>(async () => null),
@@ -25,11 +29,24 @@ const mocks = vi.hoisted(() => {
     listNetworkInstanceIds: vi.fn<() => Promise<{ running_inst_ids: unknown[] }>>(async () => ({ running_inst_ids: [] })),
     prepareVpn: vi.fn(async () => ({ granted: true })),
     setTunFd: vi.fn(async () => undefined),
+    reconfigureTunFd: vi.fn(async (_fd: number, _instanceId: string, _requestId: string, _instanceIds?: string[]) => undefined),
     clearTunFd: vi.fn(async (_instanceId: string, _requestId: string) => undefined),
+    notifyAndroidVpnProxyApplied: vi.fn(async (_rev: string, _err?: string | null) => undefined),
     onNetworkChanged: vi.fn(async () => undefined),
     setCompatTunMtu: vi.fn(async () => undefined),
     setClientEnabled: vi.fn(async (_enabled: boolean) => ({} as { errorMsg?: string })),
     startVpn: vi.fn(async (_request: Record<string, unknown>) => ({})),
+    reconfigureVpn: vi.fn<(_request: Record<string, unknown>) => Promise<Record<string, unknown>>>(async (request) => ({
+      stage: 'established',
+      fd: 20,
+      requestId: request.requestId,
+    })),
+    finalizeReconfigureVpn: vi.fn<(_request: { requestId: string }) => Promise<Record<string, unknown>>>(async () => ({})),
+    rollbackReconfigureVpn: vi.fn<(_request: { requestId: string }) => Promise<Record<string, unknown>>>(async (request) => ({
+      stage: 'restored',
+      fd: 19,
+      requestId: request.requestId,
+    })),
     stopVpn: vi.fn(async () => {
       await listeners.get('vpn_service_stop')?.({})
       return {}
@@ -48,8 +65,11 @@ vi.mock('../../../vela-web/frontend-lib/src/modules/utils', () => ({
 
 vi.mock('../../../tauri-plugin-vpnservice/guest-js/index', () => ({
   consume_vpn_tile_action: mocks.consumeVpnTileAction,
+  finalize_reconfigure_vpn: mocks.finalizeReconfigureVpn,
   get_vpn_status: mocks.getVpnStatus,
   prepare_vpn: mocks.prepareVpn,
+  reconfigure_vpn: mocks.reconfigureVpn,
+  rollback_reconfigure_vpn: mocks.rollbackReconfigureVpn,
   start_vpn: mocks.startVpn,
   stop_vpn: mocks.stopVpn,
   set_client_enabled: mocks.setClientEnabled,
@@ -57,12 +77,15 @@ vi.mock('../../../tauri-plugin-vpnservice/guest-js/index', () => ({
 
 vi.mock('./backend', () => ({
   collectNetworkInfo: mocks.collectNetworkInfo,
+  getDeviceProxySyncState: mocks.getDeviceProxySyncState,
   getLocalVpnStatus: mocks.getLocalVpnStatus,
   isLocalVpnConnected: mocks.isLocalVpnConnected,
   getMobileTunConfig: mocks.getMobileTunConfig,
   getConfig: mocks.getConfig,
   listNetworkInstanceIds: mocks.listNetworkInstanceIds,
+  notifyAndroidVpnProxyApplied: mocks.notifyAndroidVpnProxyApplied,
   onNetworkChanged: mocks.onNetworkChanged,
+  reconfigureTunFd: mocks.reconfigureTunFd,
   setCompatTunMtu: mocks.setCompatTunMtu,
   setTunFd: mocks.setTunFd,
   clearTunFd: mocks.clearTunFd,
@@ -113,6 +136,7 @@ beforeEach(() => {
   mocks.collectNetworkInfo.mockClear()
   mocks.consumeVpnTileAction.mockReset()
   mocks.consumeVpnTileAction.mockResolvedValue({})
+  mocks.getDeviceProxySyncState.mockReset().mockRejectedValue(new Error('unknown command get_device_proxy_sync_state'))
   mocks.getMobileTunConfig.mockReset().mockRejectedValue(new Error('unknown command get_mobile_tun_config'))
   mocks.getConfig.mockClear()
   mocks.getLocalVpnStatus.mockReset().mockResolvedValue(null)
@@ -126,9 +150,33 @@ beforeEach(() => {
   mocks.setTunFd.mockReset()
   mocks.setTunFd.mockResolvedValue(undefined)
   mocks.setTunFd.mockClear()
+  mocks.reconfigureTunFd.mockReset().mockResolvedValue(undefined)
   mocks.clearTunFd.mockReset().mockResolvedValue(undefined)
+  mocks.notifyAndroidVpnProxyApplied.mockReset().mockResolvedValue(undefined)
   mocks.setClientEnabled.mockReset().mockResolvedValue({})
   mocks.startVpn.mockReset().mockImplementation(async request => { await nativeEstablished(request); return {} })
+  mocks.setPendingReconfigure(null)
+  mocks.reconfigureVpn.mockReset().mockImplementation(async request => {
+    mocks.setPendingReconfigure({ request, fd: 20 })
+    return {
+      stage: 'established',
+      fd: 20,
+      requestId: request.requestId,
+    }
+  })
+  mocks.finalizeReconfigureVpn.mockReset().mockImplementation(async ({ requestId }) => {
+    const pending = mocks.getPendingReconfigure()
+    if (pending) {
+      mocks.setPendingReconfigure(null)
+      await nativeEstablished({ ...pending.request, requestId }, pending.fd, false)
+    }
+    return {}
+  })
+  mocks.rollbackReconfigureVpn.mockReset().mockImplementation(async request => ({
+    stage: 'restored',
+    fd: 19,
+    requestId: request.requestId,
+  }))
   mocks.stopVpn.mockReset()
   mocks.stopVpn.mockImplementation(async () => {
     mocks.getVpnStatus.mockResolvedValue({ running: false, state: 'stopped' })
@@ -1744,18 +1792,19 @@ describe('Android VPN native boundaries', () => {
 
 
 describe('shared mobile TUN configuration', () => {
-  it('installs both address families and routes from every accepted network', async () => {
+  it('installs both address families and routes from every accepted network while preserving canonical address order', async () => {
     const vpn = await loadVpnModule()
     setConfig('primary'); setReady('primary', '10.8.0.2')
     mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['primary', 'secondary'] })
     mocks.getMobileTunConfig.mockResolvedValue({
       instance_ids: ['primary', 'secondary'], rejected: [],
-      addresses: ['fd77::2/64', '10.9.0.2/24', '10.8.0.2/24'],
+      addresses: ['172.19.0.1/30', '10.8.0.2/24', '10.9.0.2/24', 'fd77::2/64'],
       routes: ['10.8.0.0/24', '10.9.0.0/24', 'fd77::/64'], dns: '100.100.100.101',
     })
     await vpn.onNetworkInstanceChange('primary')
     expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
-      ipv4Addr: '10.8.0.2/24', ipv4Addrs: ['10.8.0.2/24', '10.9.0.2/24', 'fd77::2/64'],
+      ipv4Addr: '172.19.0.1/30',
+      ipv4Addrs: ['172.19.0.1/30', '10.8.0.2/24', '10.9.0.2/24', 'fd77::2/64'],
       routes: ['10.8.0.0/24', '10.9.0.0/24', 'fd77::/64'],
     }))
   })
@@ -1767,7 +1816,7 @@ describe('shared mobile TUN configuration', () => {
     expect(mocks.startVpn).not.toHaveBeenCalled()
   })
 
-  it('uses MTU 9000 + setHttpProxy in pure proxy mode and drops to MTU <= 1300 without setHttpProxy when Mesh joins', async () => {
+  it('uses MTU 9000 + setHttpProxy in pure proxy mode and keeps setHttpProxy with dynamic Mesh bypass + MTU <= 1300 when Mesh joins', async () => {
     const store = new Map<string, string>()
     vi.stubGlobal('localStorage', {
       getItem: (k: string) => store.get(k) ?? null,
@@ -1787,6 +1836,7 @@ describe('shared mobile TUN configuration', () => {
         instance_ids: [LOCAL_PROXY_INSTANCE_ID], rejected: [],
         addresses: ['172.19.0.1/30'],
         routes: ['0.0.0.0/0'], dns: '172.19.0.2',
+        http_proxy_bypass_patterns: [],
       })
       mocks.startVpn.mockImplementation(async (request) => {
         await nativeEstablished(request, 10, false)
@@ -1801,49 +1851,498 @@ describe('shared mobile TUN configuration', () => {
         httpProxyPort: 7890,
       }))
 
-      // Now Mesh joins alongside Proxy -> must automatically cap MTU <= 1300 and drop setHttpProxy!
+      // Now Mesh joins alongside Proxy -> Scenario B uses 2-stage reconfigure_vpn (NO stop_vpn!)
+      // capping MTU <= 1300 while keeping setHttpProxy active with dynamic Mesh bypass patterns.
       setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
       mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
       mocks.getMobileTunConfig.mockResolvedValue({
         instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID], rejected: [],
         addresses: ['10.126.126.2/24', '172.19.0.1/30'],
         routes: ['0.0.0.0/0', '10.126.126.0/24'], dns: '172.19.0.2',
+        http_proxy_bypass_patterns: ['10.126.126.*', '*.et.net', 'et.net'],
       })
       await vpn.syncMobileVpnService()
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+      expect(mocks.reconfigureTunFd).toHaveBeenCalledTimes(1)
+      expect(mocks.finalizeReconfigureVpn).toHaveBeenCalledTimes(1)
       expect(mocks.setCompatTunMtu).toHaveBeenLastCalledWith(1300)
-      const lastReq = mocks.startVpn.mock.calls.at(-1)?.[0] as Record<string, unknown>
+      const lastReq = mocks.reconfigureVpn.mock.calls.at(-1)?.[0] as Record<string, unknown>
       expect(lastReq.mtu).toBe(1300)
-      expect(lastReq.httpProxyHost).toBeUndefined()
-      expect(lastReq.httpProxyPort).toBeUndefined()
+      expect(lastReq.httpProxyHost).toBe('127.0.0.1')
+      expect(lastReq.httpProxyPort).toBe(7890)
+      expect(lastReq.httpProxyBypassList).toEqual(expect.arrayContaining(['10.126.126.*', '*.et.net', 'et.net']))
 
-      // Passive Mesh start or DHCP update while Proxy already owns tun0 also reconciles shared TUN!
+      // Scenario A: Closing last Mesh while Proxy stays ON -> ZERO stop_vpn and ZERO reconfigure_vpn!
       mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
       mocks.getMobileTunConfig.mockResolvedValue({
         instance_ids: [LOCAL_PROXY_INSTANCE_ID], rejected: [],
         addresses: ['172.19.0.1/30'],
         routes: ['0.0.0.0/0'], dns: '172.19.0.2',
+        http_proxy_bypass_patterns: [],
       })
       await vpn.syncMobileVpnService({ preferredInstanceId: LOCAL_PROXY_INSTANCE_ID })
-      expect(mocks.startVpn).toHaveBeenLastCalledWith(expect.objectContaining({
-        instanceId: LOCAL_PROXY_INSTANCE_ID,
-        mtu: 9000,
-        httpProxyHost: '127.0.0.1',
-        httpProxyPort: 7890,
-      }))
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+      expect(vpn.isDeferredMtuUpgradePending()).toBe(true)
 
+      // Subsequent idle update while Mesh stays closed must NOT trigger a late rebuild either.
+      await vpn.onNetworkInstanceUpdate(LOCAL_PROXY_INSTANCE_ID)
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+
+      // Passive Mesh start while Proxy owns tun0 reconciles in-place via reconfigure_vpn.
       mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
       mocks.getMobileTunConfig.mockResolvedValue({
         instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID], rejected: [],
         addresses: ['10.126.126.2/24', '172.19.0.1/30'],
         routes: ['0.0.0.0/0', '10.126.126.0/24'], dns: '172.19.0.2',
+        http_proxy_bypass_patterns: ['10.126.126.*', '*.et.net'],
       })
       await vpn.onNetworkInstanceChange('mesh-1', { passive: true })
-      const passiveReq = mocks.startVpn.mock.calls.at(-1)?.[0] as Record<string, unknown>
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(2)
+      const passiveReq = mocks.reconfigureVpn.mock.calls.at(-1)?.[0] as Record<string, unknown>
       expect(passiveReq.instanceId).toBe(LOCAL_PROXY_INSTANCE_ID)
       expect(passiveReq.mtu).toBe(1300)
-      expect(passiveReq.httpProxyHost).toBeUndefined()
+      expect(passiveReq.httpProxyHost).toBe('127.0.0.1')
+      expect(passiveReq.httpProxyPort).toBe(7890)
+      expect(passiveReq.httpProxyBypassList).toEqual(expect.arrayContaining(['10.126.126.*', '*.et.net']))
     } finally {
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('Scenario A & B: host MobileProxyHints drive zero-rebuild mesh removal and 2-stage reconfigure on hard change', async () => {
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+    const makeHostSnapshot = (rev: string, overrides?: Partial<typeof policy>, hintOverrides?: Record<string, unknown>) => ({
+      state_generation: 1,
+      remote_override_enabled: false,
+      has_local_baseline: true,
+      visible_native_endpoints: [],
+      effective_policy: { ...policy, ...overrides },
+      mobile_hints: {
+        enabled: true,
+        desired_mtu: 9000,
+        system_http_proxy_enabled: true,
+        mixed_enabled: true,
+        mixed_port: 7890,
+        allow_lan: false,
+        has_inbound_auth: false,
+        bypass_lan: true,
+        disallowed_applications: [],
+        ...hintOverrides,
+      },
+      accepted_sync_seq: 1,
+      persisted_controller_revision_sha256: '',
+      desired_effective_revision_sha256: rev,
+      applied_effective_revision_sha256: '',
+      apply_state: 'pending' as const,
+      last_apply_error: null,
+    })
+
+    try {
+      setLatestHostProxySnapshot(makeHostSnapshot('rev-1'))
+      const vpn = await loadVpnModule()
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        dns: '172.19.0.2',
+        http_proxy_bypass_patterns: ['10.126.126.*'],
+      })
+      mocks.startVpn.mockImplementation(async (request) => {
+        await nativeEstablished(request, 10, false)
+        return {}
+      })
+
+      // Even if preferredInstanceId is mesh-1, stable primary anchor locks owner to LOCAL_PROXY_INSTANCE_ID.
+      await vpn.syncMobileVpnService({ preferredInstanceId: 'mesh-1', strict: true })
+      expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+        instanceId: LOCAL_PROXY_INSTANCE_ID,
+        mtu: 1300,
+      }))
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith('rev-1', null)
+
+      // Closing last mesh network while proxy stays ON -> ZERO stop_vpn and ZERO reconfigure_vpn!
+      setLatestHostProxySnapshot(makeHostSnapshot('rev-2'))
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        dns: '172.19.0.2',
+        http_proxy_bypass_patterns: [],
+      })
+      await vpn.syncMobileVpnService()
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).not.toHaveBeenCalled()
+      expect(vpn.isDeferredMtuUpgradePending()).toBe(true)
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith('rev-2', null)
+
+      // Hard proxy hint change (disallowed_applications changed) -> Scenario B 2-stage reconfigure!
+      setLatestHostProxySnapshot(makeHostSnapshot('rev-3', undefined, { disallowed_applications: ['com.example.bank'] }))
+      await vpn.onNetworkInstanceUpdate(LOCAL_PROXY_INSTANCE_ID)
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+      expect(mocks.reconfigureVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+        instanceId: LOCAL_PROXY_INSTANCE_ID,
+        mtu: 9000,
+        disallowedApplications: ['com.example.bank'],
+      }))
+      const reqId = mocks.reconfigureVpn.mock.calls[0][0].requestId as string
+      expect(mocks.reconfigureTunFd).toHaveBeenCalledWith(20, LOCAL_PROXY_INSTANCE_ID, reqId)
+      expect(mocks.finalizeReconfigureVpn).toHaveBeenCalledWith({ requestId: reqId })
+      expect(mocks.rollbackReconfigureVpn).not.toHaveBeenCalled()
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith('rev-3', null)
+      expect(vpn.isDeferredMtuUpgradePending()).toBe(false)
+    } finally {
+      setLatestHostProxySnapshot(null)
+    }
+  })
+
+  it('fault injection 1: establish_failed keeps old VPN running without calling reconfigureTunFd or stop_vpn', async () => {
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+
+    try {
+      setLatestHostProxySnapshot({
+        state_generation: 1,
+        remote_override_enabled: false,
+        has_local_baseline: true,
+        visible_native_endpoints: [],
+        effective_policy: policy,
+        mobile_hints: {
+          enabled: true,
+          desired_mtu: 9000,
+          system_http_proxy_enabled: true,
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          has_inbound_auth: false,
+          bypass_lan: true,
+          disallowed_applications: [],
+        },
+        accepted_sync_seq: 1,
+        persisted_controller_revision_sha256: '',
+        desired_effective_revision_sha256: 'rev-est-fail',
+        applied_effective_revision_sha256: '',
+        apply_state: 'pending',
+        last_apply_error: null,
+      })
+
+      const vpn = await loadVpnModule()
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        dns: '172.19.0.2',
+      })
+      await vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+      // Mesh joins, but Android builder.establish() fails -> keep old VPN untouched!
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        dns: '172.19.0.2',
+      })
+      mocks.reconfigureVpn.mockResolvedValueOnce({ stage: 'establish_failed', errorMsg: 'builder_establish_null' })
+
+      await expect(vpn.syncMobileVpnService({ strict: true })).rejects.toThrow('vpn_tun_start_failed')
+      expect(mocks.reconfigureTunFd).not.toHaveBeenCalled()
+      expect(mocks.finalizeReconfigureVpn).not.toHaveBeenCalled()
+      expect(mocks.rollbackReconfigureVpn).not.toHaveBeenCalled()
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith('rev-est-fail', 'builder_establish_null')
+    } finally {
+      setLatestHostProxySnapshot(null)
+    }
+  })
+
+  it('fault injection 2: established -> Rust reconfigureTunFd fails twice -> rollback restores fd and finalizes (no silent blackhole)', async () => {
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+
+    try {
+      setLatestHostProxySnapshot({
+        state_generation: 2,
+        remote_override_enabled: false,
+        has_local_baseline: true,
+        visible_native_endpoints: [],
+        effective_policy: policy,
+        mobile_hints: {
+          enabled: true,
+          desired_mtu: 9000,
+          system_http_proxy_enabled: true,
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          has_inbound_auth: false,
+          bypass_lan: true,
+          disallowed_applications: [],
+        },
+        accepted_sync_seq: 1,
+        persisted_controller_revision_sha256: '',
+        desired_effective_revision_sha256: 'rev-rb-ok',
+        applied_effective_revision_sha256: '',
+        apply_state: 'pending',
+        last_apply_error: null,
+      })
+
+      const vpn = await loadVpnModule()
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        dns: '172.19.0.2',
+      })
+      await vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        dns: '172.19.0.2',
+      })
+      mocks.reconfigureVpn.mockResolvedValueOnce({ stage: 'established', fd: 77, requestId: 'req-rb-1' })
+      // Fail twice on new fd 77, then succeed on restored fd 88!
+      mocks.reconfigureTunFd
+        .mockRejectedValueOnce(new Error('Core TUN installation failed'))
+        .mockRejectedValueOnce(new Error('Core TUN installation failed'))
+        .mockResolvedValueOnce(undefined)
+      mocks.rollbackReconfigureVpn.mockResolvedValueOnce({ stage: 'restored', fd: 88, requestId: 'req-rb-1' })
+      mocks.finalizeReconfigureVpn.mockResolvedValueOnce({ restoredPreviousInterface: true })
+
+      await expect(vpn.syncMobileVpnService({ strict: true })).rejects.toThrow('vpn_tun_fd_failed')
+
+      expect(mocks.reconfigureTunFd).toHaveBeenCalledTimes(3)
+      expect(mocks.reconfigureTunFd).toHaveBeenNthCalledWith(1, 77, LOCAL_PROXY_INSTANCE_ID, 'req-rb-1')
+      expect(mocks.reconfigureTunFd).toHaveBeenNthCalledWith(2, 77, LOCAL_PROXY_INSTANCE_ID, 'req-rb-1')
+      expect(mocks.rollbackReconfigureVpn).toHaveBeenCalledWith({ requestId: 'req-rb-1' })
+      expect(mocks.reconfigureTunFd).toHaveBeenNthCalledWith(3, 88, LOCAL_PROXY_INSTANCE_ID, 'req-rb-1', [LOCAL_PROXY_INSTANCE_ID])
+      expect(mocks.finalizeReconfigureVpn).toHaveBeenCalledWith({ requestId: 'req-rb-1' })
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(vpn.getMobileVpnError()).toBeUndefined()
+      expect(mocks.setCompatTunMtu).toHaveBeenLastCalledWith(9000)
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith(
+        'rev-rb-ok',
+        expect.stringContaining('restored_previous_interface'),
+      )
+    } finally {
+      setLatestHostProxySnapshot(null)
+    }
+  })
+
+  it('fault injection 3: established -> Rust fails -> rollback_failed performs controlled stop_vpn', async () => {
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+
+    try {
+      setLatestHostProxySnapshot({
+        state_generation: 3,
+        remote_override_enabled: false,
+        has_local_baseline: true,
+        visible_native_endpoints: [],
+        effective_policy: policy,
+        mobile_hints: {
+          enabled: true,
+          desired_mtu: 9000,
+          system_http_proxy_enabled: true,
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          has_inbound_auth: false,
+          bypass_lan: true,
+          disallowed_applications: [],
+        },
+        accepted_sync_seq: 1,
+        persisted_controller_revision_sha256: '',
+        desired_effective_revision_sha256: 'rev-rb-fail',
+        applied_effective_revision_sha256: '',
+        apply_state: 'pending',
+        last_apply_error: null,
+      })
+
+      const vpn = await loadVpnModule()
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        dns: '172.19.0.2',
+      })
+      await vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        dns: '172.19.0.2',
+      })
+      mocks.reconfigureVpn.mockResolvedValueOnce({ stage: 'established', fd: 77, requestId: 'req-rb-fail' })
+      mocks.reconfigureTunFd
+        .mockRejectedValueOnce(new Error('Core TUN installation failed'))
+        .mockRejectedValueOnce(new Error('Core TUN installation failed'))
+      mocks.rollbackReconfigureVpn.mockResolvedValueOnce({
+        stage: 'rollback_failed',
+        errorMsg: 'vpn_rollback_establish_failed',
+      })
+
+      await expect(vpn.syncMobileVpnService({ strict: true })).rejects.toThrow('vpn_tun_fd_failed')
+
+      expect(mocks.reconfigureTunFd).toHaveBeenCalledTimes(2)
+      expect(mocks.rollbackReconfigureVpn).toHaveBeenCalledWith({ requestId: 'req-rb-fail' })
+      expect(mocks.finalizeReconfigureVpn).not.toHaveBeenCalled()
+      expect(mocks.stopVpn).toHaveBeenCalledTimes(1)
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith(
+        'rev-rb-fail',
+        'vpn_rollback_establish_failed',
+      )
+    } finally {
+      setLatestHostProxySnapshot(null)
+    }
+  })
+
+  it('retries Rust reconfigureTunFd once on transient error and finalizes without rollback', async () => {
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+
+    try {
+      setLatestHostProxySnapshot({
+        state_generation: 4,
+        remote_override_enabled: false,
+        has_local_baseline: true,
+        visible_native_endpoints: [],
+        effective_policy: policy,
+        mobile_hints: {
+          enabled: true,
+          desired_mtu: 9000,
+          system_http_proxy_enabled: true,
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          has_inbound_auth: false,
+          bypass_lan: true,
+          disallowed_applications: [],
+        },
+        accepted_sync_seq: 1,
+        persisted_controller_revision_sha256: '',
+        desired_effective_revision_sha256: 'rev-retry-ok',
+        applied_effective_revision_sha256: '',
+        apply_state: 'pending',
+        last_apply_error: null,
+      })
+
+      const vpn = await loadVpnModule()
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        dns: '172.19.0.2',
+      })
+      await vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: ['mesh-1', LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['10.126.126.2/24', '172.19.0.1/30'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        dns: '172.19.0.2',
+      })
+      mocks.reconfigureVpn.mockImplementationOnce(async request => {
+        mocks.setPendingReconfigure({ request, fd: 66 })
+        return { stage: 'established', fd: 66, requestId: 'req-retry-ok' }
+      })
+      mocks.reconfigureTunFd
+        .mockRejectedValueOnce(new Error('transient busy'))
+        .mockResolvedValueOnce(undefined)
+
+      await vpn.syncMobileVpnService({ strict: true })
+      expect(mocks.reconfigureTunFd).toHaveBeenCalledTimes(2)
+      expect(mocks.finalizeReconfigureVpn).toHaveBeenCalledWith({ requestId: 'req-retry-ok' })
+      expect(mocks.rollbackReconfigureVpn).not.toHaveBeenCalled()
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      expect(mocks.notifyAndroidVpnProxyApplied).toHaveBeenLastCalledWith('rev-retry-ok', null)
+
+      // Closing mesh whose CIDR overlaps a physical subnet falls back to Scenario B reconfigure_vpn.
+      vpn.setAndroidPhysicalSubnets(['10.126.126.0/24'])
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        dns: '172.19.0.2',
+      })
+      await vpn.syncMobileVpnService({ strict: true })
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(2)
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+    } finally {
+      setLatestHostProxySnapshot(null)
     }
   })
 
@@ -1855,5 +2354,808 @@ describe('shared mobile TUN configuration', () => {
       dnsServers: ['192.0.2.53', 'fd00::2'],
     })
     expect(mocks.onNetworkChanged).toHaveBeenCalledWith(true, 1420, ['192.0.2.53', 'fd00::2'])
+  })
+
+  it('forwards Android physical network handles for multi-network socket binding', async () => {
+    await loadVpnModule()
+    await mocks.listeners.get('vpn_network_changed')?.({
+      networkChanged: false,
+      mtu: 1500,
+      dnsServers: ['192.0.2.53'],
+      physicalNetworks: [
+        { networkHandle: '432902426829', interfaceName: 'wlan0', isWifi: true, isCellular: false, isPrimary: true },
+        { networkHandle: '437197394125', interfaceName: 'rmnet_data0', isWifi: false, isCellular: true, isPrimary: false },
+      ],
+    })
+    expect(mocks.onNetworkChanged).toHaveBeenLastCalledWith(
+      false,
+      1500,
+      ['192.0.2.53'],
+      [
+        { networkHandle: '432902426829', interfaceName: 'wlan0', isWifi: true, isCellular: false, isPrimary: true },
+        { networkHandle: '437197394125', interfaceName: 'rmnet_data0', isWifi: false, isCellular: true, isPrimary: false },
+      ],
+    )
+  })
+
+  it('serializes concurrent syncMobileVpnService calls behind in-flight doReconfigureVpn without cold restarts', async () => {
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+    const vpn = await loadVpnModule()
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+    await vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+    let releaseReconfTun!: () => void
+    let enteredReconfTun!: () => void
+    const inReconfTun = new Promise<void>(resolve => { enteredReconfTun = resolve })
+    mocks.reconfigureTunFd.mockImplementationOnce(async () => {
+      enteredReconfTun()
+      await new Promise<void>(resolve => { releaseReconfTun = resolve })
+    })
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+      routes: ['0.0.0.0/0', '10.126.126.0/24'],
+      dns: '172.19.0.2',
+    })
+
+    const firstSync = vpn.syncMobileVpnService({ preferredInstanceId: LOCAL_PROXY_INSTANCE_ID })
+    await inReconfTun
+
+    // Concurrent sync calls arrive while reconfigureTunFd is mid-flight and native still reports R1.
+    const racingSync1 = vpn.syncMobileVpnService({ preferredInstanceId: LOCAL_PROXY_INSTANCE_ID })
+    const racingSync2 = vpn.syncMobileVpnService()
+    releaseReconfTun()
+    await Promise.all([firstSync, racingSync1, racingSync2])
+
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(mocks.startVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.finalizeReconfigureVpn).toHaveBeenCalledTimes(1)
+  })
+
+  it('Sequence 3: stopping Proxy while Mesh stays ON migrates in-place via doReconfigureVpn without stop_vpn', async () => {
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+    const vpn = await loadVpnModule()
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+      routes: ['0.0.0.0/0', '10.126.126.0/24'],
+      dns: '172.19.0.2',
+    })
+    await vpn.syncMobileVpnService({ strict: true })
+    expect(mocks.startVpn).toHaveBeenCalledWith(expect.objectContaining({
+      instanceId: LOCAL_PROXY_INSTANCE_ID,
+      ipv4Addr: '172.19.0.1/30',
+      ipv4Addrs: ['172.19.0.1/30', '10.126.126.2/24'],
+    }))
+
+    // Stop Proxy while Mesh stays ON -> must migrate owner LOCAL_PROXY_INSTANCE_ID -> mesh-1 in-place!
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: ['mesh-1'],
+      rejected: [],
+      addresses: ['10.126.126.2/24'],
+      routes: ['10.126.126.0/24'],
+      dns: undefined,
+    })
+    await vpn.syncMobileVpnService({ strict: true })
+
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.reconfigureVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      instanceId: 'mesh-1',
+      ipv4Addr: '10.126.126.2/24',
+      ipv4Addrs: ['10.126.126.2/24'],
+      routes: ['10.126.126.0/24'],
+    }))
+    expect(mocks.reconfigureTunFd).toHaveBeenCalledWith(20, 'mesh-1', expect.any(String))
+    expect(mocks.finalizeReconfigureVpn).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries when a Mesh member is Starting (not no_tun) and detects membersChanged when it becomes Running', async () => {
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+    const vpn = await loadVpnModule()
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    setConfig('mesh-static'); setReady('mesh-static', '10.126.126.2')
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-static', 'mesh-notun'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [
+        { instance_id: 'mesh-static', error: 'TUN-enabled instance is starting' },
+        { instance_id: 'mesh-notun', error: 'TUN is disabled on this instance' },
+      ],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+    await vpn.syncMobileVpnService({ strict: true })
+    expect(mocks.startVpn).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(1)
+
+    // 2s later mesh-static finishes Starting -> Running; mesh-notun stays rejected with no further timer retries.
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-static'],
+      rejected: [{ instance_id: 'mesh-notun', error: 'TUN is disabled on this instance' }],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+    await vi.advanceTimersByTimeAsync(2000)
+
+    expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('Scenario A skips tun0 rebuild even when closing Mesh restores carved excluded_routes holes', async () => {
+    const { LOCAL_PROXY_INSTANCE_ID, setLatestHostProxySnapshot } = await import('./local_proxy')
+    const vpn = await loadVpnModule()
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    setConfig('mesh-1'); setReady('mesh-1', '10.188.0.2')
+
+    const makeSnapshot = (hasMesh: boolean) => ({
+      generation: hasMesh ? 1 : 2,
+      apply_state: 'pending' as const,
+      desired_effective_revision_sha256: hasMesh ? 'rev-dual' : 'rev-proxy-only',
+      applied_effective_revision_sha256: '',
+      effective_policy: {
+        enabled: true,
+        tun_enabled: true,
+        tun_mtu: 9000,
+        bypass_lan: true,
+        direct_bypass_cidrs: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+        disallowed_applications: [],
+        local_inbound: {
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          auth_username: '',
+          auth_password: '',
+          system_http_proxy: true,
+        },
+      },
+      mobile_hints: {
+        enabled: true,
+        desired_mtu: hasMesh ? 1300 : 9000,
+        system_http_proxy_enabled: true,
+        mixed_enabled: true,
+        mixed_port: 7890,
+        allow_lan: false,
+        has_inbound_auth: false,
+        bypass_lan: true,
+        disallowed_applications: [],
+      },
+    })
+    setLatestHostProxySnapshot(makeSnapshot(true) as never)
+    vpn.setAndroidPhysicalSubnets(['192.168.110.0/24'])
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.188.0.2/24'],
+      routes: ['0.0.0.0/0', '10.188.0.0/24', '172.19.0.0/30', '172.19.0.2/32'],
+      excluded_routes: ['10.0.0.0/9', '10.128.0.0/11', '172.16.0.0/12', '192.168.0.0/16'],
+      dns: '172.19.0.2',
+    })
+    await vpn.syncMobileVpnService({ strict: true })
+    expect(mocks.startVpn).toHaveBeenCalledTimes(1)
+
+    // Close mesh-1: carved excluded_routes return to full ['10.0.0.0/8', ...], while raw direct_bypass_cidrs is unchanged.
+    setLatestHostProxySnapshot(makeSnapshot(false) as never)
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0', '172.19.0.0/30', '172.19.0.2/32'],
+      excluded_routes: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'],
+      dns: '172.19.0.2',
+    })
+    await vpn.syncMobileVpnService({ strict: true })
+
+    // ZERO rebuild (neither stopVpn nor reconfigureVpn) AND subsequent idle sync stays a no-op!
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(mocks.reconfigureVpn).not.toHaveBeenCalled()
+    await vpn.syncMobileVpnService({ strict: true })
+    expect(mocks.reconfigureVpn).not.toHaveBeenCalled()
+    setLatestHostProxySnapshot(null)
+  })
+
+  it('queues passive post_run and DHCP/route updates during startup without canceling in-flight start and handles multi-Mesh updates', async () => {
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+    const vpn = await loadVpnModule()
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    setConfig('mesh-1'); setReady('mesh-1', '10.10.0.2')
+    setConfig('mesh-2'); setReady('mesh-2', '10.20.0.2')
+
+    let releaseStartAttach!: () => void
+    let enteredStartAttach!: () => void
+    const inStartAttach = new Promise<void>(resolve => { enteredStartAttach = resolve })
+    mocks.setTunFd.mockImplementationOnce(async () => {
+      enteredStartAttach()
+      await new Promise<void>(resolve => { releaseStartAttach = resolve })
+    })
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+
+    const starting = vpn.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+    await inStartAttach
+
+    // While curVpnStatus.running is still false (mid-startup), mesh-1 finishes post_run and updates DHCP/routes.
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.10.0.2/24'],
+      routes: ['0.0.0.0/0', '10.10.0.0/24'],
+      dns: '172.19.0.2',
+    })
+    const passiveJoin = vpn.onNetworkInstanceChange('mesh-1', { passive: true })
+    const dhcpUpdate = vpn.onNetworkInstanceUpdate('mesh-1')
+
+    releaseStartAttach()
+    await Promise.all([starting, passiveJoin, dhcpUpdate])
+
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(mocks.startVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.reconfigureVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      ipv4Addrs: ['172.19.0.1/30', '10.10.0.2/24'],
+      routes: ['0.0.0.0/0', '10.10.0.0/24'],
+    }))
+
+    // Multi-Mesh without Proxy: mesh-1 owns TUN, mesh-2 DHCP update still reconciles through mesh-1.
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: ['mesh-1'],
+      rejected: [],
+      addresses: ['10.10.0.2/24'],
+      routes: ['10.10.0.0/24'],
+      dns: undefined,
+    })
+    await vpn.syncMobileVpnService({ strict: true })
+    expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(2)
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1', 'mesh-2'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: ['mesh-1', 'mesh-2'],
+      rejected: [],
+      addresses: ['10.10.0.2/24', '10.20.0.2/24'],
+      routes: ['10.10.0.0/24', '10.20.0.0/24'],
+      dns: undefined,
+    })
+    await vpn.onNetworkInstanceUpdate('mesh-2')
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(3)
+    expect(mocks.reconfigureVpn).toHaveBeenLastCalledWith(expect.objectContaining({
+      instanceId: 'mesh-1',
+      ipv4Addrs: ['10.10.0.2/24', '10.20.0.2/24'],
+      routes: ['10.10.0.0/24', '10.20.0.0/24'],
+    }))
+  })
+
+  it('hydrates full native statusSnapshot on warm WebView adoption without spurious rebuild, clamps shared.effective_mtu, and fixes 172.20-29 bypass', async () => {
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+
+    try {
+      setLatestHostProxySnapshot({
+        state_generation: 10,
+        remote_override_enabled: false,
+        has_local_baseline: true,
+        visible_native_endpoints: [],
+        effective_policy: policy,
+        mobile_hints: {
+          enabled: true,
+          desired_mtu: 9000,
+          system_http_proxy_enabled: true,
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          has_inbound_auth: false,
+          bypass_lan: true,
+          disallowed_applications: ['com.example.bank'],
+        },
+        accepted_sync_seq: 1,
+        persisted_controller_revision_sha256: '',
+        desired_effective_revision_sha256: 'rev-warm-full',
+        applied_effective_revision_sha256: 'rev-warm-full',
+        apply_state: 'applied',
+        last_apply_error: null,
+      })
+
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+        rejected: [],
+        addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        excluded_routes: ['192.168.0.0/16'],
+        disallowed_applications: ['com.example.bank'],
+        http_proxy_bypass_patterns: ['10.126.126.*'],
+        effective_mtu: 1280,
+        dns: '172.19.0.2',
+      })
+
+      // First verify fresh start clamps MTU to shared.effective_mtu = 1280 and uses exact 172.20-29 bypass (no 172.2*).
+      const vpn1 = await loadVpnModule()
+      await vpn1.syncMobileVpnService({ strict: true })
+      const startedReq = mocks.startVpn.mock.calls[0][0] as Record<string, unknown>
+      expect(startedReq.mtu).toBe(1280)
+      const bypassList = startedReq.httpProxyBypassList as string[]
+      expect(bypassList).not.toContain('172.2*')
+      expect(bypassList).toEqual(expect.arrayContaining(['172.20.*', '172.21.*', '172.29.*']))
+      vpn1.disposeMobileVpnService()
+
+      // Simulate recreated WebView adopting the warm native snapshot with all hydrated fields.
+      vi.resetModules()
+      const { setLatestHostProxySnapshot: setLatestHost2 } = await import('./local_proxy')
+      setLatestHost2({
+        state_generation: 10,
+        remote_override_enabled: false,
+        has_local_baseline: true,
+        visible_native_endpoints: [],
+        effective_policy: policy,
+        mobile_hints: {
+          enabled: true,
+          desired_mtu: 9000,
+          system_http_proxy_enabled: true,
+          mixed_enabled: true,
+          mixed_port: 7890,
+          allow_lan: false,
+          has_inbound_auth: false,
+          bypass_lan: true,
+          disallowed_applications: ['com.example.bank'],
+        },
+        accepted_sync_seq: 1,
+        persisted_controller_revision_sha256: '',
+        desired_effective_revision_sha256: 'rev-warm-full',
+        applied_effective_revision_sha256: 'rev-warm-full',
+        apply_state: 'applied',
+        last_apply_error: null,
+      })
+      mocks.startVpn.mockClear()
+      mocks.stopVpn.mockClear()
+      mocks.reconfigureVpn.mockClear()
+
+      const warmSnapshot = {
+        state: 'established',
+        running: true,
+        established: true,
+        requestId: 'warm-full-req',
+        instanceId: LOCAL_PROXY_INSTANCE_ID,
+        fd: 33,
+        ipv4Addr: '172.19.0.1/30',
+        ipv4Addrs: ['172.19.0.1/30', '10.126.126.2/24'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+        excludedRoutes: ['192.168.0.0/16'],
+        disallowedApplications: ['com.example.bank'],
+        mtu: 1280,
+        dns: '172.19.0.2',
+        httpProxyHost: '127.0.0.1',
+        httpProxyPort: 7890,
+        httpProxyBypassList: bypassList,
+      }
+      mocks.getLocalVpnStatus.mockResolvedValue(warmSnapshot)
+      mocks.getVpnStatus.mockResolvedValue(warmSnapshot)
+
+      const vpn2 = await loadVpnModule()
+      expect(await vpn2.observeMobileVpnService()).toBe(true)
+      expect(mocks.startVpn).not.toHaveBeenCalled()
+      expect(mocks.reconfigureVpn).not.toHaveBeenCalled()
+      expect(mocks.stopVpn).not.toHaveBeenCalled()
+      setLatestHost2(null)
+    } finally {
+      setLatestHostProxySnapshot(null)
+    }
+  })
+
+  it('hardens doReconfigureVpn: cleans up on finalize error, cancels cleanly after Stage 1, and preserves desiredVpnInstanceId on owner-migration rollback', async () => {
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+
+    // Case 1: finalize_reconfigure_vpn returns errorMsg -> must call doStopVpn(true) to avoid leaking pendingNewInterface.
+    const vpn1 = await loadVpnModule()
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+    await vpn1.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+      routes: ['0.0.0.0/0', '10.126.126.0/24'],
+      dns: '172.19.0.2',
+    })
+    mocks.finalizeReconfigureVpn.mockResolvedValueOnce({ errorMsg: 'pending_interface_commit_failed' })
+    await expect(vpn1.syncMobileVpnService({ strict: true })).rejects.toThrow('vpn_tun_fd_failed')
+    expect(mocks.stopVpn).toHaveBeenCalledTimes(1)
+    vpn1.disposeMobileVpnService()
+
+    // Case 2: suspendMobileVpnService cancels during Stage 1 reconfigure_vpn -> rollback + stop instead of reconfigureTunFd.
+    vi.resetModules()
+    mocks.stopVpn.mockClear()
+    mocks.reconfigureVpn.mockClear()
+    mocks.reconfigureTunFd.mockClear()
+    mocks.rollbackReconfigureVpn.mockClear()
+    mocks.finalizeReconfigureVpn.mockClear()
+    const vpn2 = await loadVpnModule()
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+    await vpn2.onNetworkInstanceChange(LOCAL_PROXY_INSTANCE_ID, { strict: true })
+
+    let releaseReconf!: (val: Record<string, unknown>) => void
+    let enteredReconf!: () => void
+    const inReconf = new Promise<void>(resolve => { enteredReconf = resolve })
+    mocks.reconfigureVpn.mockImplementationOnce(async () => {
+      enteredReconf()
+      return new Promise(resolve => { releaseReconf = resolve })
+    })
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+      routes: ['0.0.0.0/0', '10.126.126.0/24'],
+      dns: '172.19.0.2',
+    })
+    const reconfSync = vpn2.syncMobileVpnService({ strict: true }).catch(err => err)
+    await inReconf
+    const stopping = vpn2.suspendMobileVpnService()
+    releaseReconf({ stage: 'established', fd: 51, requestId: 'req-canceled-1' })
+    const cancelErr = await reconfSync
+    await stopping
+    expect(cancelErr).toBeInstanceOf(Error)
+    expect((cancelErr as Error).message).toBe('vpn_request_canceled')
+    expect(mocks.reconfigureTunFd).not.toHaveBeenCalled()
+    expect(mocks.rollbackReconfigureVpn).toHaveBeenCalledWith({ requestId: 'req-canceled-1' })
+    expect(mocks.stopVpn).toHaveBeenCalled()
+    vpn2.disposeMobileVpnService()
+
+    // Case 3: Sequence 3 (Proxy -> mesh-1) Stage 2 rollback restores desiredVpnInstanceId to Proxy without setting fatal mobileVpnError.
+    vi.resetModules()
+    mocks.stopVpn.mockClear()
+    mocks.reconfigureVpn.mockClear()
+    mocks.reconfigureTunFd.mockClear()
+    mocks.rollbackReconfigureVpn.mockClear()
+    mocks.finalizeReconfigureVpn.mockClear()
+    const vpn3 = await loadVpnModule()
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+      rejected: [],
+      addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+      routes: ['0.0.0.0/0', '10.126.126.0/24'],
+      dns: '172.19.0.2',
+    })
+    await vpn3.syncMobileVpnService({ strict: true })
+
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: ['mesh-1'] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: ['mesh-1'],
+      rejected: [],
+      addresses: ['10.126.126.2/24'],
+      routes: ['10.126.126.0/24'],
+      dns: undefined,
+    })
+    mocks.reconfigureVpn.mockResolvedValueOnce({ stage: 'established', fd: 91, requestId: 'req-seq3-rb' })
+    mocks.reconfigureTunFd
+      .mockRejectedValueOnce(new Error('Core TUN installation failed'))
+      .mockRejectedValueOnce(new Error('Core TUN installation failed'))
+      .mockResolvedValueOnce(undefined)
+    mocks.rollbackReconfigureVpn.mockResolvedValueOnce({ stage: 'restored', fd: 92, requestId: 'req-seq3-rb' })
+    mocks.finalizeReconfigureVpn.mockImplementationOnce(async () => {
+      const restoredSnapshot = {
+        state: 'established',
+        running: true,
+        established: true,
+        requestId: 'req-seq3-rb',
+        instanceId: LOCAL_PROXY_INSTANCE_ID,
+        fd: 92,
+        ipv4Addr: '172.19.0.1/30',
+        ipv4Addrs: ['172.19.0.1/30', '10.126.126.2/24'],
+        routes: ['0.0.0.0/0', '10.126.126.0/24'],
+      }
+      mocks.getVpnStatus.mockResolvedValue(restoredSnapshot)
+      mocks.getLocalVpnStatus.mockResolvedValue(restoredSnapshot)
+      return { restoredPreviousInterface: true }
+    })
+
+    // Non-strict background sync should preserve live VPN without fatal error or stop_vpn.
+    await vpn3.syncMobileVpnService()
+    expect(mocks.reconfigureTunFd).toHaveBeenNthCalledWith(
+      3,
+      92,
+      LOCAL_PROXY_INSTANCE_ID,
+      'req-seq3-rb',
+      [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+    )
+    expect(mocks.stopVpn).not.toHaveBeenCalled()
+    expect(vpn3.getMobileVpnError()).toBeUndefined()
+    expect(await vpn3.observeMobileVpnService()).toBe(true)
+    vpn3.disposeMobileVpnService()
+  })
+
+  it('Quick-Tile START selects LOCAL_PROXY_INSTANCE_ID when no Mesh instances exist but host proxy policy is enabled', async () => {
+    const { executeVpnTileAction } = await import('./mobile_vpn_tile')
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+    const api = {
+      list_network_instance_ids: vi.fn(async () => ({ running_inst_ids: [], disabled_inst_ids: [] })),
+      get_network_config: vi.fn(),
+      get_network_metas: vi.fn(async () => ({ metas: {} })),
+      update_network_instance_state: vi.fn(async () => undefined),
+    } as never
+    mocks.getDeviceProxySyncState.mockResolvedValue({
+      state_generation: 1,
+      snapshot: {
+        effective_policy: { enabled: true, tun_enabled: true },
+        mobile_hints: { enabled: true },
+      },
+    })
+
+    const syncVpnService = vi.fn(async () => undefined)
+    const immediate = await executeVpnTileAction('start', api, { syncVpnService })
+    expect(syncVpnService).toHaveBeenCalledWith(LOCAL_PROXY_INSTANCE_ID)
+    expect(immediate).toEqual({ action: 'start', instanceId: LOCAL_PROXY_INSTANCE_ID, changed: false })
+
+    // If DeviceProxyManager is still spawning LOCAL_PROXY_INSTANCE_ID asynchronously, mark pending instead of failing.
+    syncVpnService.mockRejectedValueOnce(new Error('vpn_no_network'))
+    const pending = await executeVpnTileAction('start', api, { syncVpnService })
+    expect(pending).toEqual({ action: 'start', instanceId: LOCAL_PROXY_INSTANCE_ID, changed: false, pending: true })
+
+    // Explicitly excluding LOCAL_PROXY_INSTANCE_ID (Mesh FAB start) must still return changed: false without starting Proxy.
+    syncVpnService.mockClear()
+    const excluded = await executeVpnTileAction('start', api, {
+      excludeInstanceIds: [LOCAL_PROXY_INSTANCE_ID],
+      syncVpnService,
+    })
+    expect(syncVpnService).not.toHaveBeenCalled()
+    expect(excluded).toEqual({ action: 'start', changed: false })
+  })
+
+  it('stops and starts fresh instead of reconfiguring when native VPN is unowned or stopping (P1-3)', async () => {
+    vi.resetModules()
+    const { LOCAL_PROXY_INSTANCE_ID } = await import('./local_proxy')
+    mocks.stopVpn.mockClear()
+    mocks.startVpn.mockClear()
+    mocks.reconfigureVpn.mockClear()
+    mocks.setTunFd.mockClear()
+
+    setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+    let nativeState: 'stopping' | 'stopped' | 'established' = 'stopping'
+    let activeReqId = 'stale-stopping-req'
+    let activeInstId = LOCAL_PROXY_INSTANCE_ID
+    mocks.getVpnStatus.mockImplementation(async () => ({
+      running: nativeState !== 'stopped',
+      state: nativeState,
+      established: nativeState === 'established',
+      requestId: activeReqId,
+      instanceId: activeInstId,
+      fd: nativeState === 'established' ? 77 : undefined,
+    }))
+    mocks.stopVpn.mockImplementation(async () => {
+      nativeState = 'stopped'
+      return {}
+    })
+    mocks.startVpn.mockImplementation(async (req: { requestId?: string; instanceId?: string }) => {
+      activeReqId = req.requestId ?? 'fresh-req'
+      activeInstId = req.instanceId ?? LOCAL_PROXY_INSTANCE_ID
+      nativeState = 'established'
+      return {}
+    })
+    mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+    mocks.getMobileTunConfig.mockResolvedValue({
+      instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+      rejected: [],
+      addresses: ['172.19.0.1/30'],
+      routes: ['0.0.0.0/0'],
+      dns: '172.19.0.2',
+    })
+
+    const vpn = await loadVpnModule()
+    await vpn.syncMobileVpnService({ strict: true })
+
+    expect(mocks.reconfigureVpn).not.toHaveBeenCalled()
+    expect(mocks.stopVpn).toHaveBeenCalled()
+    expect(mocks.startVpn).toHaveBeenCalledTimes(1)
+    expect(mocks.setTunFd).toHaveBeenCalledTimes(1)
+    vpn.disposeMobileVpnService()
+  })
+
+  it('Scenario A triggers reconfigure on later Wi-Fi subnet overlap and never skips added multi-Mesh routes (P1-4)', async () => {
+    vi.resetModules()
+    const {
+      LOCAL_PROXY_INSTANCE_ID,
+      compileLocalProxyBundle,
+      defaultLocalProxyConfig,
+      setLatestHostProxySnapshot,
+    } = await import('./local_proxy')
+    mocks.reconfigureVpn.mockClear()
+    mocks.reconfigureTunFd.mockClear()
+    mocks.finalizeReconfigureVpn.mockClear()
+    mocks.stopVpn.mockClear()
+
+    const cfg = defaultLocalProxyConfig()
+    cfg.enabled = true
+    const policy = compileLocalProxyBundle(cfg)
+    setLatestHostProxySnapshot({
+      state_generation: 11,
+      remote_override_enabled: false,
+      has_local_baseline: true,
+      visible_native_endpoints: [],
+      effective_policy: policy,
+      mobile_hints: {
+        enabled: true,
+        desired_mtu: 9000,
+        system_http_proxy_enabled: true,
+        mixed_enabled: true,
+        mixed_port: 7890,
+        allow_lan: false,
+        has_inbound_auth: false,
+        bypass_lan: true,
+        disallowed_applications: [],
+      },
+      accepted_sync_seq: 1,
+      persisted_controller_revision_sha256: '',
+      desired_effective_revision_sha256: 'rev-p1-4',
+      applied_effective_revision_sha256: 'rev-p1-4',
+      apply_state: 'applied',
+      last_apply_error: null,
+      last_apply_unix_ms: 0,
+      policy_authority: 'local',
+      last_sync_unix_ms: 0,
+    })
+
+    try {
+      setConfig(LOCAL_PROXY_INSTANCE_ID); setReady(LOCAL_PROXY_INSTANCE_ID, '172.19.0.1')
+      setConfig('mesh-1'); setReady('mesh-1', '10.126.126.2')
+      setConfig('mesh-2'); setReady('mesh-2', '10.126.127.2')
+
+      let networkChangedCb: ((payload: Record<string, unknown>) => void) | undefined
+      const origAddPluginListener = mocks.addPluginListener.getMockImplementation()
+      mocks.addPluginListener.mockImplementation(async (plugin: string, event: string, cb: (p: Record<string, unknown>) => void) => {
+        if (event === 'vpn_network_changed') networkChangedCb = cb
+        if (origAddPluginListener) return await origAddPluginListener(plugin, event, cb)
+        return { unregister: vi.fn(async () => undefined) }
+      })
+
+      const vpn = await loadVpnModule()
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1', 'mesh-2'] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1', 'mesh-2'],
+        rejected: [],
+        addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+        routes: ['0.0.0.0/0', '10.0.2.0/23', '10.126.126.0/24'],
+        excluded_routes: ['192.168.0.0/16'],
+        dns: '172.19.0.2',
+      })
+      await vpn.syncMobileVpnService({ strict: true })
+
+      // Part B: mesh-2 removed while mesh-1 adds a new route 10.99.0.0/16 -> must reconfigure!
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID, 'mesh-1'],
+        rejected: [],
+        addresses: ['172.19.0.1/30', '10.126.126.2/24'],
+        routes: ['0.0.0.0/0', '10.0.2.0/23', '10.99.0.0/16', '10.126.126.0/24'],
+        excluded_routes: ['192.168.0.0/16'],
+        dns: '172.19.0.2',
+      })
+      mocks.reconfigureVpn.mockResolvedValueOnce({ stage: 'established', fd: 81, requestId: 'req-added-route' })
+      mocks.reconfigureTunFd.mockResolvedValueOnce(undefined)
+      mocks.finalizeReconfigureVpn.mockImplementationOnce(async () => {
+        const updatedSnapshot = {
+          state: 'established',
+          running: true,
+          established: true,
+          requestId: 'req-added-route',
+          instanceId: LOCAL_PROXY_INSTANCE_ID,
+          fd: 81,
+          ipv4Addr: '172.19.0.1/30',
+          ipv4Addrs: ['172.19.0.1/30', '10.126.126.2/24'],
+          routes: ['0.0.0.0/0', '10.0.2.0/23', '10.99.0.0/16', '10.126.126.0/24'],
+          excludedRoutes: ['192.168.0.0/16'],
+          dns: '172.19.0.2',
+        }
+        mocks.getVpnStatus.mockResolvedValue(updatedSnapshot)
+        mocks.getLocalVpnStatus.mockResolvedValue(updatedSnapshot)
+        return {}
+      })
+      await vpn.syncMobileVpnService()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+
+      // Part A: close remaining mesh-1 on cellular (non-overlapping subnet) -> Scenario A skips rebuild.
+      networkChangedCb?.({ physicalSubnets: ['100.64.10.0/24'], nativeDelivered: true })
+      mocks.listNetworkInstanceIds.mockResolvedValue({ running_inst_ids: [LOCAL_PROXY_INSTANCE_ID] })
+      mocks.getMobileTunConfig.mockResolvedValue({
+        instance_ids: [LOCAL_PROXY_INSTANCE_ID],
+        rejected: [],
+        addresses: ['172.19.0.1/30'],
+        routes: ['0.0.0.0/0'],
+        excluded_routes: ['10.0.0.0/8', '192.168.0.0/16'],
+        dns: '172.19.0.2',
+      })
+      await vpn.syncMobileVpnService()
+      expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(1)
+
+      // Now hand off to Wi-Fi 10.0.2.0/23 overlapping the stale OS route -> must auto-trigger reconfigure!
+      mocks.reconfigureVpn.mockResolvedValueOnce({ stage: 'established', fd: 82, requestId: 'req-wifi-overlap' })
+      mocks.reconfigureTunFd.mockResolvedValueOnce(undefined)
+      mocks.finalizeReconfigureVpn.mockImplementationOnce(async () => {
+        const cleanSnapshot = {
+          state: 'established',
+          running: true,
+          established: true,
+          requestId: 'req-wifi-overlap',
+          instanceId: LOCAL_PROXY_INSTANCE_ID,
+          fd: 82,
+          ipv4Addr: '172.19.0.1/30',
+          ipv4Addrs: ['172.19.0.1/30'],
+          routes: ['0.0.0.0/0'],
+          excludedRoutes: ['10.0.0.0/8', '192.168.0.0/16'],
+          dns: '172.19.0.2',
+        }
+        mocks.getVpnStatus.mockResolvedValue(cleanSnapshot)
+        mocks.getLocalVpnStatus.mockResolvedValue(cleanSnapshot)
+        return {}
+      })
+      networkChangedCb?.({ physicalSubnets: ['10.0.2.0/23'], nativeDelivered: true })
+      await vi.waitFor(() => {
+        expect(mocks.reconfigureVpn).toHaveBeenCalledTimes(2)
+      })
+      vpn.disposeMobileVpnService()
+    } finally {
+      setLatestHostProxySnapshot(null)
+    }
   })
 })

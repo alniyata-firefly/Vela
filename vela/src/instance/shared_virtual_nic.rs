@@ -26,7 +26,6 @@ mod dispatcher;
 mod ifcfg;
 
 pub(crate) use ifcfg::SharedIfConfig;
-#[cfg(any(mobile, test))]
 pub(crate) use ifcfg::SharedIfConfigConflict;
 use ifcfg::SharedIfConfigDelta;
 pub use ifcfg::{SharedIfConfigClaims, SharedIpv4Route, SharedIpv6Route};
@@ -405,13 +404,16 @@ impl SharedVirtualNic {
         Ok(())
     }
 
-    #[cfg(mobile)]
+    #[cfg(any(mobile, all(test, unix)))]
     async fn ensure_dispatcher_for_mobile(
         &mut self,
         tun_fd: std::os::fd::RawFd,
         replace_tun_fd: bool,
     ) -> Result<(), Error> {
         self.ensure_valid()?;
+        if tun_fd < 0 {
+            return Err(std::io::Error::from_raw_os_error(nix::libc::EBADF).into());
+        }
         use std::os::fd::{AsRawFd, BorrowedFd};
         let owner = unsafe { BorrowedFd::borrow_raw(tun_fd) }.try_clone_to_owned()?;
         let tun_fd = owner.as_raw_fd();
@@ -419,11 +421,9 @@ impl SharedVirtualNic {
         if let Some(dispatcher) = &self.dispatcher {
             if replace_tun_fd {
                 if let Err(err) = dispatcher.update_mobile_tun_fd(tun_fd).await {
-                    self.invalidate_and_shutdown_dispatcher().await;
+                    // Make-before-break: keep existing mobile_fd_owner and dispatcher intact.
                     return Err(err);
                 }
-            }
-            if replace_tun_fd {
                 self.mobile_fd_owner = Some(owner);
             }
             return Ok(());
@@ -968,6 +968,57 @@ impl SharedVirtualNicRegistry {
             close_notifier,
             entry.member_tunnel_table(),
         )
+    }
+
+    /// Replace the active mobile shared TUN fd in place without draining members,
+    /// resetting NAT translations, or shutting down the dispatcher on failure.
+    #[cfg(any(mobile, all(test, unix)))]
+    pub async fn replace_active_mobile_tun_fd(
+        &self,
+        tun_fd: std::os::fd::RawFd,
+    ) -> Result<bool, Error> {
+        let active_nics: Vec<Arc<Mutex<SharedVirtualNic>>> = self
+            .nics
+            .values()
+            .filter(|entry| entry.is_valid())
+            .map(|entry| entry.nic())
+            .collect();
+        for nic_arc in active_nics {
+            let mut nic = nic_arc.lock().await;
+            if nic.dispatcher.is_some() {
+                nic.ensure_dispatcher_for_mobile(tun_fd, true).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Update an already-registered mobile member's claims in place on the active
+    /// `SharedVirtualNic` without draining or detaching the member's ring tunnel.
+    #[cfg(any(mobile, all(test, unix)))]
+    pub async fn update_active_mobile_member_claims(
+        &self,
+        member_id: SharedVirtualNicMemberId,
+        mut claims: SharedIfConfigClaims,
+    ) -> Result<bool, Error> {
+        let active_nics: Vec<Arc<Mutex<SharedVirtualNic>>> = self
+            .nics
+            .values()
+            .filter(|entry| entry.is_valid())
+            .map(|entry| entry.nic())
+            .collect();
+        for nic_arc in active_nics {
+            let mut nic = nic_arc.lock().await;
+            if nic.dispatcher.is_none() || !nic.member_registrations.contains_key(&member_id) {
+                continue;
+            }
+            if claims.mtu.is_none() {
+                claims.mtu = nic.ifcfg.claims_of(member_id).mtu;
+            }
+            nic.apply_member_claims(member_id, claims, false).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

@@ -30,12 +30,68 @@ struct PoolInner {
     v6_size: u128,
     v6_cursor: u128,
     capacity: usize,
+    v4_seq: u64,
     domain_to_v4: HashMap<String, Ipv4Addr>,
     v4_to_domain: HashMap<Ipv4Addr, String>,
-    v4_lru: VecDeque<String>,
+    v4_gen: HashMap<String, u64>,
+    v4_lru: VecDeque<(u64, String)>,
+    v6_seq: u64,
     domain_to_v6: HashMap<String, Ipv6Addr>,
     v6_to_domain: HashMap<Ipv6Addr, String>,
-    v6_lru: VecDeque<String>,
+    v6_gen: HashMap<String, u64>,
+    v6_lru: VecDeque<(u64, String)>,
+}
+
+impl PoolInner {
+    fn touch_v4(&mut self, key: &str) {
+        self.v4_seq = self.v4_seq.wrapping_add(1);
+        let seq = self.v4_seq;
+        self.v4_gen.insert(key.to_owned(), seq);
+        self.v4_lru.push_back((seq, key.to_owned()));
+        let limit = self.capacity.saturating_mul(2).max(64);
+        if self.v4_lru.len() > limit {
+            let gens = &self.v4_gen;
+            self.v4_lru.retain(|(s, d)| gens.get(d) == Some(s));
+        }
+    }
+
+    fn touch_v6(&mut self, key: &str) {
+        self.v6_seq = self.v6_seq.wrapping_add(1);
+        let seq = self.v6_seq;
+        self.v6_gen.insert(key.to_owned(), seq);
+        self.v6_lru.push_back((seq, key.to_owned()));
+        let limit = self.capacity.saturating_mul(2).max(64);
+        if self.v6_lru.len() > limit {
+            let gens = &self.v6_gen;
+            self.v6_lru.retain(|(s, d)| gens.get(d) == Some(s));
+        }
+    }
+
+    fn evict_oldest_v4(&mut self) -> bool {
+        while let Some((seq, oldest)) = self.v4_lru.pop_front() {
+            if self.v4_gen.get(&oldest) == Some(&seq) {
+                self.v4_gen.remove(&oldest);
+                if let Some(old_ip) = self.domain_to_v4.remove(&oldest) {
+                    self.v4_to_domain.remove(&old_ip);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn evict_oldest_v6(&mut self) -> bool {
+        while let Some((seq, oldest)) = self.v6_lru.pop_front() {
+            if self.v6_gen.get(&oldest) == Some(&seq) {
+                self.v6_gen.remove(&oldest);
+                if let Some(old_ip) = self.domain_to_v6.remove(&oldest) {
+                    self.v6_to_domain.remove(&old_ip);
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub struct FakeIpPool {
@@ -77,11 +133,15 @@ impl FakeIpPool {
                 v6_size,
                 v6_cursor: 2,
                 capacity: DEFAULT_CAPACITY,
+                v4_seq: 0,
                 domain_to_v4: HashMap::new(),
                 v4_to_domain: HashMap::new(),
+                v4_gen: HashMap::new(),
                 v4_lru: VecDeque::new(),
+                v6_seq: 0,
                 domain_to_v6: HashMap::new(),
                 v6_to_domain: HashMap::new(),
+                v6_gen: HashMap::new(),
                 v6_lru: VecDeque::new(),
             }),
         })
@@ -134,15 +194,12 @@ impl FakeIpPool {
         let key = normalize_domain(domain);
         let mut inner = self.inner.write();
         if let Some(&existing) = inner.domain_to_v4.get(&key) {
+            inner.touch_v4(&key);
             return existing;
         }
         let max_entries = inner.capacity.min(inner.v4_size.saturating_sub(3) as usize);
         while inner.domain_to_v4.len() >= max_entries {
-            if let Some(oldest) = inner.v4_lru.pop_front() {
-                if let Some(old_ip) = inner.domain_to_v4.remove(&oldest) {
-                    inner.v4_to_domain.remove(&old_ip);
-                }
-            } else {
+            if !inner.evict_oldest_v4() {
                 break;
             }
         }
@@ -157,7 +214,7 @@ impl FakeIpPool {
         };
         inner.domain_to_v4.insert(key.clone(), ip);
         inner.v4_to_domain.insert(ip, key.clone());
-        inner.v4_lru.push_back(key);
+        inner.touch_v4(&key);
         ip
     }
 
@@ -165,14 +222,11 @@ impl FakeIpPool {
         let key = normalize_domain(domain);
         let mut inner = self.inner.write();
         if let Some(&existing) = inner.domain_to_v6.get(&key) {
+            inner.touch_v6(&key);
             return existing;
         }
         while inner.domain_to_v6.len() >= inner.capacity {
-            if let Some(oldest) = inner.v6_lru.pop_front() {
-                if let Some(old_ip) = inner.domain_to_v6.remove(&oldest) {
-                    inner.v6_to_domain.remove(&old_ip);
-                }
-            } else {
+            if !inner.evict_oldest_v6() {
                 break;
             }
         }
@@ -187,7 +241,7 @@ impl FakeIpPool {
         };
         inner.domain_to_v6.insert(key.clone(), ip);
         inner.v6_to_domain.insert(ip, key.clone());
-        inner.v6_lru.push_back(key);
+        inner.touch_v6(&key);
         ip
     }
 
@@ -195,11 +249,41 @@ impl FakeIpPool {
         if !self.contains(ip) {
             return None;
         }
-        let inner = self.inner.read();
+        // Fast check: skip write lock if missing or already the most-recently-used entry.
+        let needs_touch = {
+            let inner = self.inner.read();
+            let found = match ip {
+                IpAddr::V4(v4) => inner
+                    .v4_to_domain
+                    .get(&v4)
+                    .map(|d| (d.clone(), inner.v4_lru.back().is_some_and(|(_, b)| b == d))),
+                IpAddr::V6(v6) => inner
+                    .v6_to_domain
+                    .get(&v6)
+                    .map(|d| (d.clone(), inner.v6_lru.back().is_some_and(|(_, b)| b == d))),
+            };
+            let Some((domain, is_mru)) = found else {
+                return None;
+            };
+            if is_mru {
+                return Some(domain);
+            }
+            domain
+        };
+        let mut inner = self.inner.write();
         match ip {
-            IpAddr::V4(v4) => inner.v4_to_domain.get(&v4).cloned(),
-            IpAddr::V6(v6) => inner.v6_to_domain.get(&v6).cloned(),
+            IpAddr::V4(v4) => {
+                let d = inner.v4_to_domain.get(&v4)?.clone();
+                inner.touch_v4(&d);
+                Some(d)
+            }
+            IpAddr::V6(v6) => {
+                let d = inner.v6_to_domain.get(&v6)?.clone();
+                inner.touch_v6(&d);
+                Some(d)
+            }
         }
+        .or(Some(needs_touch))
     }
 
     pub fn save_to_file(&self, path: &Path) -> anyhow::Result<()> {
@@ -211,12 +295,14 @@ impl FakeIpPool {
                 v4_entries: inner
                     .v4_lru
                     .iter()
-                    .filter_map(|d| inner.domain_to_v4.get(d).map(|&ip| (d.clone(), ip)))
+                    .filter(|(s, d)| inner.v4_gen.get(d) == Some(s))
+                    .filter_map(|(_, d)| inner.domain_to_v4.get(d).map(|&ip| (d.clone(), ip)))
                     .collect(),
                 v6_entries: inner
                     .v6_lru
                     .iter()
-                    .filter_map(|d| inner.domain_to_v6.get(d).map(|&ip| (d.clone(), ip)))
+                    .filter(|(s, d)| inner.v6_gen.get(d) == Some(s))
+                    .filter_map(|(_, d)| inner.domain_to_v6.get(d).map(|&ip| (d.clone(), ip)))
                     .collect(),
             }
         };
@@ -248,7 +334,7 @@ impl FakeIpPool {
                 let d = normalize_domain(&domain);
                 inner.domain_to_v4.insert(d.clone(), ip);
                 inner.v4_to_domain.insert(ip, d.clone());
-                inner.v4_lru.push_back(d);
+                inner.touch_v4(&d);
                 restored += 1;
             }
         }
@@ -257,7 +343,7 @@ impl FakeIpPool {
                 let d = normalize_domain(&domain);
                 inner.domain_to_v6.insert(d.clone(), ip);
                 inner.v6_to_domain.insert(ip, d.clone());
-                inner.v6_lru.push_back(d);
+                inner.touch_v6(&d);
                 restored += 1;
             }
         }
@@ -322,5 +408,43 @@ mod tests {
             Some("www.google.com")
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn hit_refreshes_lru_position_instead_of_fifo_eviction() {
+        // /28 gives v4_size=16 -> max_entries=13.
+        let pool = FakeIpPool::new(
+            "198.18.0.0/28".parse().unwrap(),
+            "fc00:f853:ccd:e793::/64".parse().unwrap(),
+            5,
+        )
+        .unwrap();
+        let first = pool.allocate_v4("hot.example");
+        let second = pool.allocate_v4("cold.example");
+        // Fill remaining 11 slots.
+        for i in 0..11 {
+            pool.allocate_v4(&format!("fill-{i}.example"));
+        }
+        // Touch hot.example via allocate and lookup so it becomes MRU.
+        assert_eq!(pool.allocate_v4("hot.example"), first);
+        assert_eq!(
+            pool.lookup_domain(IpAddr::V4(first)).as_deref(),
+            Some("hot.example")
+        );
+        // Inserting one more must evict cold.example (true LRU), NOT hot.example.
+        let newest = pool.allocate_v4("newest.example");
+        assert_eq!(
+            pool.lookup_domain(IpAddr::V4(first)).as_deref(),
+            Some("hot.example")
+        );
+        assert_ne!(
+            pool.lookup_domain(IpAddr::V4(second)).as_deref(),
+            Some("cold.example")
+        );
+        assert!(!pool.inner.read().domain_to_v4.contains_key("cold.example"));
+        assert_eq!(
+            pool.lookup_domain(IpAddr::V4(newest)).as_deref(),
+            Some("newest.example")
+        );
     }
 }
