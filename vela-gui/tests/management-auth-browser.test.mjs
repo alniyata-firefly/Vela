@@ -424,6 +424,7 @@ test('managed GUI distinguishes Core readiness, authentication, denial, and appr
     try {
       await page.addInitScript(installMockTauri, { platform: 'android', managedOnly: true });
       await page.addInitScript(() => {
+        localStorage.clear();
         localStorage.setItem('app_mode', JSON.stringify({ mode: 'normal', config_server_url: `udp://example.invalid:22020/${'A'.repeat(43)}` }));
       });
       await page.goto(address); await waitIdle(page);

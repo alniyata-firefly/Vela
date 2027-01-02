@@ -1,7 +1,7 @@
 export const localId = '11111111-1111-4111-8111-111111111111';
 export const managedId = '22222222-2222-4222-8222-222222222222';
 export function installMockTauri({ platform = 'windows', warmNativeEnabled = false, managedOnly = false } = {}) {
-  const localId = '11111111-1111-4111-8111-111111111111', managedId = '22222222-2222-4222-8222-222222222222';
+  const localId = '11111111-1111-4111-8111-111111111111', managedId = '22222222-2222-4222-8222-222222222222', localProxyId = '00000000-0000-4000-8000-000000000001';
   const uuid = id => { const h = id.replaceAll('-', ''); return { part1: parseInt(h.slice(0, 8), 16), part2: parseInt(h.slice(8, 16), 16), part3: parseInt(h.slice(16, 24), 16), part4: parseInt(h.slice(24, 32), 16) }; };
   const localConfig = { instance_id: localId, network_name: 'Local lab', network_secret: 'mock-secret', dhcp: false, virtual_ipv4: '10.100.0.2', network_length: 24, hostname: 'Mock desktop', peer_urls: ['udp://192.0.2.2:11010'], listener_urls: ['udp://0.0.0.0:11010'], bind_device: true, multi_thread: true, no_tun: false, proxy_cidrs: [], port_forwards: [] };
   const configs = {
@@ -36,6 +36,96 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
   if (localStorage.getItem('enabled_networks') === null) localStorage.setItem('enabled_networks', JSON.stringify(Object.keys(configs)));
   let nativeEnabled = initiallyEnabled, rpcReady = initiallyEnabled, nextTunFd = 10;
   let managedMeshPaused = platform === 'android' && !warmNativeEnabled;
+  let hostProxyStateGeneration = 0;
+  let hostLocalBaseline = null;
+  let previousNativeVpn = null;
+  const syncMockProxyInstance = () => {
+    const proxyEnabled = Boolean(hostLocalBaseline?.policy?.enabled) && (platform !== 'android' || nativeEnabled);
+    if (proxyEnabled) {
+      if (!configs[localProxyId]) {
+        configs[localProxyId] = {
+          instance_id: localProxyId,
+          network_name: 'vela-local-proxy',
+          dhcp: false,
+          virtual_ipv4: '172.19.0.1',
+          network_length: 30,
+          peer_urls: [],
+          listener_urls: [],
+          no_tun: false,
+          proxy_cidrs: [],
+        };
+      }
+      sources[localProxyId] = 'user';
+      running.add(localProxyId);
+    } else {
+      running.delete(localProxyId);
+    }
+  };
+  const buildHostProxySnapshot = () => {
+    const defaultPolicy = {
+      enabled: false,
+      mode: 'smart_rule',
+      default_group: 'PROXY',
+      endpoints: [],
+      groups: [],
+      rule_sets: [],
+      rules: [],
+      dns: {
+        enabled: true,
+        mode: 'real_ip',
+        hijack_port_53: true,
+        reverse_mapping: true,
+        store_fakeip: false,
+        servers: [],
+        rules: [],
+        final_server: 'remote-dns',
+        default_domain_resolver: 'direct-dns',
+      },
+      disallowed_applications: [],
+      direct_bypass_cidrs: [],
+      sniffer_enabled: true,
+      tun_enabled: true,
+      tun_mtu: 9000,
+      bypass_lan: true,
+      local_inbound: {
+        mixed_enabled: true,
+        mixed_port: 7890,
+        allow_lan: false,
+        auth_username: '',
+        auth_password: '',
+        system_http_proxy: platform === 'android',
+      },
+    };
+    const effective = hostLocalBaseline?.policy ? structuredClone(hostLocalBaseline.policy) : defaultPolicy;
+    const rev = `mock-rev-${hostProxyStateGeneration}`;
+    return {
+      state_generation: hostProxyStateGeneration,
+      controller_scope: null,
+      remote_override_enabled: false,
+      has_local_baseline: Boolean(hostLocalBaseline),
+      visible_native_endpoints: [],
+      effective_policy: effective,
+      local_baseline: hostLocalBaseline ? structuredClone(hostLocalBaseline) : null,
+      remote_policy: null,
+      mobile_hints: {
+        enabled: Boolean(effective.enabled),
+        desired_mtu: effective.tun_mtu ?? 9000,
+        system_http_proxy_enabled: Boolean(effective.local_inbound?.system_http_proxy),
+        mixed_enabled: Boolean(effective.local_inbound?.mixed_enabled),
+        mixed_port: effective.local_inbound?.mixed_port ?? 7890,
+        allow_lan: Boolean(effective.local_inbound?.allow_lan),
+        has_inbound_auth: Boolean(effective.local_inbound?.auth_username || effective.local_inbound?.auth_password),
+        bypass_lan: effective.bypass_lan !== false,
+        disallowed_applications: effective.disallowed_applications ?? [],
+      },
+      accepted_sync_seq: 0,
+      persisted_controller_revision_sha256: '',
+      desired_effective_revision_sha256: rev,
+      applied_effective_revision_sha256: rev,
+      apply_state: 'applied',
+      last_apply_error: null,
+    };
+  };
   window.__MOCK_LOCAL_CLIENT_PAUSED__ = !nativeEnabled;
   window.__MOCK_MANAGED_MESH_PAUSED__ = managedMeshPaused;
   window.__MOCK_NATIVE_ENABLED__ = nativeEnabled;
@@ -171,8 +261,26 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
       if (command === 'set_managed_mesh_paused') { managedMeshPaused = !!args.paused; window.__MOCK_MANAGED_MESH_PAUSED__ = managedMeshPaused; if (!managedMeshPaused && (platform !== 'android' || nativeEnabled)) scheduleController(); return; }
       if (command === 'stop_local_mesh_instances') { managedMeshPaused = true; window.__MOCK_MANAGED_MESH_PAUSED__ = true; const keep = args.keepInstanceId; for (const id of [...running]) if (id !== keep) running.delete(id); return; }
       if (command === 'set_compat_tun_mtu' || command === 'sync_local_proxy_policy' || command === 'select_proxy_group_target') return { accepted: true };
+      if (command === 'get_device_proxy_sync_state') {
+        const snapshot = buildHostProxySnapshot();
+        return { state_generation: hostProxyStateGeneration, snapshot };
+      }
+      if (command === 'save_local_proxy_baseline') {
+        hostLocalBaseline = structuredClone(args.baseline);
+        hostProxyStateGeneration += 1;
+        syncMockProxyInstance();
+        const rev = `mock-rev-${hostProxyStateGeneration}`;
+        return {
+          ok: true,
+          desired_effective_revision_sha256: rev,
+          applied_effective_revision_sha256: rev,
+          apply_state: 'applied',
+          last_apply_error: null,
+        };
+      }
+      if (command === 'notify_android_vpn_proxy_applied' || command === 'purge_mesh_network_proxy_cache' || command === 'on_network_changed') return;
       if (command === 'query_proxy_runtime') return { enabled: running.has(args.instanceId), active_group: 'Proxy', active_node: 'HK-1', groups: [], connections: [] };
-      if (command === 'resume_local_client') { nativeEnabled = true; window.__MOCK_NATIVE_ENABLED__ = true; window.__MOCK_LOCAL_CLIENT_PAUSED__ = false; scheduleController(); return; }
+      if (command === 'resume_local_client') { nativeEnabled = true; window.__MOCK_NATIVE_ENABLED__ = true; window.__MOCK_LOCAL_CLIENT_PAUSED__ = false; syncMockProxyInstance(); scheduleController(); return; }
       if (command === 'is_client_running') return rpcReady;
       if (command === 'is_web_client_connected') return window.__MOCK_MANAGEMENT_CONNECTED__;
       if (command === 'get_web_client_status') return window.__MOCK_MANAGEMENT_STATUS__ || (window.__MOCK_MANAGEMENT_CONNECTED__ ? 'authorized' : 'disconnected');
@@ -203,11 +311,32 @@ export function installMockTauri({ platform = 'windows', warmNativeEnabled = fal
         setNativeVpn({ running: true, state: 'established', established: true, requestId: args.requestId, instanceId: args.instanceId, fd: nextTunFd++, ipv4Addr: args.ipv4Addr, routes: args.routes || [], dns: args.dns });
         return {};
       }
+      if (command === 'plugin:vpnservice|reconfigure_vpn') {
+        if (window.__MOCK_FAIL_START_VPN__) return { stage: 'establish_failed', errorMsg: 'vpn_tun_start_failed' };
+        if (!nativeEnabled) return { stage: 'establish_failed', errorMsg: 'client_paused' };
+        if (nativeVpn.state !== 'established') return { stage: 'establish_failed', errorMsg: 'vpn_not_established' };
+        previousNativeVpn = structuredClone(nativeVpn);
+        const fd = nextTunFd++;
+        setNativeVpn({ running: true, state: 'established', established: true, requestId: args.requestId, instanceId: args.instanceId, fd, ipv4Addr: args.ipv4Addr, routes: args.routes || [], dns: args.dns });
+        return { stage: 'established', fd, requestId: args.requestId };
+      }
+      if (command === 'plugin:vpnservice|finalize_reconfigure_vpn') {
+        previousNativeVpn = null;
+        return {};
+      }
+      if (command === 'plugin:vpnservice|rollback_reconfigure_vpn') {
+        if (previousNativeVpn) {
+          setNativeVpn(previousNativeVpn);
+          previousNativeVpn = null;
+        }
+        return { stage: 'restored', fd: nativeVpn.fd, requestId: nativeVpn.requestId };
+      }
       if (command === 'plugin:vpnservice|stop_vpn') {
+        previousNativeVpn = null;
         setNativeVpn({ running: false, state: 'stopped', established: false, requestId: nativeVpn.requestId, instanceId: nativeVpn.instanceId });
         return {};
       }
-      if (command === 'set_tun_fd') {
+      if (command === 'set_tun_fd' || command === 'reconfigure_tun_fd') {
         if (!nativeVpn.running || !nativeVpn.established || nativeVpn.state !== 'established'
           || !Number.isInteger(args.fd) || args.fd <= 0 || nativeVpn.fd !== args.fd
           || nativeVpn.requestId !== args.requestId || nativeVpn.instanceId !== args.instanceId
