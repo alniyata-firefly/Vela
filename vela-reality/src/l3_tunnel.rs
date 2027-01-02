@@ -3897,8 +3897,12 @@ impl NativeL3ExitServer {
             let (tcp, _peer) = match accepted {
                 Ok(pair) => pair,
                 Err(err) => {
-                    #[cfg(unix)]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     if err.raw_os_error() == Some(libc::EBADF) {
+                        break;
+                    }
+                    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+                    if err.raw_os_error() == Some(9) {
                         break;
                     }
                     tracing::warn!(?err, "native v2 TCP accept error; backing off");
@@ -3983,8 +3987,12 @@ impl NativeL3ExitServer {
             let (n, peer) = match recv_res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    #[cfg(unix)]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     if err.raw_os_error() == Some(libc::EBADF) {
+                        break;
+                    }
+                    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+                    if err.raw_os_error() == Some(9) {
                         break;
                     }
                     tracing::warn!(?err, "native v2 UDP recv error; backing off");

@@ -28,8 +28,8 @@ jobs:
         env:
           HUSKY: '0'
         run: |
-          npm --prefix vela-proxy-ui ci --no-audit --no-fund
-          npm --prefix vela-proxy-ui run build
+          pnpm --dir vela-proxy-ui install --frozen-lockfile
+          pnpm --dir vela-proxy-ui build
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           overwrite: true

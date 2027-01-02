@@ -1,6 +1,12 @@
 name: Source checks
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/images/**'
+      - '.github/upstream-workflows/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -156,6 +162,7 @@ jobs:
         run: |
           python3 -m compileall -q ci
           python3 ci/test_artifacts.py
+          python3 ci/test_nightly_release.py
           python3 ci/test_public_source.py
           python3 ci/public_source.py
           python3 -m unittest discover -s script -p 'test_release_installers.py'

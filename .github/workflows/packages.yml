@@ -2,12 +2,10 @@ name: Build packages
 
 on:
   push:
-    branches: [main]
     tags: ['v*']
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/images/**'
-      - '.github/upstream-workflows/**'
+  schedule:
+    # 03:17 Asia/Shanghai daily; skips in ~5s when main has no new commits since nightly or latest release.
+    - cron: '17 19 * * *'
   workflow_dispatch:
     inputs:
       linux:
@@ -26,19 +24,25 @@ on:
         description: Use configured Apple signing and notarization credentials
         type: boolean
         default: false
+      publish_nightly:
+        description: Publish built packages to the fixed nightly prerelease (main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: packages-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: packages-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'schedule' }}
 
 jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      should_build: ${{ steps.nightly.outputs.should_build }}
+      is_nightly: ${{ steps.nightly.outputs.is_nightly }}
       linux: ${{ steps.plan.outputs.linux }}
       gui: ${{ steps.plan.outputs.gui }}
       android: ${{ steps.plan.outputs.android }}
@@ -47,8 +51,26 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Check nightly build trigger
+        id: nightly
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IS_SCHEDULE: ${{ github.event_name == 'schedule' }}
+          DISPATCH_NIGHTLY: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_nightly }}
+        run: |
+          if [ "$IS_SCHEDULE" = "true" ]; then
+            echo "is_nightly=true" >> "$GITHUB_OUTPUT"
+            python3 ci/nightly_release.py check
+          elif [ "$DISPATCH_NIGHTLY" = "true" ]; then
+            echo "is_nightly=true" >> "$GITHUB_OUTPUT"
+            python3 ci/nightly_release.py check --force
+          else
+            echo "is_nightly=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Validate requested packages and signing configuration
         id: plan
+        if: steps.nightly.outputs.should_build == 'true'
         env:
           WANT_LINUX: ${{ github.event_name != 'workflow_dispatch' || inputs.linux }}
           WANT_GUI: ${{ github.event_name != 'workflow_dispatch' || inputs.gui }}
@@ -61,20 +83,22 @@ jobs:
 
   web:
     needs: [plan, checks]
+    if: needs.plan.outputs.should_build == 'true'
     uses: ./.github/workflows/build-web.yml
 
   checks:
     needs: plan
+    if: needs.plan.outputs.should_build == 'true'
     uses: ./.github/workflows/checks.yml
 
   linux:
     needs: [plan, web]
-    if: needs.plan.outputs.linux == 'true'
+    if: needs.plan.outputs.should_build == 'true' && needs.plan.outputs.linux == 'true'
     uses: ./.github/workflows/build-linux.yml
 
   gui:
     needs: [plan, checks]
-    if: needs.plan.outputs.gui == 'true'
+    if: needs.plan.outputs.should_build == 'true' && needs.plan.outputs.gui == 'true'
     uses: ./.github/workflows/build-gui.yml
     with:
       macos-sign: ${{ github.event_name == 'workflow_dispatch' && inputs.macos-sign }}
@@ -88,7 +112,7 @@ jobs:
 
   android:
     needs: [plan, checks]
-    if: needs.plan.outputs.android == 'true'
+    if: needs.plan.outputs.should_build == 'true' && needs.plan.outputs.android == 'true'
     uses: ./.github/workflows/build-android.yml
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -99,8 +123,9 @@ jobs:
   collect:
     if: >-
       always() && !cancelled() &&
-      needs.plan.result == 'success' && needs.checks.result == 'success' && needs.web.result == 'success' &&
-      !contains(needs.*.result, 'failure')
+      needs.plan.result == 'success' && needs.plan.outputs.should_build == 'true' &&
+      needs.checks.result == 'success' && needs.web.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     needs: [plan, checks, web, linux, gui, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -131,8 +156,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: collect
+    if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.should_build == 'true'
+    needs: [plan, collect]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -152,3 +177,22 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*
+  publish_nightly:
+    if: needs.plan.outputs.is_nightly == 'true' && needs.plan.outputs.should_build == 'true' && github.ref == 'refs/heads/main'
+    needs: [plan, collect]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-packages
+          path: release-assets
+      - name: Update fixed nightly prerelease in place
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ci/nightly_release.py publish --assets release-assets
